@@ -93,6 +93,14 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
+	// 显式关闭 Gin 默认的尾斜杠重定向与路径自动修正：
+	//   - 避免对 POST /v1/chat/completions/ 或 GET /healthz/ 返回 307/301 HTML 重定向，
+	//     并防止重定向逻辑在全局 RequestID 中间件之前短路导致缺失 X-Request-ID 与统一错误信封。
+	// 开启 HandleMethodNotAllowed 并配合 NoMethod，确保对已注册路径使用错误 HTTP 方法时
+	// 返回携带 X-Request-ID 的统一 405 JSON 错误。
+	engine.RedirectTrailingSlash = false
+	engine.RedirectFixedPath = false
+	engine.HandleMethodNotAllowed = true
 	// 关闭不信任代理头的默认转发行为，避免意外依赖伪造的 X-Forwarded-* 头。
 	if err := engine.SetTrustedProxies(nil); err != nil {
 		return nil, fmt.Errorf("gateway: disable trusted proxies: %w", err)
@@ -107,6 +115,14 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 			Message: "route not found",
 			Type:    "not_found_error",
 			Code:    "route_not_found",
+		})
+	})
+	engine.NoMethod(func(c *gin.Context) {
+		writeAPIError(c, APIError{
+			Status:  http.StatusMethodNotAllowed,
+			Message: "method not allowed",
+			Type:    "invalid_request_error",
+			Code:    "method_not_allowed",
 		})
 	})
 
@@ -164,15 +180,24 @@ func safeRecoveryMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-// staticBearerAuthMiddleware 校验 Authorization: Bearer <key>。
+// staticBearerAuthMiddleware 校验唯一且合法的 Authorization: Bearer <key>。
 //
+// 严格要求请求仅携带恰好一个 Authorization Header（拒绝重复、正误混杂或逗号拼接的歧义凭据），
+// 防止因仅读取首个 Header 值而掩盖上游代理或调用方注入的冲突凭据。
 // 使用 subtle.ConstantTimeCompare 避免逐字节短路比较泄露密钥长度或前缀信息；
 // 认证失败时调用 c.Abort() 并立即 return，绝不继续执行限流、读取大请求体或发起 Worker RPC，
 // 也绝不把调用方密钥写入日志或透传给下游 Worker。
 func staticBearerAuthMiddleware(expectedKey string, logger *slog.Logger) gin.HandlerFunc {
 	expectedBytes := []byte(expectedKey)
 	return func(c *gin.Context) {
-		token, ok := extractBearerToken(c.GetHeader("Authorization"))
+		authHeaders := c.Request.Header.Values("Authorization")
+		var (
+			token string
+			ok    bool
+		)
+		if len(authHeaders) == 1 {
+			token, ok = extractBearerToken(authHeaders[0])
+		}
 		if !ok || subtle.ConstantTimeCompare([]byte(token), expectedBytes) != 1 {
 			logger.Warn("gateway authentication failed",
 				"request_id", requestIDFromContext(c),
@@ -362,7 +387,7 @@ func extractBearerToken(header string) (string, bool) {
 		return "", false
 	}
 	token := header[len(prefix):]
-	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+	if token == "" || strings.ContainsAny(token, " \t\r\n,") {
 		return "", false
 	}
 	return token, true

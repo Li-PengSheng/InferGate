@@ -210,6 +210,11 @@ func TestLoadGatewayValidationErrors(t *testing.T) {
 			wantField: EnvGatewayAPIKey,
 		},
 		{
+			name:      "API Key 包含逗号",
+			env:       map[string]string{EnvGatewayAPIKey: "bad,key"},
+			wantField: EnvGatewayAPIKey,
+		},
+		{
 			name:      "API Key 包含换行符 LF",
 			env:       map[string]string{EnvGatewayAPIKey: "bad\nkey"},
 			wantField: EnvGatewayAPIKey,

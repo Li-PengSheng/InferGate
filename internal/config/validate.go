@@ -54,8 +54,9 @@ func lookupRequired(envKey string) (string, error) {
 
 // validateAPIKey 校验静态 Bearer API Key 格式。
 //
-// 仅允许非空且不含空白字符或控制字符（含 CR/LF/DEL）的可见 ASCII 字符，
-// 避免在 HTTP Authorization Header 中引入换行注入或因复制粘贴混入不可见字符。
+// 仅允许非空且不含空白字符、逗号或控制字符（含 CR/LF/DEL）的可见 ASCII 字符，
+// 避免在 HTTP Authorization Header 中引入换行注入、复制粘贴不可见字符，
+// 或与入口拒绝逗号拼接凭据的鉴权规则冲突。
 // 错误信息仅报告环境变量名与原因，绝不回显密钥原文。
 func validateAPIKey(envKey, val string) error {
 	if val == "" || strings.TrimSpace(val) == "" {
@@ -63,8 +64,8 @@ func validateAPIKey(envKey, val string) error {
 	}
 	for i := 0; i < len(val); i++ {
 		b := val[i]
-		if b <= 0x20 || b >= 0x7f {
-			return fmt.Errorf("%s: must contain only visible ASCII characters without spaces or control characters", envKey)
+		if b <= 0x20 || b >= 0x7f || b == ',' {
+			return fmt.Errorf("%s: must contain only visible ASCII characters without spaces, commas, or control characters", envKey)
 		}
 	}
 	return nil

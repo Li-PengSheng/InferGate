@@ -544,3 +544,175 @@ func TestRouterErrorMappingAndDeadlinePropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestRouterNoAutoRedirectAndUniformRouteErrors(t *testing.T) {
+	// 触发条件：在真实 TCP HTTP 服务上关闭客户端自动跟随重定向，检查尾斜杠路径、未知路径与错误方法。
+	// 可观察结果：不发生 301/307 自动重定向，不绕开全局 RequestID 中间件，均返回统一 JSON 错误信封。
+	stub := &stubWorkerClient{}
+	addr, limiter := startRealHTTPGateway(t, 4, 2*time.Second, stub)
+
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "POST 尾斜杠 /v1/chat/completions/ 不应 307 重定向",
+			method:     http.MethodPost,
+			path:       "/v1/chat/completions/",
+			wantStatus: http.StatusNotFound,
+			wantCode:   "route_not_found",
+		},
+		{
+			name:       "GET 尾斜杠 /healthz/ 不应 301 重定向",
+			method:     http.MethodGet,
+			path:       "/healthz/",
+			wantStatus: http.StatusNotFound,
+			wantCode:   "route_not_found",
+		},
+		{
+			name:       "未知 API 路径返回统一 404",
+			method:     http.MethodPost,
+			path:       "/v1/unknown",
+			wantStatus: http.StatusNotFound,
+			wantCode:   "route_not_found",
+		},
+		{
+			name:       "已注册路径使用错误 HTTP 方法返回统一 405",
+			method:     http.MethodGet,
+			path:       "/v1/chat/completions",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantCode:   "method_not_allowed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var body io.Reader
+			if tc.method == http.MethodPost {
+				body = strings.NewReader(validChatBody())
+			}
+			req, err := http.NewRequest(tc.method, "http://"+addr+tc.path, body)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d (Location=%q), want %d (body=%q)",
+					resp.StatusCode, resp.Header.Get("Location"), tc.wantStatus, string(raw))
+			}
+			if resp.Header.Get(HeaderRequestID) == "" {
+				t.Fatalf("missing X-Request-ID on %s %s (status=%d)", tc.method, tc.path, resp.StatusCode)
+			}
+			env := decodeErrorEnvelope(t, raw)
+			if env.Error.Code != tc.wantCode {
+				t.Fatalf("error code = %q, want %q", env.Error.Code, tc.wantCode)
+			}
+		})
+	}
+
+	// 正常路径不受影响。
+	hResp, err := client.Get("http://" + addr + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, hResp.Body)
+	_ = hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK || hResp.Header.Get(HeaderRequestID) == "" {
+		t.Fatalf("GET /healthz status=%d reqID=%q, want 200 with X-Request-ID", hResp.StatusCode, hResp.Header.Get(HeaderRequestID))
+	}
+
+	if got := stub.calls.Load(); got != 0 {
+		t.Fatalf("worker RPC calls = %d, want 0", got)
+	}
+	if got := limiter.Active(); got != 0 {
+		t.Fatalf("limiter.Active() = %d, want 0", got)
+	}
+}
+
+func TestRouterDuplicateAndAmbiguousAuthorizationHeaders(t *testing.T) {
+	// 触发条件：向同一请求注入单个正确/错误 Bearer、重复 Authorization Header 或逗号拼接凭据。
+	// 可观察结果：仅单个合法 Bearer 返回 200；所有重复、歧义或空 Authorization Header 均返回 401，
+	// 不发起 Worker RPC，不向日志或响应泄露密钥。
+	stub := &stubWorkerClient{}
+	router, limiter, logBuf := newTestRouter(t, 4, 2*time.Second, stub)
+
+	t.Run("单个正确 Bearer 成功", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(validChatBody()))
+		req.Header.Add("Authorization", "Bearer "+testRouterAPIKey)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+	})
+	if got := stub.calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1", got)
+	}
+
+	rejectCases := []struct {
+		name    string
+		headers []string
+	}{
+		{"单个错误 Bearer", []string{"Bearer wrong-key"}},
+		{"两个完全相同的正确 Bearer", []string{"Bearer " + testRouterAPIKey, "Bearer " + testRouterAPIKey}},
+		{"正确 Bearer 加错误 Bearer", []string{"Bearer " + testRouterAPIKey, "Bearer wrong-key"}},
+		{"错误 Bearer 加正确 Bearer", []string{"Bearer wrong-key", "Bearer " + testRouterAPIKey}},
+		{"逗号拼接凭据（带空格）", []string{"Bearer " + testRouterAPIKey + ", Bearer wrong-key"}},
+		{"逗号拼接凭据（无空格）", []string{"Bearer " + testRouterAPIKey + ",Bearer wrong-key"}},
+		{"空 Authorization Header", []string{""}},
+		{"正确 Bearer 加空 Authorization Header", []string{"Bearer " + testRouterAPIKey, ""}},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(validChatBody()))
+			for _, h := range tc.headers {
+				req.Header.Add("Authorization", h)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get(HeaderRequestID) == "" {
+				t.Fatal("401 response missing X-Request-ID")
+			}
+			env := decodeErrorEnvelope(t, rec.Body.Bytes())
+			if env.Error.Code != "invalid_api_key" {
+				t.Fatalf("error code = %q, want invalid_api_key", env.Error.Code)
+			}
+			if strings.Contains(rec.Body.String(), testRouterAPIKey) {
+				t.Fatalf("401 body leaked API key: %s", rec.Body.String())
+			}
+		})
+	}
+
+	if got := stub.calls.Load(); got != 1 {
+		t.Fatalf("rejected auth requests must not invoke RPC: calls = %d, want 1", got)
+	}
+	if got := limiter.Active(); got != 0 {
+		t.Fatalf("limiter.Active() = %d, want 0", got)
+	}
+	if strings.Contains(logBuf.String(), testRouterAPIKey) {
+		t.Fatalf("logs leaked API key: %s", logBuf.String())
+	}
+}
