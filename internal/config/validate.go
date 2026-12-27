@@ -173,6 +173,19 @@ func parseNonNegativeDuration(envKey, raw string) (time.Duration, error) {
 	return d, nil
 }
 
+// parsePositiveDuration 解析正数 Go 时长字符串（如 "500ms"、"5s"），
+// 拒绝前后空白、非法格式、零值与负数。
+func parsePositiveDuration(envKey, raw string) (time.Duration, error) {
+	if strings.TrimSpace(raw) != raw || raw == "" {
+		return 0, fmt.Errorf("%s: must be a valid positive duration (e.g. 500ms, 5s)", envKey)
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s: must be a valid positive duration (e.g. 500ms, 5s)", envKey)
+	}
+	return d, nil
+}
+
 // canonicalListenAddr 将已通过校验的监听地址规范化为“规范主机 + 十进制端口”，
 // 用于检测 Worker 的 AdminAddr 与 GRPCAddr 是否指向同一监听端点（包括 IPv6 等价写法）。
 // 调用方必须先通过 validateListenAddr 校验 addr。

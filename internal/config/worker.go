@@ -23,6 +23,8 @@ const (
 	EnvWorkerMockDelay = "INFERGATE_WORKER_MOCK_DELAY"
 	// EnvWorkerID 指定 Worker 实例的稳定唯一标识；未设置时在启动期生成一次本地默认标识。
 	EnvWorkerID = "INFERGATE_WORKER_ID"
+	// EnvWorkerShutdownTimeout 指定收到 SIGINT/SIGTERM 后 HTTP 与 gRPC 共享的排空停机预算。
+	EnvWorkerShutdownTimeout = "INFERGATE_WORKER_SHUTDOWN_TIMEOUT"
 
 	// DefaultWorkerAdminAddr 是 Worker 管理 HTTP 的默认监听地址。
 	DefaultWorkerAdminAddr = ":9091"
@@ -32,6 +34,8 @@ const (
 	DefaultWorkerMaxConcurrency = 4
 	// DefaultWorkerMockDelay 是 Mock 执行器的默认模拟推理时延（单位：时长，默认 1s）。
 	DefaultWorkerMockDelay = time.Second
+	// DefaultWorkerShutdownTimeout 是 Worker 优雅停机的默认共享排空预算（默认 5s）。
+	DefaultWorkerShutdownTimeout = 5 * time.Second
 )
 
 // WorkerConfig 保存 Worker 进程的启动配置。
@@ -49,6 +53,8 @@ type WorkerConfig struct {
 	MockDelay time.Duration
 	// WorkerID 为当前 Worker 实例生命周期内固定不变的标识（未来 K8s 环境可由 Downward API 注入 Pod UID）。
 	WorkerID string
+	// ShutdownTimeout 为收到停机信号后排空 HTTP 与 gRPC 在途请求的共享时间上限（默认 5s，必须 > 0）。
+	ShutdownTimeout time.Duration
 }
 
 // LoadWorker 从环境变量加载并校验 Worker 配置。
@@ -102,12 +108,22 @@ func LoadWorker() (WorkerConfig, error) {
 		return WorkerConfig{}, err
 	}
 
+	shutdownTimeoutRaw, err := lookupOrDefault(EnvWorkerShutdownTimeout, DefaultWorkerShutdownTimeout.String())
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	shutdownTimeout, err := parsePositiveDuration(EnvWorkerShutdownTimeout, shutdownTimeoutRaw)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
 	return WorkerConfig{
-		AdminAddr:      adminAddr,
-		GRPCAddr:       grpcAddr,
-		MaxConcurrency: maxConcurrency,
-		MockDelay:      mockDelay,
-		WorkerID:       workerID,
+		AdminAddr:       adminAddr,
+		GRPCAddr:        grpcAddr,
+		MaxConcurrency:  maxConcurrency,
+		MockDelay:       mockDelay,
+		WorkerID:        workerID,
+		ShutdownTimeout: shutdownTimeout,
 	}, nil
 }
 

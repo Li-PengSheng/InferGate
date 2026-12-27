@@ -28,6 +28,7 @@ var allConfigEnvKeys = []string{
 	EnvWorkerMaxConcurrency,
 	EnvWorkerMockDelay,
 	EnvWorkerID,
+	EnvWorkerShutdownTimeout,
 }
 
 func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {

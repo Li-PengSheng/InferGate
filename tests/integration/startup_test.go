@@ -466,7 +466,7 @@ func TestReserveLoopbackAddrsUnique(t *testing.T) {
 func TestWorkerStandaloneStartupAndSIGTERM(t *testing.T) {
 	// 触发条件：单独启动真实 Worker 二进制，不启动 Gateway。
 	// 可观察结果：管理端口 /healthz 返回 200 JSON，/readyz 不伪造成功，
-	// A1 阶段不监听 gRPC 端口（该端口仍可被外部绑定），收到 SIGTERM 后退出码为 0 且管理端口可复用。
+	// gRPC 端口标准 Health 返回 SERVING，收到 SIGTERM 后退出码为 0 且管理端口与 gRPC 端口均可复用。
 	addrs := reserveLoopbackAddrs(t, 2)
 	adminAddr, grpcAddr := addrs[0], addrs[1]
 	proc := startProcess(t, "worker", workerBinPath, map[string]string{
@@ -478,8 +478,9 @@ func TestWorkerStandaloneStartupAndSIGTERM(t *testing.T) {
 	waitForHealthz(t, proc, adminAddr, "worker", 5*time.Second)
 	assertReadyzNotOK(t, adminAddr)
 
-	// 验证 A1 阶段 Worker 仅校验 gRPC 地址而不实际监听。
-	assertPortReusable(t, grpcAddr)
+	// A3 迁移自 A1 断言：验证运行时 gRPC Health 可调用且为 SERVING。
+	conn := dialWorkerGRPC(t, grpcAddr)
+	waitForGRPCHealth(t, proc, conn, 5*time.Second)
 
 	proc.signalTerminate(t)
 	if err := proc.waitExit(t, 5*time.Second); err != nil {
@@ -487,11 +488,13 @@ func TestWorkerStandaloneStartupAndSIGTERM(t *testing.T) {
 	}
 
 	assertPortReusable(t, adminAddr)
+	assertPortReusable(t, grpcAddr)
 }
 
 func TestDualProcessIndependentLifecycle(t *testing.T) {
 	// 触发条件：同时运行真实的 Gateway 与 Worker 进程，先向 Worker 发送 SIGTERM 使其退出。
-	// 可观察结果：两个进程均可响应 /healthz；Worker 退出后 Gateway 仍保持健康；随后 Gateway 也可正常停机并释放端口。
+	// 可观察结果：两个进程均可响应 /healthz；Worker 退出后 Gateway 仍保持健康且 Worker 双端口释放；
+	// 随后 Gateway 也可正常停机并释放端口。
 	addrs := reserveLoopbackAddrs(t, 3)
 	gwAddr, workerAdminAddr, workerGRPCAddr := addrs[0], addrs[1], addrs[2]
 
@@ -505,12 +508,15 @@ func TestDualProcessIndependentLifecycle(t *testing.T) {
 
 	waitForHealthz(t, gw, gwAddr, "gateway", 5*time.Second)
 	waitForHealthz(t, wk, workerAdminAddr, "worker", 5*time.Second)
+	wkConn := dialWorkerGRPC(t, workerGRPCAddr)
+	waitForGRPCHealth(t, wk, wkConn, 5*time.Second)
 
 	wk.signalTerminate(t)
 	if err := wk.waitExit(t, 5*time.Second); err != nil {
 		t.Fatalf("worker exited with error on SIGTERM: %v", err)
 	}
 	assertPortReusable(t, workerAdminAddr)
+	assertPortReusable(t, workerGRPCAddr)
 
 	// Worker 退出不应影响 Gateway 存活。
 	assertHealthzOK(t, gwAddr, "gateway")
@@ -524,12 +530,12 @@ func TestDualProcessIndependentLifecycle(t *testing.T) {
 
 func TestStartupFailsWhenPortOccupied(t *testing.T) {
 	// 触发条件：预先占用目标 TCP 监听端口，再启动真实 Gateway 或 Worker 进程。
-	// 可观察结果：进程立即感知监听失败并以非零退出码退出，不会被误判为正常关闭。
+	// 可观察结果：进程立即感知监听失败并以非零退出码退出；Worker 任一端口失败时另一侧端口被释放。
 	tests := []struct {
-		name    string
-		binPath string
-		envKey  string
-		extra   func(t *testing.T) map[string]string
+		name          string
+		binPath       string
+		envKey        string
+		siblingEnvKey string
 	}{
 		{
 			name:    "Gateway HTTP 端口被占用",
@@ -537,12 +543,16 @@ func TestStartupFailsWhenPortOccupied(t *testing.T) {
 			envKey:  config.EnvGatewayHTTPAddr,
 		},
 		{
-			name:    "Worker 管理 HTTP 端口被占用",
-			binPath: workerBinPath,
-			envKey:  config.EnvWorkerAdminAddr,
-			extra: func(t *testing.T) map[string]string {
-				return map[string]string{config.EnvWorkerGRPCAddr: reserveLoopbackAddr(t)}
-			},
+			name:          "Worker 管理 HTTP 端口被占用",
+			binPath:       workerBinPath,
+			envKey:        config.EnvWorkerAdminAddr,
+			siblingEnvKey: config.EnvWorkerGRPCAddr,
+		},
+		{
+			name:          "Worker gRPC 端口被占用",
+			binPath:       workerBinPath,
+			envKey:        config.EnvWorkerGRPCAddr,
+			siblingEnvKey: config.EnvWorkerAdminAddr,
 		},
 	}
 
@@ -557,10 +567,10 @@ func TestStartupFailsWhenPortOccupied(t *testing.T) {
 			env := map[string]string{
 				tc.envKey: occupied.Addr().String(),
 			}
-			if tc.extra != nil {
-				for k, v := range tc.extra(t) {
-					env[k] = v
-				}
+			var siblingAddr string
+			if tc.siblingEnvKey != "" {
+				siblingAddr = reserveLoopbackAddr(t)
+				env[tc.siblingEnvKey] = siblingAddr
 			}
 
 			proc := startProcess(t, tc.name, tc.binPath, env)
@@ -571,6 +581,9 @@ func TestStartupFailsWhenPortOccupied(t *testing.T) {
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
 				t.Fatalf("expected non-zero exit code, got: %v", err)
+			}
+			if siblingAddr != "" {
+				assertPortReusable(t, siblingAddr)
 			}
 		})
 	}

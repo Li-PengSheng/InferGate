@@ -42,6 +42,20 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 - 两个二进制可独立启动，无需对端或模型。各自在 HTTP 监听端口提供 GET /healthz，存活时返回 200。A1 不承诺调度就绪，不用固定成功响应代替 /readyz。收到 SIGTERM 后停止监听，正常关闭时退出码为 0。
 - 验收覆盖默认值、显式覆盖、进程配置隔离、空值、非法端口、容量为零或负数及溢出。用两个真实二进制和 TCP 验证健康检查、HTTP 端口占用失败、独立停机与端口释放。gRPC 业务联调留到 A4。
 
+### A3 Worker gRPC 与 Mock 执行器约定
+
+在保持 A1 环境变量与 A2 Protobuf 契约不变的基础上，A3 冻结以下 Worker 工程配置与确定性 Mock 行为：
+
+| 环境变量 | 默认值 | 校验与用途 |
+|---|---|---|
+| INFERGATE_WORKER_MAX_CONCURRENCY | 4 | 范围收紧为 `[1, math.MaxInt32]`，与 `StatusResponse.max_concurrency` (`int32`) 对齐 |
+| INFERGATE_WORKER_MOCK_DELAY | 1s | Go duration 格式且须 `>= 0`（支持 `0s`/`10ms`/`100ms`/`1s`）；显式空值、负数或非法格式拒绝启动 |
+| INFERGATE_WORKER_ID | 启动期自动生成 | 可选显式覆盖；未设置时在启动期生成一次稳定本地标识，生命周期内不变；显式空值或含首尾空白报错 |
+| INFERGATE_WORKER_SHUTDOWN_TIMEOUT | 5s | 正数 Go duration；`SIGINT`/`SIGTERM` 后管理 HTTP 与 gRPC 共享的排空停机预算，超时强制终止 |
+
+- **Mock 执行器行为**：A3 Mock 为确定性回显执行器（不模拟真实 Token 截断、工具执行或 GPU 推理）。使用可取消 `time.Timer` + `select` 模拟 `MockDelay` 并响应 RPC `context` 取消与 deadline；原样返回请求中最后一条 `user` 消息的 UTF-8 内容作为 `assistant` 回复，`finish_reason` 为 `"stop"`，`model` 保持请求值，`usage` 保持缺失（不伪造统计），不向日志输出提示词或生成文本。
+- **Worker 非阻塞准入与 Health**：Worker 仅做即时准入或拒绝，不设内部等待队列。瞬时满载时 `GetStatus` 仍报告 `accepting_requests = true`，标准 gRPC Health 保持 `SERVING`；超额 `Generate` 立即返回 `ResourceExhausted` 并附带 `google.rpc.ErrorInfo{reason: "CAPACITY_FULL"}`，且不进入执行器。`GenerateStream` 在 A3 保持标准 `Unimplemented`。
+
 ## 2. HTTP 与 gRPC 契约
 
 - POST /v1/chat/completions 接受 Bearer Key。静态配置将客户端 Key 映射到优先级，使用独立的上游凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。
