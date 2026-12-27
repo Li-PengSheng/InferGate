@@ -2,7 +2,7 @@
 
 用 Go 构建的推理网关，面向聊天请求和 OpsDesk 多轮工具调用。核心问题是有限容量下如何排队、拒绝和取消请求，以及怎样验证两端最终都释放了资源。
 
-**v1.0.1 是设计基线。** 当前处于 A1 前的准备阶段，尚无可运行服务或实测性能数据。最新进度见 [ROADMAP.md](ROADMAP.md)。
+**v1.0.1 是设计基线。** 当前处于 A1 前的准备阶段，尚无可运行服务或实测性能数据。最新进度见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 目标架构
 
@@ -39,8 +39,8 @@ mise exec -- go test -race ./...
 
 ## 开发入口
 
-- [项目手册](InferGate-Handbook.md) 解释架构、取舍和实验目标。
-- [技术规格](SPEC.md) 定义 A1 配置、接口与失败行为。
-- [开发路线](ROADMAP.md) 记录任务顺序与验收进度。
+- [项目手册](docs/InferGate-Handbook.md) 解释架构、取舍和实验目标。
+- [技术规格](docs/SPEC.md) 定义 A1 配置、接口与失败行为。
+- [开发路线](docs/ROADMAP.md) 记录任务顺序与验收进度。
 - [协作约定](AGENTS.md) 规定 Git 操作、审查和完成标准。
 - [Gemini 入口](GEMINI.md) 说明开发流程与交审格式。
