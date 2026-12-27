@@ -6,8 +6,8 @@
 //   - 使用 gin.New() 挂载 GET /healthz（存活检查）与 POST /v1/chat/completions（非流式 Unary 推理），
 //     复用 internal/httpserver.Serve 管理 HTTP 监听与优雅停机，不伪造 /readyz 就绪状态。
 //   - 在 Gateway 进程生命周期内复用单个 workerclient.Client（共享 grpc.ClientConn），
-//     不依赖 Worker 先行在线即可启动；收到 SIGINT/SIGTERM 后先停止接收并排空在途 HTTP 请求，
-//     待 httpserver.Serve 返回后再关闭共享 ClientConn。
+//     由 runWithDeps 唯一持有其创建与关闭所有权：启动失败时立即释放，正常停机时先排空 HTTP 再关闭一次；
+//     serveGateway 仅借用只读推理接口，不负责关闭连接。
 package main
 
 import (
@@ -29,12 +29,14 @@ import (
 
 const serviceName = "gateway"
 
-// closableWorkerClient 约束 Gateway 生命周期管理的推理客户端：除执行 Generate 外，
-// 必须在 HTTP 停机排空完成后关闭底层共享 ClientConn。
+// closableWorkerClient 仅在连接所有者（runWithDeps）内部使用，统一管理共享 ClientConn 的创建与唯一关闭。
 type closableWorkerClient interface {
 	gateway.UnaryWorkerClient
 	io.Closer
 }
+
+type workerClientFactory func(target string) (closableWorkerClient, error)
+type listenerFactory func(network, address string) (net.Listener, error)
 
 // main 通过 runMain 返回退出码后再调用 os.Exit，
 // 确保 signal.NotifyContext 的 stop 等 defer 清理在进程退出前一定执行，不被 os.Exit 跳过。
@@ -55,8 +57,7 @@ func runMain() int {
 	return 0
 }
 
-// run 装配 Gateway 的配置、共享 Worker gRPC 客户端、Gin 路由、TCP 监听与优雅停机生命周期。
-// 任一阶段失败都返回非 nil 错误，由 runMain 记录结构化日志并转换为非零退出码。
+// run 从环境变量加载配置，并交由 runWithDeps 统一装配与管理资源生命周期。
 func run(ctx context.Context, logger *slog.Logger, shutdownTimeout time.Duration) error {
 	// 阶段 1：加载并校验配置。校验失败时不打印完整配置或密钥原文，只透出出错字段名和原因。
 	cfg, err := config.LoadGateway()
@@ -64,38 +65,62 @@ func run(ctx context.Context, logger *slog.Logger, shutdownTimeout time.Duration
 		return fmt.Errorf("load gateway config: %w", err)
 	}
 
+	return runWithDeps(
+		ctx,
+		cfg,
+		func(target string) (closableWorkerClient, error) {
+			return workerclient.New(target)
+		},
+		net.Listen,
+		logger,
+		shutdownTimeout,
+	)
+}
+
+// runWithDeps 是共享 Worker ClientConn 的唯一生命周期所有者。
+//
+// 所有权与关闭顺序保证：
+//   - 在此创建 workerClient，并注册唯一关闭入口（defer）；
+//   - 启动期若 net.Listen 或路由初始化失败，defer 在返回前立即关闭 workerClient，无连接泄漏；
+//   - 正常运行时 serveGateway 仅借用 gateway.UnaryWorkerClient，直到 httpserver.Serve
+//     停止监听并完成在途 HTTP 请求排空（或超时强停）返回后，defer 才关闭共享 ClientConn；
+//   - workerclient.Client 内部仍保留 sync.Once 作为防御性幂等保障。
+func runWithDeps(
+	ctx context.Context,
+	cfg config.GatewayConfig,
+	newClient workerClientFactory,
+	listen listenerFactory,
+	logger *slog.Logger,
+	shutdownTimeout time.Duration,
+) error {
 	// 阶段 2：创建可复用的 Worker gRPC Client（延迟建连，不要求 Worker 已在线）。
-	workerClient, err := workerclient.New(cfg.WorkerAddr)
+	workerClient, err := newClient(cfg.WorkerAddr)
 	if err != nil {
 		return fmt.Errorf("init worker client: %w", err)
 	}
-	// 兜底保证配置/路由初始化或监听失败时及时关闭共享 ClientConn；
-	// 正常退出时下方的显式 Close 会在 HTTP 排空后先执行，workerClient.Close 具备幂等性。
-	defer func() { _ = workerClient.Close() }()
+	defer func() {
+		if closeErr := workerClient.Close(); closeErr != nil {
+			logger.Warn("close worker client conn failed", "err", closeErr)
+		}
+	}()
 
 	// 阶段 3：同步绑定 TCP 监听端口。
-	// 先显式 net.Listen 再移交 httpserver.Serve，可在端口被占用时立即同步失败。
-	ln, err := net.Listen("tcp", cfg.HTTPAddr)
+	// 先显式 listen 再移交 httpserver.Serve，可在端口被占用时立即同步失败并触发上方 defer 关闭 ClientConn。
+	ln, err := listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen gateway http on %s: %w", cfg.HTTPAddr, err)
 	}
 
+	// 阶段 4：运行 HTTP 服务并等待排空退出；返回后由本函数唯一 defer 关闭共享 ClientConn。
 	return serveGateway(ctx, cfg, workerClient, ln, logger, shutdownTimeout)
 }
 
-// serveGateway 装配 Gin Router 并协调“先停派排空 HTTP、再关闭共享 ClientConn”的停机顺序。
-//
-// 为什么必须先等 httpserver.Serve 返回再关闭 workerClient：
-//
-//	收到 SIGTERM 时，httpserver.Serve 会先停止接受新连接并给在途 HTTP 请求有限时间排空；
-//	这些在途请求仍在通过共享 grpc.ClientConn 等待 Worker Generate 返回。
-//	若提前关闭 ClientConn，会把原本可以在排空窗口内正常完成的在途推理强行中断；
-//	若排空超时，httpserver.Serve 会先取消剩余请求的 BaseContext（传递到 RPC）并强制关闭 HTTP 连接，
-//	随后在此安全关闭共享 ClientConn，避免连接泄漏。
+// serveGateway 借用只读的 gateway.UnaryWorkerClient 装配 Gin Router 并运行 HTTP 生命周期。
+// 本函数不持有也不关闭 workerClient，确保连接释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
 func serveGateway(
 	ctx context.Context,
 	cfg config.GatewayConfig,
-	workerClient closableWorkerClient,
+	workerClient gateway.UnaryWorkerClient,
 	ln net.Listener,
 	logger *slog.Logger,
 	shutdownTimeout time.Duration,
@@ -138,12 +163,5 @@ func serveGateway(
 		"request_timeout", cfg.RequestTimeout.String(),
 	)
 
-	serveErr := httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
-
-	// HTTP 已停止监听并完成排空（或超时强停）后，再关闭复用的 Worker gRPC ClientConn。
-	if closeErr := workerClient.Close(); closeErr != nil {
-		logger.Warn("close worker client conn failed", "err", closeErr)
-	}
-
-	return serveErr
+	return httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
 }
