@@ -4,19 +4,19 @@
 
 ## 待处理
 
-### A3-04 · P1 · gRPC 先退出时，管理 HTTP 的排空预算被缩短
-
-**状态**　静态审查发现于 `85b4026`，待复现。位置见 [serveDualWithConfig](../cmd/worker/main.go) 中的 `if forceCtx == nil`。
-
-**触发条件**　管理 HTTP 仍有请求在处理，gRPC 没有在途请求。收到停机信号后，gRPC 立即完成优雅关闭。此时 HTTP 原本还有接近 5 秒的默认排空时间。
-
-**原因与影响**　协调器在 gRPC 结束后立即创建 2 秒的强制回收上下文，并用它等待 HTTP。若 HTTP 需要 3 秒，协调器可能提前执行 Close，导致请求中断和进程报错。当前管理端只有轻量健康检查，正常情况下不易触发。
-
-**建议回归**　用可控 Handler 阻塞一个真实 HTTP 请求，保持 gRPC 空闲。为测试注入短强制预算和较长优雅预算。确认 Listener 关闭后，让请求跨过强制预算但仍在优雅预算内完成，断言 HTTP 200、协调器返回 nil、端口均可重新绑定。再测两端角色互换及真正超时。等待必须有截止时间。
-
-**建议修复**　两端共享同一个优雅截止时间。仅在该期限耗尽且仍有未退出服务时进入强制阶段。已完成的服务不应缩短另一端的预算。
+暂无。
 
 ## A3 · Worker 准入与停机
+
+### A3-04 · P1 · gRPC 先退出时，管理 HTTP 的排空预算被缩短
+
+**状态**　已实际复现并修复（`fix(worker): [A3] 保证双服务共享完整的优雅停机预算`），待 GPT 复审。
+
+**触发与复现**　在 `9597427` 上不修改生产代码，以 `ShutdownTimeout=600ms`、`forceReclaimTimeout=50ms`、gRPC 空闲且管理 HTTP 持有阻塞请求运行 `TestServeDualSharedGracefulBudget`；实测约 `0.06s` 即因 `forceCtx` 到期提前取消 HTTP Handler 并触发 `Close`，稳定复现缺陷。
+
+**根因**　[serveDualWithConfig](../cmd/worker/main.go) 原先在 `select` 等待 `grpcGracefulDone` 返回后即立即进入 `if forceCtx == nil`，创建时长为 `forceReclaimTimeout` 的强制回收上下文并用其等待 `httpShutdownErrCh`，使已完成的一端缩短了另一端的正常优雅排空预算。
+
+**修复与回归**　重构为显式两阶段协调：阶段 A（`gracefulLoop`）让管理 HTTP `Shutdown` 与 gRPC `GracefulStop` 并发共享同一个 `shutdownCtx`，任一端先完成只标记自身就绪而不缩短另一端预算；仅当两端均完成或 `shutdownCtx` 真正到期后，才进入有界的阶段 B（`forceCtx`，时长 `forceReclaimTimeout`）执行强停与协程回收。[Worker 停机测试](../cmd/worker/main_test.go) 新增 `TestServeDualSharedGracefulBudget`，覆盖 gRPC 先结束保 HTTP 完整预算（返回 200、协调器返回 `nil`、双端口重绑）、HTTP 先结束保 gRPC 完整预算对称场景，以及 HTTP 真超时强关有界退出，并保留全部既有强停与不合作执行器回归测试。
 
 ### A3-01 · P1 · 强停后仍可能无限等待
 
@@ -38,7 +38,7 @@
 
 **修复与回归**　`ec91d18` 在 [Generate](../internal/grpcserver/server.go) 准入前调用可选 RequestValidator。Mock 自行定义文本规则，显式空串仍合法。TestGenerateMockSemanticValidationBeforeAdmission 验证两种负载下的错误码和执行次数。Validate 与 Generate 复用同一提取函数，成功路径仍会调用两次。
 
-**A3 证据范围**　开发方报告修复后 Worker 进程包通过 10 轮竞态测试，gRPC 服务包通过 20 轮，集成测试通过 10 轮。修复前新增测试首先因缺少新接口而编译失败，不能当作旧版运行时故障的复现记录。A3-04 未包含在这些验证中。
+**A3 证据范围**　A3-04 已在未改生产代码前通过真实运行测试复现；修复后执行 `cmd/worker` 20 轮 `-race`、`internal/grpcserver` 20 轮 `-race`、`tests/integration` 10 轮及全量 `make check`（含 `-race`）。A3-01～A3-03 修复前新增测试为接口缺失导致的编译失败，不作为旧版运行期复现记录，其修复后行为由对应回归测试验证。
 
 ## A2 · 协议与生成
 

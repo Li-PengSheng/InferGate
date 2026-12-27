@@ -222,6 +222,383 @@ func (l *injectFailListener) Close() error {
 
 func (l *injectFailListener) Addr() net.Addr { return l.raw.Addr() }
 
+// notifyCloseListener 包装真实 TCP Listener，在 Close 完成后关闭 closed 通道，
+// 用于确定性观测 Shutdown / GracefulStop 已经停止接受新连接。
+type notifyCloseListener struct {
+	net.Listener
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func newNotifyCloseListener(t *testing.T) *notifyCloseListener {
+	t.Helper()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	return &notifyCloseListener{
+		Listener: raw,
+		closed:   make(chan struct{}),
+	}
+}
+
+func (l *notifyCloseListener) Close() error {
+	err := l.Listener.Close()
+	l.closeOnce.Do(func() { close(l.closed) })
+	return err
+}
+
+func TestServeDualSharedGracefulBudget(t *testing.T) {
+	// A3-04 回归测试：验证管理 HTTP 与内部 gRPC 共享同一份完整优雅排空预算（ShutdownTimeout），
+	// 任一端提前完成绝不缩短另一端的优雅排空时间；仅当优雅预算真正耗尽时才进入有界强制回收。
+	t.Run("gRPC 空闲先结束时管理 HTTP 仍保有完整优雅排空预算", func(t *testing.T) {
+		adminLn := newNotifyCloseListener(t)
+		grpcLn := newNotifyCloseListener(t)
+		adminAddr := adminLn.Addr().String()
+		grpcAddr := grpcLn.Addr().String()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		handlerCanceled := make(chan struct{})
+		var relOnce sync.Once
+		doRelease := func() { relOnce.Do(func() { close(release) }) }
+
+		adminHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			select {
+			case <-release:
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+				close(handlerCanceled)
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		})
+
+		adm, _ := worker.NewAdmission(2)
+		// 故意设置优雅预算（600ms）远大于强制回收预算（50ms），
+		// 若 gRPC 先结束后误用 forceReclaimTimeout 等待 HTTP，则 HTTP 会在 50ms 时被提前强杀。
+		cfg := config.WorkerConfig{
+			WorkerID:        "w-shared-http",
+			MaxConcurrency:  2,
+			ShutdownTimeout: 600 * time.Millisecond,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, adminHandler, cfg, adm, funcExecutor{}, discardLogger(), 50*time.Millisecond)
+		}()
+
+		type httpRes struct {
+			status int
+			err    error
+		}
+		client := &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
+		reqDone := make(chan httpRes, 1)
+		go func() {
+			resp, err := client.Get("http://" + adminAddr + "/slow")
+			if err != nil {
+				reqDone <- httpRes{err: err}
+				return
+			}
+			_ = resp.Body.Close()
+			reqDone <- httpRes{status: resp.StatusCode}
+		}()
+
+		t.Cleanup(func() {
+			doRelease()
+			cancel()
+			client.CloseIdleConnections()
+		})
+
+		select {
+		case <-entered:
+		case res := <-reqDone:
+			t.Fatalf("HTTP request returned early before entering handler: %+v", res)
+		case err := <-serveDone:
+			t.Fatalf("serveDual exited prematurely: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for HTTP handler entry")
+		}
+
+		cancel()
+
+		// 确认 HTTP 与 gRPC 监听器均已关闭（停机已进入排空，且空闲 gRPC 已完成退出）。
+		select {
+		case <-adminLn.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for admin listener close")
+		}
+		select {
+		case <-grpcLn.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for grpc listener close")
+		}
+
+		// 等待超过 forceReclaimTimeout（50ms）但仍在 ShutdownTimeout（600ms）内，
+		// 验证 HTTP 请求既未被提前取消，协调器也未提前退出报错。
+		holdTimer := time.NewTimer(150 * time.Millisecond)
+		defer holdTimer.Stop()
+		select {
+		case <-handlerCanceled:
+			t.Fatal("A3-04: HTTP handler was canceled prematurely before ShutdownTimeout expired")
+		case err := <-serveDone:
+			t.Fatalf("A3-04: serveDual exited prematurely while HTTP was within ShutdownTimeout: %v", err)
+		case <-holdTimer.C:
+		}
+
+		doRelease()
+
+		select {
+		case res := <-reqDone:
+			if res.err != nil {
+				t.Fatalf("HTTP request failed during graceful drain: %v", res.err)
+			}
+			if res.status != http.StatusOK {
+				t.Fatalf("HTTP status = %d, want 200", res.status)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for HTTP response")
+		}
+
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Fatalf("serveDual() = %v, want nil", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for serveDual exit")
+		}
+
+		for _, addr := range []string{adminAddr, grpcAddr} {
+			ln, rebindErr := net.Listen("tcp", addr)
+			if rebindErr != nil {
+				t.Fatalf("port %s not reusable after clean drain: %v", addr, rebindErr)
+			}
+			_ = ln.Close()
+		}
+	})
+
+	t.Run("管理 HTTP 空闲先结束时 gRPC 仍保有完整优雅排空预算", func(t *testing.T) {
+		adminLn := newNotifyCloseListener(t)
+		grpcLn := newNotifyCloseListener(t)
+		adminAddr := adminLn.Addr().String()
+		grpcAddr := grpcLn.Addr().String()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		execCanceled := make(chan struct{})
+		var relOnce sync.Once
+		doRelease := func() { relOnce.Do(func() { close(release) }) }
+
+		exec := funcExecutor{
+			fn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				close(entered)
+				select {
+				case <-release:
+					return &inferencev1.GenerateResponse{
+						Model:        req.Model,
+						FinishReason: "stop",
+						Message:      &inferencev1.Message{Role: "assistant", Content: proto.String("grpc-drained")},
+					}, nil
+				case <-ctx.Done():
+					close(execCanceled)
+					return nil, ctx.Err()
+				}
+			},
+		}
+
+		adm, _ := worker.NewAdmission(2)
+		cfg := config.WorkerConfig{
+			WorkerID:        "w-shared-grpc",
+			MaxConcurrency:  2,
+			ShutdownTimeout: 600 * time.Millisecond,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), 50*time.Millisecond)
+		}()
+
+		conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			cancel()
+			doRelease()
+			<-serveDone
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		t.Cleanup(func() {
+			doRelease()
+			cancel()
+			_ = conn.Close()
+		})
+
+		client := inferencev1.NewInferenceServiceClient(conn)
+		callDone := make(chan error, 1)
+		go func() {
+			resp, err := client.Generate(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 16,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			})
+			if err == nil && (resp.Message == nil || resp.Message.Content == nil || *resp.Message.Content != "grpc-drained") {
+				err = errors.New("unexpected response content")
+			}
+			callDone <- err
+		}()
+
+		select {
+		case <-entered:
+		case err := <-callDone:
+			t.Fatalf("Generate returned early: %v", err)
+		case err := <-serveDone:
+			t.Fatalf("serveDual exited early: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for executor entry")
+		}
+
+		cancel()
+
+		select {
+		case <-adminLn.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for admin listener close")
+		}
+		select {
+		case <-grpcLn.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for grpc listener close")
+		}
+
+		holdTimer := time.NewTimer(150 * time.Millisecond)
+		defer holdTimer.Stop()
+		select {
+		case <-execCanceled:
+			t.Fatal("gRPC executor was canceled prematurely before ShutdownTimeout expired")
+		case err := <-serveDone:
+			t.Fatalf("serveDual exited prematurely while gRPC was within ShutdownTimeout: %v", err)
+		case <-holdTimer.C:
+		}
+
+		doRelease()
+
+		select {
+		case err := <-callDone:
+			if err != nil {
+				t.Fatalf("Generate failed during graceful drain: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Generate response")
+		}
+
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Fatalf("serveDual() = %v, want nil", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for serveDual exit")
+		}
+		if got := adm.Snapshot().ActiveRequests; got != 0 {
+			t.Fatalf("final active = %d, want 0", got)
+		}
+
+		for _, addr := range []string{adminAddr, grpcAddr} {
+			ln, rebindErr := net.Listen("tcp", addr)
+			if rebindErr != nil {
+				t.Fatalf("port %s not reusable after clean drain: %v", addr, rebindErr)
+			}
+			_ = ln.Close()
+		}
+	})
+
+	t.Run("管理 HTTP 请求真正超过优雅预算时触发强制关闭并有界退出", func(t *testing.T) {
+		adminLn := newNotifyCloseListener(t)
+		grpcLn := newNotifyCloseListener(t)
+		adminAddr := adminLn.Addr().String()
+		grpcAddr := grpcLn.Addr().String()
+
+		entered := make(chan struct{})
+		handlerExited := make(chan struct{})
+		adminHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerExited)
+			close(entered)
+			<-r.Context().Done()
+		})
+
+		adm, _ := worker.NewAdmission(2)
+		cfg := config.WorkerConfig{
+			WorkerID:        "w-http-timeout",
+			MaxConcurrency:  2,
+			ShutdownTimeout: 80 * time.Millisecond,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, adminHandler, cfg, adm, funcExecutor{}, discardLogger(), 150*time.Millisecond)
+		}()
+
+		client := &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
+		reqDone := make(chan error, 1)
+		go func() {
+			resp, err := client.Get("http://" + adminAddr + "/stuck")
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			reqDone <- err
+		}()
+
+		t.Cleanup(func() {
+			cancel()
+			client.CloseIdleConnections()
+		})
+
+		select {
+		case <-entered:
+		case err := <-reqDone:
+			t.Fatalf("HTTP request returned early: %v", err)
+		case err := <-serveDone:
+			t.Fatalf("serveDual returned early: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stuck HTTP handler entry")
+		}
+
+		cancel()
+
+		select {
+		case err := <-serveDone:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("serveDual() error = %v, want DeadlineExceeded", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveDual did not exit after HTTP graceful budget expired")
+		}
+
+		select {
+		case <-handlerExited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stuck HTTP handler did not exit after forced close")
+		}
+		<-reqDone
+
+		for _, addr := range []string{adminAddr, grpcAddr} {
+			ln, rebindErr := net.Listen("tcp", addr)
+			if rebindErr != nil {
+				t.Fatalf("port %s not reusable after HTTP timeout forced close: %v", addr, rebindErr)
+			}
+			_ = ln.Close()
+		}
+	})
+}
+
 func TestServeDualForcedStopIgnoresCancelBoundedExit(t *testing.T) {
 	// P1-01 回归测试：执行器故意忽略 Context 取消时，强制停机必须在有限的
 	// ShutdownTimeout + forceReclaimTimeout 内返回错误，绝不永久阻塞在 GracefulStop，

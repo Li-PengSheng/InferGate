@@ -259,48 +259,88 @@ func serveDualWithConfig(
 	adm.BeginDrain()
 	healthSrv.Shutdown()
 
-	// 停机步骤 3：基于 context.Background 创建共享的优雅排空上下文（不复用已取消的信号 ctx）。
+	// 停机步骤 3：阶段 A —— 共享优雅排空（严格受同一个 shutdownCtx 截止时间约束）。
+	// 管理 HTTP 与内部 gRPC 并发执行 Shutdown / GracefulStop，任一端先完成只标记自身就绪，
+	// 绝不缩短另一端的优雅排空预算；仅当两端全部完成或 shutdownCtx 真正耗尽后才离开本阶段。
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()
 
-	// 无论哪一端触发停机，都必须对管理 HTTP 执行 Shutdown，以排空并清理已有活跃 HTTP 连接。
 	httpShutdownErrCh := make(chan error, 1)
 	go func() {
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			cancelHTTPReqs()
-			closeErr := httpSrv.Close()
-			httpShutdownErrCh <- fmt.Errorf("shutdown worker admin http: %w", errors.Join(err, closeErr))
-			return
-		}
-		httpShutdownErrCh <- nil
+		httpShutdownErrCh <- httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	// 无论哪一端触发停机，都必须对 gRPC 执行 GracefulStop，以排空并清理已有活跃连接和在途 RPC。
 	grpcGracefulDone := make(chan struct{})
 	go func() {
 		defer close(grpcGracefulDone)
 		grpcSrv.GracefulStop()
 	}()
 
-	var grpcShutdownErr error
-	var forceCtx context.Context
-	var cancelForce context.CancelFunc
+	var (
+		httpShutdownDone bool
+		httpShutdownErr  error
+		grpcDone         bool
+		grpcShutdownErr  error
+	)
 
-	select {
-	case <-grpcGracefulDone:
-		// 正常优雅排空完成：所有 gRPC 连接与在途 Handler 均已退出。
-	case <-shutdownCtx.Done():
-		// 停机步骤 4：超过优雅排空预算，进入严格有界的强制回收阶段（总时长上界为
-		// cfg.ShutdownTimeout + forceReclaimTimeout）。
+gracefulLoop:
+	for !(httpShutdownDone && grpcDone) {
+		var httpCh <-chan error
+		if !httpShutdownDone {
+			httpCh = httpShutdownErrCh
+		}
+		var grpcCh <-chan struct{}
+		if !grpcDone {
+			grpcCh = grpcGracefulDone
+		}
+
+		select {
+		case err := <-httpCh:
+			httpShutdownDone = true
+			if err != nil {
+				httpShutdownErr = fmt.Errorf("shutdown worker admin http: %w", err)
+			}
+		case <-grpcCh:
+			grpcDone = true
+		case <-shutdownCtx.Done():
+			break gracefulLoop
+		}
+	}
+
+	// 停机步骤 4：阶段 B —— 有界强制回收与收尾（共享一个 forceCtx，时长为 forceReclaimTimeout）。
+	//   - 若阶段 A 两端均已在优雅预算内正常退出，此处仅作为 serveErrCh 回收的兜底上界（正常路径立即就绪）；
+	//   - 若优雅预算耗尽仍有服务未完成，则进入强制回收，总停机上界严格受 cfg.ShutdownTimeout + forceReclaimTimeout 约束。
+	forceCtx, cancelForce := context.WithTimeout(context.Background(), forceReclaimTimeout)
+	defer cancelForce()
+
+	if !httpShutdownDone || httpShutdownErr != nil {
+		if !httpShutdownDone {
+			httpShutdownErr = fmt.Errorf("worker admin http graceful shutdown timed out: %w", shutdownCtx.Err())
+		}
+		cancelHTTPReqs()
+		if closeErr := httpSrv.Close(); closeErr != nil {
+			httpShutdownErr = errors.Join(httpShutdownErr, fmt.Errorf("force close worker admin http: %w", closeErr))
+		}
+		if !httpShutdownDone {
+			select {
+			case err := <-httpShutdownErrCh:
+				httpShutdownDone = true
+				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+					httpShutdownErr = errors.Join(httpShutdownErr, fmt.Errorf("shutdown worker admin http: %w", err))
+				}
+			case <-forceCtx.Done():
+				httpShutdownErr = errors.Join(httpShutdownErr, fmt.Errorf("wait worker admin http shutdown: %w", forceCtx.Err()))
+			}
+		}
+	}
+
+	if !grpcDone {
 		logger.Warn("worker grpc graceful stop timed out, entering bounded forced reclaim",
 			"grpc_addr", grpcAddr,
 			"shutdown_timeout", cfg.ShutdownTimeout.String(),
 			"force_reclaim_timeout", forceReclaimTimeout.String(),
 		)
 		grpcShutdownErr = fmt.Errorf("grpc graceful stop timed out: %w", shutdownCtx.Err())
-
-		forceCtx, cancelForce = context.WithTimeout(context.Background(), forceReclaimTimeout)
-		defer cancelForce()
 
 		// 取消在途执行器上下文并异步调用 grpcSrv.Stop 关闭所有 gRPC 传输层。
 		cancelForceStop()
@@ -327,21 +367,6 @@ func serveDualWithConfig(
 		if err := waitDone(forceCtx, grpcGracefulDone); err != nil {
 			grpcShutdownErr = errors.Join(grpcShutdownErr, fmt.Errorf("wait grpc graceful stop after forced stop: %w", err))
 		}
-	}
-
-	// 若未进入强停阶段，为剩余回收通道建立兜底有界等待（正常路径下这些通道此时均已就绪）。
-	if forceCtx == nil {
-		forceCtx, cancelForce = context.WithTimeout(context.Background(), forceReclaimTimeout)
-		defer cancelForce()
-	}
-
-	var httpShutdownErr error
-	select {
-	case httpShutdownErr = <-httpShutdownErrCh:
-	case <-forceCtx.Done():
-		cancelHTTPReqs()
-		_ = httpSrv.Close()
-		httpShutdownErr = fmt.Errorf("wait worker admin http shutdown: %w", forceCtx.Err())
 	}
 
 	var httpServeErr, grpcServeErr error
