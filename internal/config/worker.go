@@ -1,18 +1,30 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"math"
+	"os"
 	"strconv"
+	"strings"
+	"time"
 )
 
 // Worker 配置环境变量名与内置默认值。
 const (
 	// EnvWorkerAdminAddr 指定 Worker 管理 HTTP 监听地址（提供 /healthz 等管理端点）。
 	EnvWorkerAdminAddr = "INFERGATE_WORKER_ADMIN_ADDR"
-	// EnvWorkerGRPCAddr 指定 Worker 内部 gRPC 监听地址（A1 仅校验，A3 实际启动监听）。
+	// EnvWorkerGRPCAddr 指定 Worker 内部 gRPC 监听地址。
 	EnvWorkerGRPCAddr = "INFERGATE_WORKER_GRPC_ADDR"
 	// EnvWorkerMaxConcurrency 指定单个 Worker 实例的本地硬并发上限（单位：请求数）。
 	EnvWorkerMaxConcurrency = "INFERGATE_WORKER_MAX_CONCURRENCY"
+	// EnvWorkerMockDelay 指定 Mock 执行器的单次模拟推理时延（Go duration 格式，如 "0s"、"100ms"、"1s"）。
+	EnvWorkerMockDelay = "INFERGATE_WORKER_MOCK_DELAY"
+	// EnvWorkerID 指定 Worker 实例的稳定唯一标识；未设置时在启动期生成一次本地默认标识。
+	EnvWorkerID = "INFERGATE_WORKER_ID"
+	// EnvWorkerShutdownTimeout 指定收到 SIGINT/SIGTERM 后 HTTP 与 gRPC 共享的排空停机预算。
+	EnvWorkerShutdownTimeout = "INFERGATE_WORKER_SHUTDOWN_TIMEOUT"
 
 	// DefaultWorkerAdminAddr 是 Worker 管理 HTTP 的默认监听地址。
 	DefaultWorkerAdminAddr = ":9091"
@@ -20,6 +32,10 @@ const (
 	DefaultWorkerGRPCAddr = ":50051"
 	// DefaultWorkerMaxConcurrency 是单个 Worker 实例的默认并发上限（单位：请求数）。
 	DefaultWorkerMaxConcurrency = 4
+	// DefaultWorkerMockDelay 是 Mock 执行器的默认模拟推理时延（单位：时长，默认 1s）。
+	DefaultWorkerMockDelay = time.Second
+	// DefaultWorkerShutdownTimeout 是 Worker 优雅停机的默认共享排空预算（默认 5s）。
+	DefaultWorkerShutdownTimeout = 5 * time.Second
 )
 
 // WorkerConfig 保存 Worker 进程的启动配置。
@@ -28,12 +44,17 @@ type WorkerConfig struct {
 	// AdminAddr 为 Worker 管理 HTTP 服务监听地址（host:port，默认 ":9091"）。
 	AdminAddr string
 	// GRPCAddr 为 Worker 内部 gRPC 服务监听地址（host:port，默认 ":50051"）。
-	// A1 阶段尚未引入 Protobuf 与 gRPC 服务，因此只做格式校验和端口冲突检查而不实际监听，
-	// 这样既避免提前构建未来阶段框架，又能在部署清单配错 gRPC 地址时立刻暴露问题。
 	GRPCAddr string
-	// MaxConcurrency 为单实例本地硬并发执行上限（单位：请求数，默认 4，必须 > 0）。
-	// A1 阶段仅在启动时校验，确保非法容量无法通过配置检查；A3 将据此执行本地准入限制。
+	// MaxConcurrency 为单实例本地硬并发执行上限（单位：请求数，默认 4，范围 [1, math.MaxInt32]）。
+	// A2 协议 StatusResponse.max_concurrency 为 int32，因此启动期即限制在 int32 正整数范围内，
+	// 防止 64 位平台上发生静默截断，且准入组件采用计数器而非按容量预分配切片，避免大值耗尽内存。
 	MaxConcurrency int
+	// MockDelay 为 Mock 执行器模拟单次推理耗时的时长（默认 1s，必须 >= 0，零值表示立即返回）。
+	MockDelay time.Duration
+	// WorkerID 为当前 Worker 实例生命周期内固定不变的标识（未来 K8s 环境可由 Downward API 注入 Pod UID）。
+	WorkerID string
+	// ShutdownTimeout 为收到停机信号后排空 HTTP 与 gRPC 在途请求的共享时间上限（默认 5s，必须 > 0）。
+	ShutdownTimeout time.Duration
 }
 
 // LoadWorker 从环境变量加载并校验 Worker 配置。
@@ -69,10 +90,64 @@ func LoadWorker() (WorkerConfig, error) {
 	if err != nil {
 		return WorkerConfig{}, err
 	}
+	if maxConcurrency > math.MaxInt32 {
+		return WorkerConfig{}, fmt.Errorf("%s: must not exceed %d", EnvWorkerMaxConcurrency, math.MaxInt32)
+	}
+
+	mockDelayRaw, err := lookupOrDefault(EnvWorkerMockDelay, DefaultWorkerMockDelay.String())
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	mockDelay, err := parseNonNegativeDuration(EnvWorkerMockDelay, mockDelayRaw)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
+	workerID, err := loadWorkerID()
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
+	shutdownTimeoutRaw, err := lookupOrDefault(EnvWorkerShutdownTimeout, DefaultWorkerShutdownTimeout.String())
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	shutdownTimeout, err := parsePositiveDuration(EnvWorkerShutdownTimeout, shutdownTimeoutRaw)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
 
 	return WorkerConfig{
-		AdminAddr:      adminAddr,
-		GRPCAddr:       grpcAddr,
-		MaxConcurrency: maxConcurrency,
+		AdminAddr:       adminAddr,
+		GRPCAddr:        grpcAddr,
+		MaxConcurrency:  maxConcurrency,
+		MockDelay:       mockDelay,
+		WorkerID:        workerID,
+		ShutdownTimeout: shutdownTimeout,
 	}, nil
+}
+
+// loadWorkerID 解析可选的 INFERGATE_WORKER_ID；未设置时在启动期生成一次带主机名、PID 与随机后缀的
+// 本地唯一标识，确保同机多实例不冲突且整个进程生命周期内 GetStatus 返回值稳定不变。
+func loadWorkerID() (string, error) {
+	val, ok := os.LookupEnv(EnvWorkerID)
+	if !ok {
+		return defaultWorkerID(), nil
+	}
+	if val == "" || strings.TrimSpace(val) != val {
+		return "", fmt.Errorf("%s: must not be empty or contain leading/trailing whitespace", EnvWorkerID)
+	}
+	return val, nil
+}
+
+func defaultWorkerID() string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "local"
+	}
+	var suffix [4]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Sprintf("worker-%s-%d", host, os.Getpid())
+	}
+	return fmt.Sprintf("worker-%s-%d-%s", host, os.Getpid(), hex.EncodeToString(suffix[:]))
 }
