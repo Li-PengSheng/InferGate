@@ -4,8 +4,8 @@
 
 ## Phase 1 · Day 1–4 · 双进程与 Unary RPC
 
-- [ ] A1 建立单 Go Module、cmd/gateway 和 cmd/worker。分别读取配置，验证地址和容量，提供进程健康检查。两个二进制可单独启动和响应 SIGTERM。
-- [ ] A2 使用 proto3 optional 保留 content 与 usage 计数存在性。编写 inference.v1 契约、Buf 配置和可重复生成命令。验证中文、换行、空内容、函数参数 JSON 的 Protobuf 往返。
+- [x] A1 建立单 Go Module、cmd/gateway 和 cmd/worker。分别读取配置，验证地址和容量，提供进程健康检查。两个二进制可单独启动和响应 SIGTERM。（已验收合并：`568a4b1`）
+- [x] A2 使用 proto3 optional 保留 content 与 usage 计数存在性。编写 inference.v1 契约、Buf 配置和可重复生成命令。验证中文、换行、空内容、函数参数 JSON 的 Protobuf 往返。
 - [ ] A3 Worker 注册 Generate、GetStatus 和标准 Health，提供可控时延的 Mock 执行器与本地硬并发限制。饱和时立即返回带原因的 ResourceExhausted。
 - [ ] A4 Gateway 接入 Gin、静态鉴权和模型映射。真实 TCP 跑通 HTTP → gRPC → Mock，核对文本原文和 400、404、429、503、504 映射。
 

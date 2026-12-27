@@ -1,0 +1,255 @@
+syntax = "proto3";
+
+package inference.v1;
+
+option go_package = "github.com/Li-PengSheng/InferGate/gen/inference/v1;inferencev1";
+
+// InferenceService 定义 Gateway 与本地/模拟 Worker 之间的内部 gRPC 推理契约。
+//
+// 职责与失败语义边界：
+//   - 流式与非流式由 RPC 方法区分（Generate vs GenerateStream），不在请求体中重复携带 stream 标志。
+//   - 所有执行失败、准入拒绝与取消均通过标准 gRPC Status 及 google.rpc.ErrorInfo 传达，
+//     不在业务消息中新增错误字符串字段，禁止调用方依赖错误文案匹配状态。
+//   - 协议中绝不透传外部调用方 API Key，也不包含鉴权凭据。
+service InferenceService {
+  // Generate 执行单次非流式推理，待完整结果与可选用量就绪后返回。
+  rpc Generate(GenerateRequest) returns (GenerateResponse);
+
+  // GenerateStream 执行服务端流式推理，按顺序推送若干增量帧（delta）与唯一终帧（final）。
+  // Gateway 必须收到合法 final 且读取到正常 EOF 后才可将本次流式推理记为成功。
+  rpc GenerateStream(GenerateRequest) returns (stream GenerateChunk);
+
+  // GetStatus 返回 Worker 实例的容量上限、监控对账计数、接收状态及显存保护快照。
+  rpc GetStatus(StatusRequest) returns (StatusResponse);
+}
+
+// GenerateRequest 表示一次发往 Worker 的推理请求，由 Generate 与 GenerateStream 共用。
+message GenerateRequest {
+  // Gateway 入口生成的唯一内部请求 ID，用于跨进程日志与追踪关联。
+  string request_id = 1;
+
+  // 经 Gateway 按模型别名映射后传给后端执行器的实际模型标识。
+  string model = 2;
+
+  // 按对话发生顺序排列的消息列表（支持 system、user、assistant、tool）。
+  repeated Message messages = 3;
+
+  // 可选的函数工具定义列表；v1 仅支持函数类型工具，网关与 Worker 不执行工具本身。
+  repeated Tool tools = 4;
+
+  // Gateway 按池配置与请求参数一次性解析后的最终生效最大输出上限（正整数，单位：token）。
+  // 调度工作量预留、RPC 传输与后端执行必须共用该值，Worker 不重新应用默认值或静默截断。
+  int32 max_tokens = 5;
+}
+
+// Message 表示对话中的单条消息。
+message Message {
+  // 消息角色，v1 支持 "system"、"user"、"assistant"、"tool"。
+  string role = 1;
+
+  // 原始 UTF-8 文本内容；传输层不做 TrimSpace 或二次转义。
+  // 使用 proto3 optional 严格保留字段存在性：
+  //   - 无文本的 assistant 工具调用在 RPC 中省略本字段（HasContent == false），对外恢复为 JSON null；
+  //   - 显式空字符串 "" 会保留存在性（HasContent == true && content == ""）。
+  // 调用方转换时必须检查字段存在性，禁止仅凭 getter 返回空串判断。
+  optional string content = 2;
+
+  // 当 role 为 "tool" 时，指向所回应的 assistant ToolCall.id，用于多轮工具回填关联。
+  string tool_call_id = 3;
+
+  // 当 role 为 "assistant" 时携带的函数工具调用列表。
+  repeated ToolCall tool_calls = 4;
+}
+
+// Tool 定义模型可调用的单个工具（v1 仅支持函数工具）。
+message Tool {
+  // 工具类型，v1 固定为 "function"。
+  string type = 1;
+
+  // 函数工具的元信息与参数 Schema。
+  FunctionDefinition function = 2;
+}
+
+// FunctionDefinition 描述单个可调用函数的名称、说明及参数 Schema。
+message FunctionDefinition {
+  // 函数名称。
+  string name = 1;
+
+  // 供模型理解工具用途的原始文本描述。
+  string description = 2;
+
+  // 函数参数的 JSON Schema，以原始 UTF-8 JSON 字符串保存，
+  // 避免二次 JSON 编码、额外引号或转义丢失。
+  string parameters_json = 3;
+}
+
+// ToolCall 表示模型在 assistant 消息中发起的一次具体工具调用。
+message ToolCall {
+  // 本次工具调用的唯一 ID，供后续 tool 角色消息通过 tool_call_id 回填。
+  string id = 1;
+
+  // 工具类型，v1 固定为 "function"。
+  string type = 2;
+
+  // 具体调用的函数名称与参数 JSON 字符串。
+  FunctionCall function = 3;
+}
+
+// FunctionCall 描述单次函数调用的目标函数与实参。
+message FunctionCall {
+  // 被调用的函数名称。
+  string name = 1;
+
+  // 函数调用参数，以原始 UTF-8 JSON 字符串原样保存，
+  // 保留原始转义与数值文本，禁止二次序列化或改写精度。
+  string arguments_json = 2;
+}
+
+// Usage 表示模型返回的 token 用量统计。
+// 三个计数字段均使用 proto3 optional，与 Usage 消息本身的可选存在性共同区分：
+//   1. Usage 整体缺失（上游未提供任何用量）；
+//   2. Usage 存在但单个计数缺失；
+//   3. 单个计数为显式零值 0；
+//   4. 单个计数为正整数。
+// 严禁将缺失的用量填成实测零值。
+message Usage {
+  // 输入提示 token 数（单位：token）。
+  optional int64 prompt_tokens = 1;
+
+  // 生成补全 token 数（单位：token）。
+  optional int64 completion_tokens = 2;
+
+  // 总 token 数（单位：token）。
+  optional int64 total_tokens = 3;
+}
+
+// GenerateResponse 表示非流式 Generate RPC 的完整响应。
+message GenerateResponse {
+  // 实际完成本次推理的后端模型标识（Gateway 对外 HTTP 仍映射回配置别名）。
+  string model = 1;
+
+  // 模型生成的 assistant 消息（保留 optional content 与 tool_calls）。
+  Message message = 2;
+
+  // 终止原因，如 "stop"、"length"、"tool_calls"。
+  string finish_reason = 3;
+
+  // 可选 token 用量统计；上游未返回时省略（nil），不以零值伪造。
+  Usage usage = 4;
+}
+
+// GenerateChunk 表示 GenerateStream 单次推送的流式消息单元。
+//
+// oneof payload 仅约束单条消息只能在增量帧（delta）与终帧（final）之间二选一；
+// 整条流的合法顺序校验（缺 final、重复 final、final 后再发 delta 及正常 EOF）由流式传输层状态机负责。
+message GenerateChunk {
+  oneof payload {
+    // 增量内容帧，可携带角色、文本片段或按 index 归并的工具调用片段。
+    DeltaChunk delta = 1;
+
+    // 流式终帧，携带终止原因与可选用量；发送后服务端应正常结束流（EOF）。
+    FinalChunk final = 2;
+  }
+}
+
+// DeltaChunk 表示流式输出中的单个增量片段。
+message DeltaChunk {
+  // 可选角色增量（通常仅出现在首个增量帧，如 "assistant"）；
+  // 使用 optional 区分本帧未携带角色与显式角色值。
+  optional string role = 1;
+
+  // 可选文本内容增量；使用 optional 严格区分“本帧无文本（如纯角色帧或纯工具帧）”与“显式空串 ""”。
+  optional string content = 2;
+
+  // 按 index 标识的工具调用增量列表，支持单帧携带多个并发工具调用分片。
+  repeated ToolCallDelta tool_calls = 3;
+}
+
+// ToolCallDelta 表示流式输出中单个工具调用的增量分片。
+message ToolCallDelta {
+  // 工具调用在当前回复中的 0-based 序号，用于将跨帧分片归并到同一工具调用。
+  int32 index = 1;
+
+  // 工具调用 ID（通常在对应 index 的首帧提供，后续参数分片帧可为空串）。
+  string id = 2;
+
+  // 工具类型，如 "function"（通常在首帧提供）。
+  string type = 3;
+
+  // 函数名称或名称增量。
+  string function_name = 4;
+
+  // 函数参数 JSON 增量分片；单帧允许是不完整的 JSON 片段，
+  // 禁止对单个分片做完整 JSON 校验，接收端按顺序原样拼接。
+  string arguments_delta = 5;
+}
+
+// FinalChunk 表示流式推理的终止汇总帧。
+message FinalChunk {
+  // 终止原因，如 "stop"、"length"、"tool_calls"。
+  string finish_reason = 1;
+
+  // 可选 token 用量统计；上游未提供时省略（nil）。
+  Usage usage = 2;
+}
+
+// StatusRequest 为 GetStatus RPC 的空请求消息。
+message StatusRequest {}
+
+// GpuGuardState 表示 Worker 本地 GPU 显存准入保护的当前状态。
+enum GpuGuardState {
+  // 未指定默认值（仅用于 proto3 零值兼容占位，正常响应应使用具体状态）。
+  GPU_GUARD_STATE_UNSPECIFIED = 0;
+
+  // 未启用 GPU 显存保护（例如 Mock 执行器模式）。
+  GPU_GUARD_STATE_DISABLED = 1;
+
+  // 显存样本有效且未触发暂停阈值，允许接收新请求。
+  GPU_GUARD_STATE_OK = 2;
+
+  // 显存占比触发高水位保护（≥90% 且尚未回落至 ≤85%），暂停新派发。
+  GPU_GUARD_STATE_PAUSED = 3;
+
+  // 已启用显存保护但尚无首个有效样本或样本超过 5 秒未更新，视为不可用并暂停新派发。
+  GPU_GUARD_STATE_STALE = 4;
+}
+
+// StatusResponse 报告 Worker 实例的容量规格、监控对账指标、接收开关与 GPU 保护状态。
+message StatusResponse {
+  // Worker 实例稳定唯一标识（Kubernetes 环境下使用 Pod UID）。
+  string worker_id = 1;
+
+  // 单实例本地硬并发执行上限（单位：请求数）；Gateway 据此确定该实例可派发容量上限。
+  int32 max_concurrency = 2;
+
+  // Worker 当前正在执行的请求数（单位：请求数）。
+  // 重要边界：本字段仅用于监控观测与事后对账，严禁参与 Gateway 的调度排序、
+  // 名额扣减、覆盖 local_reserved 或阻止派发（防止旧满载快照阻塞新请求）。
+  int32 active_requests = 3;
+
+  // 表示执行器是否就绪且未处于停机排空或 GPU 资源保护状态。
+  // 注意：瞬时满载（active_requests == max_concurrency）时本字段仍保持 true，
+  // 不代表当前一定存在空闲执行名额；真实并发竞争由 Worker 在执行前独立硬限制。
+  bool accepting_requests = 4;
+
+  // 本次 Worker 状态快照的采样时间（单位：毫秒，时间基准：UTC Unix 纪元 1970-01-01T00:00:00Z）。
+  // Gateway 用于判断 Worker 状态轮询本身是否超过 5 秒过期，与 GPU 采样时间独立判定。
+  int64 status_sampled_at_unix_ms = 5;
+
+  // 是否启用了本地 GPU 显存保护（Mock 模式为 false，绑定 GPU 的 Ollama 模式为 true）。
+  bool gpu_guard_enabled = 6;
+
+  // 当前 GPU 显存准入保护状态。
+  GpuGuardState gpu_guard_state = 7;
+
+  // 可选 GPU 已用显存大小（单位：字节）；未开启检测或无有效样本时省略，与显式 0 字节可区分。
+  optional uint64 gpu_memory_used_bytes = 8;
+
+  // 可选 GPU 总显存大小（单位：字节）；未开启检测或无有效样本时省略，与显式 0 字节可区分。
+  optional uint64 gpu_memory_total_bytes = 9;
+
+  // 可选 GPU 显存样本采样时间（单位：毫秒，时间基准：UTC Unix 纪元 1970-01-01T00:00:00Z）。
+  // 与 status_sampled_at_unix_ms 严格分离：仅当取得有效 GPU 样本时设置，缺失表示尚未采集到首个有效样本；
+  // 状态轮询成功不代表 GPU 采样仍新鲜，两者各自按 5 秒阈值独立判断过期。
+  optional int64 gpu_sampled_at_unix_ms = 10;
+}
