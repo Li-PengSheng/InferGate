@@ -78,7 +78,7 @@ mise exec -- protoc-gen-go-grpc --version
 ├── internal/
 │   ├── backend/{mock.go, mock_test.go}         # 可取消确定性回显 Mock 执行器
 │   ├── config/{gateway.go, gateway_test.go, validate.go, worker.go, worker_test.go}
-│   ├── gateway/{dto.go, dto_test.go, errors.go, errors_test.go, limiter.go, limiter_test.go, router.go, router_test.go, slow_body_test.go}
+│   ├── gateway/{dto.go, dto_test.go, early_reject_test.go, errors.go, errors_test.go, limiter.go, limiter_test.go, router.go, router_test.go, slow_body_test.go}
 │   ├── grpcserver/{server.go, server_test.go}  # Generate / GetStatus RPC 与结构化错误映射
 │   ├── httpserver/{server.go, server_test.go}  # 公共 HTTP /healthz 与优雅停机
 │   ├── worker/{admission.go, admission_test.go, executor.go} # 非阻塞并发准入与 Unary 接口
