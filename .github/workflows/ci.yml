@@ -18,22 +18,24 @@ concurrency:
 
 jobs:
   check:
-    name: Go Check
+    name: Go & Proto Check
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      # 直接由 mise.toml 安装固定版本的 go、buf、protoc-gen-go 与 protoc-gen-go-grpc，
+      # 保证本地与 CI 共享同一份工具版本声明，不维护两套版本号。
+      - name: Set up toolchain from mise.toml
+        uses: jdx/mise-action@v5
         with:
-          go-version-file: go.mod
-          # A1 仅使用 Go 标准库，仓库中尚无 go.sum；待后续引入第三方依赖生成 go.sum 后再启用缓存。
-          cache: false
+          cache: true
+          github_token: ${{ github.token }}
 
-      - name: Verify Go version consistency with mise.toml
+      - name: Verify toolchain versions and mise/go.mod consistency
         run: |
+          set -eu
           mise_go=$(awk -F'"' '/^go[[:space:]]*=/ {print $2; exit}' mise.toml)
           mod_go=$(awk '/^go[[:space:]]+/ {print $2; exit}' go.mod)
           actual_go=$(go version | awk '{sub(/^go/, "", $3); print $3}')
@@ -41,6 +43,9 @@ jobs:
           echo "go.mod:    ${mod_go}"
           echo "actual:    ${actual_go}"
           go version
+          buf --version
+          protoc-gen-go --version
+          protoc-gen-go-grpc --version
           test -n "${mise_go}"
           test "${mise_go}" = "${mod_go}"
           test "${mise_go}" = "${actual_go}"
