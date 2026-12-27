@@ -1,0 +1,20 @@
+# Local secrets and machine-specific configuration
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+/kubeconfig
+
+# Local Go builds and test output
+/bin/
+/gateway
+/worker
+*.test
+*.prof
+/coverage.out
+/coverage.html
+
+# Keep raw experiments locally
+/experiments/raw/
