@@ -1,0 +1,182 @@
+// Package config 负责读取并校验 Gateway 与 Worker 的进程启动配置。
+//
+// 边界说明：
+//   - A1 阶段仅支持使用环境变量覆盖内置默认值，不读取 .env 文件或 YAML，不提供热更新。
+//   - 不持有全局可变配置单例；Gateway 与 Worker 各自独立加载自身字段，互不干扰。
+//   - 任何校验失败都只报告出错字段与原因，不打印完整配置，避免后续接入凭据时发生泄密。
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const (
+	minTCPPort = 1
+	maxTCPPort = 65535
+)
+
+// lookupOrDefault 读取单个环境变量。
+//
+// 必须使用 os.LookupEnv 而非 os.Getenv：os.Getenv 会把“变量未设置”与“显式赋值为空字符串”
+// 折叠成相同的 ""，导致部署脚本误把变量置空（例如 INFERGATE_GATEWAY_HTTP_ADDR=""）时
+// 静默回退到默认值而掩盖配置错误。这里严格区分两者：未设置时返回默认值，显式空值立即报错。
+func lookupOrDefault(envKey, defaultVal string) (string, error) {
+	val, ok := os.LookupEnv(envKey)
+	if !ok {
+		return defaultVal, nil
+	}
+	if val == "" {
+		return "", fmt.Errorf("%s: must not be empty", envKey)
+	}
+	return val, nil
+}
+
+// validateListenAddr 校验 host:port 形式的监听地址。
+//
+// 支持空主机（如 ":8080"）、合法 IPv4、带方括号的合法 IPv6 及合法主机名，
+// 端口必须为十进制整数且位于 [1, 65535]。校验失败时仅返回包含 envKey 的错误。
+func validateListenAddr(envKey, addr string) error {
+	if strings.TrimSpace(addr) != addr || addr == "" {
+		return fmt.Errorf("%s: invalid listen address format", envKey)
+	}
+
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s: invalid listen address format: %w", envKey, err)
+	}
+
+	if err := validateHost(envKey, addr, host); err != nil {
+		return err
+	}
+
+	port, err := parseStrictDecimalInt(portStr)
+	if err != nil || port < minTCPPort || port > maxTCPPort {
+		return fmt.Errorf("%s: port must be a decimal integer between %d and %d", envKey, minTCPPort, maxTCPPort)
+	}
+
+	return nil
+}
+
+// validateHost 校验 net.SplitHostPort 拆分出的主机部分。
+//
+// net.SplitHostPort 本身不校验主机合法性，例如 "[]:8080"、"[127.0.0.1]:8080"、
+// "999.999.999.999:8080" 或含空格的主机都会通过拆分，因此必须在此进一步约束。
+func validateHost(envKey, rawAddr, host string) error {
+	// 必须先检查方括号前缀再放行空主机：net.SplitHostPort("[]:8080") 会返回 host == ""，
+	// 若先判断 host == "" 会把非法的 "[]:8080" 误判为合法的空主机监听地址 ":8080"。
+	if strings.HasPrefix(rawAddr, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() {
+			return fmt.Errorf("%s: bracketed host must be a valid IPv6 address", envKey)
+		}
+		return nil
+	}
+
+	if host == "" {
+		return nil
+	}
+
+	// 未带方括号时，若能解析为 IP 地址，只允许 IPv4（裸 IPv6 已被 SplitHostPort 拒绝）。
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !ip.Is4() {
+			return fmt.Errorf("%s: IPv6 host must be enclosed in brackets", envKey)
+		}
+		return nil
+	}
+
+	if !isValidHostname(host) {
+		return fmt.Errorf("%s: invalid host in listen address", envKey)
+	}
+	return nil
+}
+
+// isValidHostname 按 RFC 1123 校验主机名，同时拒绝全数字顶级标签以避免误放行
+// "999.999.999.999" 这类非法 IPv4 字面量。
+func isValidHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if !isAlphaNum && c != '-' {
+				return false
+			}
+		}
+	}
+
+	// 最后一个标签不能全为数字，否则会把超出 255 的伪 IPv4 当成合法主机名。
+	last := labels[len(labels)-1]
+	if isAllASCIIDigits(last) {
+		return false
+	}
+	return true
+}
+
+// parsePositiveInt 解析十进制正整数容量配置，拒绝非数字字符、符号前缀、零值、负数及 int 溢出。
+func parsePositiveInt(envKey, raw string) (int, error) {
+	v, err := parseStrictDecimalInt(raw)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("%s: must be a positive decimal integer within int range", envKey)
+	}
+	return v, nil
+}
+
+// parseStrictDecimalInt 只接受纯 ASCII 十进制数字并转为 int。
+//
+// 不直接依赖 strconv.Atoi 是因为 Atoi 允许 "+64"、"-1" 等带符号形式；
+// 先做纯数字字节检查，再用 strconv.Atoi 精确检测 int 上界溢出。
+func parseStrictDecimalInt(raw string) (int, error) {
+	if len(raw) == 0 || !isAllASCIIDigits(raw) {
+		return 0, fmt.Errorf("not a base-10 unsigned integer")
+	}
+	return strconv.Atoi(raw)
+}
+
+func isAllASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalListenAddr 将已通过校验的监听地址规范化为“规范主机 + 十进制端口”，
+// 用于检测 Worker 的 AdminAddr 与 GRPCAddr 是否指向同一监听端点（包括 IPv6 等价写法）。
+// 调用方必须先通过 validateListenAddr 校验 addr。
+func canonicalListenAddr(addr string) string {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return addr
+	}
+	if host != "" {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			host = ip.String()
+		} else {
+			host = strings.ToLower(host)
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
