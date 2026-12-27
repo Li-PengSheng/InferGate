@@ -110,6 +110,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	engine.Use(safeRecoveryMiddleware(cfg.Logger))
 
 	engine.NoRoute(func(c *gin.Context) {
+		closeHTTP1ConnIfUnreadBody(c)
 		writeAPIError(c, APIError{
 			Status:  http.StatusNotFound,
 			Message: "route not found",
@@ -118,6 +119,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		})
 	})
 	engine.NoMethod(func(c *gin.Context) {
+		closeHTTP1ConnIfUnreadBody(c)
 		writeAPIError(c, APIError{
 			Status:  http.StatusMethodNotAllowed,
 			Message: "method not allowed",
@@ -171,6 +173,7 @@ func safeRecoveryMiddleware(logger *slog.Logger) gin.HandlerFunc {
 					"panic_type", fmt.Sprintf("%T", rec),
 				)
 				if !c.Writer.Written() {
+					closeHTTP1ConnIfUnreadBody(c)
 					writeAPIError(c, *newInternalError("internal_error", "internal server error"))
 				}
 				c.Abort()
@@ -203,6 +206,7 @@ func staticBearerAuthMiddleware(expectedKey string, logger *slog.Logger) gin.Han
 				"request_id", requestIDFromContext(c),
 				"path", c.FullPath(),
 			)
+			closeHTTP1ConnIfUnreadBody(c)
 			writeAPIError(c, *newUnauthorizedError("invalid or missing bearer api key"))
 			c.Abort()
 			return
@@ -228,6 +232,7 @@ func entryHandlerLimitMiddleware(limiter *HandlerLimiter, logger *slog.Logger) g
 				"request_id", requestIDFromContext(c),
 				"path", c.FullPath(),
 			)
+			closeHTTP1ConnIfUnreadBody(c)
 			writeAPIError(c, *newMaxHandlersError())
 			c.Abort()
 			return
@@ -258,21 +263,21 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 				)
 				return
 			}
-			c.Header("Connection", "close")
+			closeHTTP1ConnIfUnreadBody(c)
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
 		}
 		if !time.Now().Before(effectiveDeadline) {
-			c.Header("Connection", "close")
+			closeHTTP1ConnIfUnreadBody(c)
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
 		}
 
 		// 阶段 1：1 MiB 请求体硬限制与真实连接读截止时间。
-		// 对已声明超限的 Content-Length 直接快速拒绝，并显式设置 Connection: close，
+		// 对已声明超限的 Content-Length 直接快速拒绝，并在 HTTP/1.x 下显式设置 Connection: close，
 		// 防止 net/http 在 finishRequest 时尝试排空未读请求体（最多 256 KiB）导致被慢客户端阻塞。
 		if c.Request.ContentLength > MaxRequestBodyBytes {
-			c.Header("Connection", "close")
+			closeHTTP1Conn(c)
 			writeAPIError(c, *newRequestTooLargeError())
 			return
 		}
@@ -308,14 +313,14 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			// 时会同步调用 cr.conn.cancelCtx()，导致 reqCtx.Err() 也变成 context.Canceled。
 			// 若先检查 reqCtx.Err()，会把真实的慢请求体超时误判为客户端取消并吞掉 504 响应。
 			if apiErr.Status == http.StatusGatewayTimeout || apiErr.Status == http.StatusRequestEntityTooLarge {
-				// 读超时或超限时 TCP 流上仍残留未读请求体，必须声明 Connection: close，
+				// 读超时或超限时 TCP 流上仍残留未读请求体，必须在 HTTP/1.x 下声明 Connection: close，
 				// 防止 net/http 在 finishRequest 阶段尝试排空未读字节导致再次阻塞或破坏 Keep-Alive 帧边界。
-				c.Header("Connection", "close")
+				closeHTTP1Conn(c)
 				writeAPIError(c, *apiErr)
 				return
 			}
 			if errors.Is(reqCtx.Err(), context.Canceled) {
-				c.Header("Connection", "close")
+				closeHTTP1Conn(c)
 				cfg.Logger.Info("gateway request cancelled while reading body",
 					"request_id", reqID,
 					"outcome", "cancelled",
@@ -395,6 +400,45 @@ func extractBearerToken(header string) (string, bool) {
 
 func writeAPIError(c *gin.Context, apiErr APIError) {
 	c.JSON(apiErr.Status, apiErr.Response())
+}
+
+// closeHTTP1Conn 在 HTTP/1.x 连接上设置 Connection: close 并立即过期底层读截止时间，
+// 严禁向 HTTP/2+ 响应写入连接级头（RFC 9113）。
+//
+// 为什么除了 Connection: close 还必须立即过期 ReadDeadline：
+//
+//	Go 标准库 net/http（server.go finishRequest + transfer.go body.Close）即使在设置了
+//	Connection: close（w.closeAfterReply == true）后，仍会在刷出响应之后调用 w.reqBody.Close()；
+//	当剩余请求体 <= 256 KiB 或为 chunked 时，body.Close() 仍会执行 io.CopyN(io.Discard, ..., 256KiB+1)。
+//	若慢客户端暂不发送剩余字节且未关闭连接，服务端连接协程会卡死在 finishRequest 中无法收尾。
+//	通过 http.ResponseController.SetReadDeadline(time.Now()) 仅过期读方向（不影响写回错误响应），
+//	可使 finishRequest 内的 body.Close() 立即返回 os.ErrDeadlineExceeded，随后经 net/http
+//	有界的 closeWriteAndWait（默认 500ms rstAvoidanceDelay）可靠关闭连接并退出服务协程。
+func closeHTTP1Conn(c *gin.Context) {
+	if c.Request == nil || c.Request.ProtoMajor >= 2 {
+		return
+	}
+	c.Header("Connection", "close")
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetReadDeadline(time.Now())
+}
+
+// closeHTTP1ConnIfUnreadBody 在 HTTP/1.x 提前拒绝路径检测到存在未消费请求体时，
+// 关闭连接并过期读截止时间（避免客户端响应被阻塞与服务端连接协程在 finishRequest 中挂起）。
+//
+// 复用取舍：
+//   - 仅当 HTTP/1.x 请求携带未消费请求体（ContentLength != 0 或存在 TransferEncoding）时触发；
+//   - 无请求体请求（如 GET /healthz、GET 404/405）及已读完正文的正常业务请求完全保持 Keep-Alive 复用。
+func closeHTTP1ConnIfUnreadBody(c *gin.Context) {
+	if c.Request == nil || c.Request.ProtoMajor >= 2 {
+		return
+	}
+	if c.Request.Body == nil || c.Request.Body == http.NoBody {
+		return
+	}
+	if c.Request.ContentLength != 0 || len(c.Request.TransferEncoding) > 0 {
+		closeHTTP1Conn(c)
+	}
 }
 
 func requestIDFromContext(c *gin.Context) string {
