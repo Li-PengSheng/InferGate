@@ -288,8 +288,9 @@ func TestGenerateValidationErrorsAndExecutorNeverCalled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMockExecutor: %v", err)
 	}
-	spyExec := &controllableExecutor{
-		fn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+	spyExec := &spyValidatingExecutor{
+		inner: mockExec,
+		onCall: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 			called.Add(1)
 			return mockExec.Generate(ctx, req)
 		},
@@ -300,9 +301,8 @@ func TestGenerateValidationErrorsAndExecutorNeverCalled(t *testing.T) {
 	defer cancel()
 
 	invalidCases := []struct {
-		name           string
-		req            *inferencev1.GenerateRequest
-		expectExecCall bool
+		name string
+		req  *inferencev1.GenerateRequest
 	}{
 		{
 			name: "缺少 model",
@@ -341,7 +341,6 @@ func TestGenerateValidationErrorsAndExecutorNeverCalled(t *testing.T) {
 				MaxTokens: 16,
 				Messages:  []*inferencev1.Message{{Role: "user", Content: nil}},
 			},
-			expectExecCall: true,
 		},
 	}
 
@@ -352,7 +351,7 @@ func TestGenerateValidationErrorsAndExecutorNeverCalled(t *testing.T) {
 			if status.Code(err) != codes.InvalidArgument {
 				t.Fatalf("Generate() code = %v (err=%v), want InvalidArgument", status.Code(err), err)
 			}
-			if !tc.expectExecCall && called.Load() != before {
+			if called.Load() != before {
 				t.Fatalf("executor was called %d -> %d for invalid request", before, called.Load())
 			}
 			st, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
@@ -363,6 +362,173 @@ func TestGenerateValidationErrorsAndExecutorNeverCalled(t *testing.T) {
 				t.Fatalf("active_requests = %d after invalid request, want 0", st.ActiveRequests)
 			}
 		})
+	}
+}
+
+// spyValidatingExecutor 包装真实的 MockExecutor，同时透传可选校验接口以观测非法请求是否绕过校验进入了 Generate。
+type spyValidatingExecutor struct {
+	inner  *backend.MockExecutor
+	onCall func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+}
+
+func (s *spyValidatingExecutor) Validate(req *inferencev1.GenerateRequest) error {
+	return s.inner.Validate(req)
+}
+
+func (s *spyValidatingExecutor) Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+	if s.onCall != nil {
+		return s.onCall(ctx, req)
+	}
+	return s.inner.Generate(ctx, req)
+}
+
+func TestGenerateMockSemanticValidationBeforeAdmission(t *testing.T) {
+	// P1-03 回归测试：验证 Mock 专有输入校验发生在容量准入之前。
+	// 场景：
+	//   1. 仅含 system 消息的请求；
+	//   2. 最后一条 user 消息缺失 content 的请求；
+	//   3. 分别在空闲和满载状态下调用 Generate，均必须返回 InvalidArgument（而非满载时误报 ResourceExhausted），
+	//      且不得进入执行器 Generate、不得改变 active_requests；
+	//   4. 显式空串 "" 仍然合法并正常回显。
+	mockExec, err := backend.NewMockExecutor(0)
+	if err != nil {
+		t.Fatalf("NewMockExecutor: %v", err)
+	}
+
+	var execGenerateCalls atomic.Int32
+	blockSlot := make(chan struct{})
+	slotEntered := make(chan struct{}, 1)
+	releaseSlot := make(chan struct{})
+	var relOnce sync.Once
+	doRelease := func() { relOnce.Do(func() { close(releaseSlot) }) }
+
+	spy := &spyValidatingExecutor{
+		inner: mockExec,
+		onCall: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			execGenerateCalls.Add(1)
+			select {
+			case <-blockSlot:
+				slotEntered <- struct{}{}
+				select {
+				case <-releaseSlot:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			default:
+			}
+			return mockExec.Generate(ctx, req)
+		},
+	}
+
+	env := startTestGRPCServer(t, 1, "worker-preval-1", spy)
+	t.Cleanup(doRelease)
+
+	invalidReqs := []struct {
+		name string
+		req  *inferencev1.GenerateRequest
+	}{
+		{
+			name: "仅含 system 消息",
+			req: &inferencev1.GenerateRequest{
+				RequestId: "req-sys-only",
+				Model:     "mock-model",
+				MaxTokens: 16,
+				Messages: []*inferencev1.Message{
+					{Role: "system", Content: proto.String("system only")},
+				},
+			},
+		},
+		{
+			name: "最后一条 user 消息缺失 content",
+			req: &inferencev1.GenerateRequest{
+				RequestId: "req-user-nil",
+				Model:     "mock-model",
+				MaxTokens: 16,
+				Messages: []*inferencev1.Message{
+					{Role: "user", Content: proto.String("earlier ok")},
+					{Role: "user", Content: nil},
+				},
+			},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// 1. 空闲状态：非法请求返回 InvalidArgument，不进入执行器 Generate，active 保持 0。
+	for _, tc := range invalidReqs {
+		t.Run("空闲_"+tc.name, func(t *testing.T) {
+			beforeCalls := execGenerateCalls.Load()
+			_, err := env.client.Generate(ctx, tc.req)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("code = %v (err=%v), want InvalidArgument", status.Code(err), err)
+			}
+			if execGenerateCalls.Load() != beforeCalls {
+				t.Fatalf("executor.Generate was called (%d -> %d) for invalid request", beforeCalls, execGenerateCalls.Load())
+			}
+			st, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+			if err != nil || st.ActiveRequests != 0 {
+				t.Fatalf("GetStatus = (%+v, %v), want active=0", st, err)
+			}
+		})
+	}
+
+	// 2. 显式空字符串 "" 在空闲状态仍合法且原样回显。
+	emptyResp, err := env.client.Generate(ctx, validGenerateRequest(""))
+	if err != nil {
+		t.Fatalf("explicit empty user content failed: %v", err)
+	}
+	if emptyResp.Message == nil || emptyResp.Message.Content == nil || *emptyResp.Message.Content != "" {
+		t.Fatalf("explicit empty response = %+v, want empty string content", emptyResp)
+	}
+
+	// 3. 占满容量（max_concurrency=1）后再发送非法请求：仍必须返回 InvalidArgument 而非 ResourceExhausted。
+	close(blockSlot)
+	holdDone := make(chan error, 1)
+	go func() {
+		c, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cCancel()
+		_, err := env.client.Generate(c, validGenerateRequest("hold-slot"))
+		holdDone <- err
+	}()
+
+	select {
+	case <-slotEntered:
+	case err := <-holdDone:
+		t.Fatalf("hold request exited prematurely: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for hold request to saturate worker")
+	}
+
+	for _, tc := range invalidReqs {
+		t.Run("满载_"+tc.name, func(t *testing.T) {
+			beforeCalls := execGenerateCalls.Load()
+			_, err := env.client.Generate(ctx, tc.req)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("saturated invalid request code = %v (err=%v), want InvalidArgument (not ResourceExhausted)", status.Code(err), err)
+			}
+			if execGenerateCalls.Load() != beforeCalls {
+				t.Fatalf("executor.Generate was called while saturated (%d -> %d)", beforeCalls, execGenerateCalls.Load())
+			}
+			st, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+			if err != nil || st.ActiveRequests != 1 {
+				t.Fatalf("GetStatus = (%+v, %v), want active=1", st, err)
+			}
+		})
+	}
+
+	doRelease()
+	select {
+	case err := <-holdDone:
+		if err != nil {
+			t.Fatalf("hold request failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for hold request to finish")
+	}
+	stFinal, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+	if err != nil || stFinal.ActiveRequests != 0 {
+		t.Fatalf("final GetStatus = (%+v, %v), want active=0", stFinal, err)
 	}
 }
 

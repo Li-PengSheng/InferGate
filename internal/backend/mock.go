@@ -14,6 +14,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var (
+	_ worker.UnaryExecutor    = (*MockExecutor)(nil)
+	_ worker.RequestValidator = (*MockExecutor)(nil)
+)
+
 // MockExecutor 是支持可控时延与上下文取消的确定性回显执行器。
 //
 // 设计边界：
@@ -30,6 +35,13 @@ func NewMockExecutor(delay time.Duration) (*MockExecutor, error) {
 		return nil, fmt.Errorf("mock delay must be non-negative, got %v", delay)
 	}
 	return &MockExecutor{delay: delay}, nil
+}
+
+// Validate 在容量准入前执行无副作用的 Mock 请求语义校验，与 Generate 复用同一消息解析函数。
+// 校验失败时返回包装 worker.ErrInvalidRequest 的领域错误，不执行任何延时或日志打印。
+func (m *MockExecutor) Validate(req *inferencev1.GenerateRequest) error {
+	_, err := extractLastUserContent(req)
+	return err
 }
 
 // Generate 模拟单次非流式推理，按配置时延等待并原样回显最后一条 user 消息内容。

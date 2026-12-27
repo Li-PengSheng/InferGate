@@ -113,6 +113,17 @@ func (s *InferenceServer) Generate(ctx context.Context, req *inferencev1.Generat
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	// 若执行器实现了无副作用前置校验接口（如 MockExecutor.Validate），必须在 Acquire 之前执行：
+	// 保证执行器专有的非法输入不占用执行名额，且在满载时仍准确返回 InvalidArgument 而非 CAPACITY_FULL。
+	if validator, ok := s.executor.(worker.RequestValidator); ok {
+		if err := validator.Validate(req); err != nil {
+			if errors.Is(err, worker.ErrInvalidRequest) {
+				return nil, status.Error(codes.InvalidArgument, "invalid generate request")
+			}
+			return nil, status.Error(codes.Internal, "request validation failed")
+		}
+	}
+
 	release, err := s.admission.Acquire()
 	if err != nil {
 		return nil, mapAdmissionError(err)
