@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 )
@@ -441,6 +443,140 @@ func TestFromGenerateResponseSemantics(t *testing.T) {
 			if apiErr == nil || apiErr.Status != http.StatusBadGateway {
 				t.Fatalf("case %d: got %+v, want 502 Bad Gateway", i, apiErr)
 			}
+		}
+	})
+}
+
+func TestDecodeAndConvertRequestUTF8AndSurrogates(t *testing.T) {
+	pool := testPoolConfig()
+
+	t.Run("合法中文、Emoji、代理对、合法 U+FFFD 与字面反斜杠原样保留", func(t *testing.T) {
+		validCases := []struct {
+			name        string
+			rawBody     []byte
+			wantContent string
+		}{
+			{
+				name:        "合法中文与Emoji与转义换行",
+				rawBody:     []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"中文\n🚀\t\"ok\"\\end"}]}`),
+				wantContent: "中文\n🚀\t\"ok\"\\end",
+			},
+			{
+				name:        "合法 UTF-8 编码的 U+FFFD 字符",
+				rawBody:     append(append([]byte(`{"model":"mock-chat","messages":[{"role":"user","content":"keep `), 0xef, 0xbf, 0xbd), []byte(` char"}]}`)...),
+				wantContent: "keep \ufffd char",
+			},
+			{
+				name:        "合法 JSON 转义的 \\uFFFD",
+				rawBody:     []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"explicit \uFFFD"}]}`),
+				wantContent: "explicit \ufffd",
+			},
+			{
+				name:        "合法 JSON UTF-16 代理对（Emoji）",
+				rawBody:     []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"pair \uD83D\uDE80"}]}`),
+				wantContent: "pair 🚀",
+			},
+			{
+				name:        "字面双反斜杠后接 uD800 不是代理转义",
+				rawBody:     []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"literal \\uD800 text"}]}`),
+				wantContent: `literal \uD800 text`,
+			},
+		}
+
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req, apiErr := DecodeAndConvertRequest(bytes.NewReader(tc.rawBody), "req-utf8-ok", pool)
+				if apiErr != nil {
+					t.Fatalf("unexpected error: %+v", apiErr)
+				}
+				if got := req.Messages[0].GetContent(); got != tc.wantContent {
+					t.Fatalf("content = %q, want %q", got, tc.wantContent)
+				}
+			})
+		}
+	})
+
+	t.Run("非法原始 UTF-8 与未配对 JSON 代理项返回 400 且不静默替换为 U+FFFD", func(t *testing.T) {
+		invalidCases := []struct {
+			name    string
+			rawBody []byte
+		}{
+			{
+				name:    "非法原始字节 0xFF 0xFE",
+				rawBody: append(append([]byte(`{"model":"mock-chat","messages":[{"role":"user","content":"bad `), 0xff, 0xfe), []byte(`"}]}`)...),
+			},
+			{
+				name:    "截断的三字节 UTF-8 中文序列",
+				rawBody: append(append([]byte(`{"model":"mock-chat","messages":[{"role":"user","content":"trunc `), 0xe4, 0xb8), []byte(`"}]}`)...),
+			},
+			{
+				name:    "过长编码的非法 UTF-8",
+				rawBody: append(append([]byte(`{"model":"mock-chat","messages":[{"role":"user","content":"overlong `), 0xc0, 0xaf), []byte(`"}]}`)...),
+			},
+			{
+				name:    "孤立高位代理项 \\uD800",
+				rawBody: []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"lone \uD800"}]}`),
+			},
+			{
+				name:    "孤立低位代理项 \\uDC00",
+				rawBody: []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"lone \uDC00"}]}`),
+			},
+			{
+				name:    "反序代理项 \\uDC00\\uD83D",
+				rawBody: []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"rev \uDC00\uD83D"}]}`),
+			},
+			{
+				name:    "高位代理后跟普通字符 \\uD83D\\u0041",
+				rawBody: []byte(`{"model":"mock-chat","messages":[{"role":"user","content":"badpair \uD83D\u0041"}]}`),
+			},
+		}
+
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req, apiErr := DecodeAndConvertRequest(bytes.NewReader(tc.rawBody), "req-utf8-bad", pool)
+				if apiErr == nil {
+					t.Fatalf("expected 400 for %s, got nil (silently decoded content=%q)", tc.name, req.Messages[0].GetContent())
+				}
+				if apiErr.Status != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400 (err=%+v)", apiErr.Status, apiErr)
+				}
+			})
+		}
+	})
+
+	t.Run("超过 1 MiB 的非法 UTF-8 请求体仍返回 413 且非法 UTF-8 不进入 Worker RPC", func(t *testing.T) {
+		stub := &stubWorkerClient{}
+		router, limiter, _ := newTestRouter(t, 4, 2*time.Second, stub)
+
+		// 1) 超出 1 MiB 且含非法 UTF-8 字节 -> 仍优先返回 413。
+		oversizedBadUTF8 := append(
+			[]byte(`{"model":"mock-chat","messages":[{"role":"user","content":"`),
+			bytes.Repeat([]byte{0xff}, int(MaxRequestBodyBytes))...,
+		)
+		oversizedBadUTF8 = append(oversizedBadUTF8, []byte(`"}]}`)...)
+
+		req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(oversizedBadUTF8))
+		req1.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rec1 := httptest.NewRecorder()
+		router.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized invalid UTF-8 status = %d, want 413", rec1.Code)
+		}
+
+		// 2) 小于 1 MiB 的非法 UTF-8 请求 -> 400 且绝不调用 Worker RPC。
+		badUTF8 := append(append([]byte(`{"model":"mock-chat","messages":[{"role":"user","content":"bad `), 0xff), []byte(`"}]}`)...)
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(badUTF8))
+		req2.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rec2 := httptest.NewRecorder()
+		router.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusBadRequest {
+			t.Fatalf("invalid UTF-8 status = %d, want 400 (body=%s)", rec2.Code, rec2.Body.String())
+		}
+		if got := stub.calls.Load(); got != 0 {
+			t.Fatalf("worker RPC calls = %d, want 0 for invalid UTF-8", got)
+		}
+		if got := limiter.Active(); got != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", got)
 		}
 	})
 }

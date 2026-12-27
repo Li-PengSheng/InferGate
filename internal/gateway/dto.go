@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 )
@@ -222,12 +223,26 @@ func DecodeAndConvertRequest(body io.Reader, requestID string, pool StaticPoolCo
 		return nil, newBadRequestError("invalid_request", "failed to read request body")
 	}
 
+	// 必须在 JSON 解码前校验原始字节的 UTF-8 合法性与 JSON 字符串中的孤立代理项：
+	//   1. Go 标准库 encoding/json 在遇到非法原始 UTF-8 字节（如 0xFF 或截断多字节序列）时，
+	//      会静默替换为 U+FFFD（）而非报错，违背 SPEC 的 UTF-8 原文保真契约；
+	//   2. 对于合法 UTF-8 传输但包含未配对 UTF-16 代理转义（如 \uD800、\uDC00）的 JSON，
+	//      encoding/json 同样会静默替换为 U+FFFD；通过轻量词法扫描拒绝未配对代理项，
+	//      同时保留合法 U+FFFD 文本、合法代理对（如 \uD83D\uDE80）及字面双反斜杠（\\uD800）。
+	// 该检查位于 1 MiB 完整读取之后，因此超限的非法 UTF-8 请求仍优先返回 413。
+	if !utf8.Valid(rawBody) {
+		return nil, newBadRequestError("invalid_utf8", "request body must be valid UTF-8")
+	}
+
 	trimmed := bytes.TrimSpace(rawBody)
 	if len(trimmed) == 0 {
 		return nil, newBadRequestError("invalid_request", "request body must not be empty")
 	}
 	if trimmed[0] != '{' {
 		return nil, newBadRequestError("invalid_request", "request body must be a JSON object")
+	}
+	if hasLoneJSONSurrogate(trimmed) {
+		return nil, newBadRequestError("invalid_utf8", "request body contains unpaired Unicode surrogate escape")
 	}
 
 	var dto ChatCompletionRequest
@@ -244,6 +259,83 @@ func DecodeAndConvertRequest(body io.Reader, requestID string, pool StaticPoolCo
 	}
 
 	return validateAndConvertDTO(&dto, requestID, pool)
+}
+
+// hasLoneJSONSurrogate 对已通过 UTF-8 校验的 JSON 原始字节执行单趟轻量词法扫描，
+// 仅检查字符串字面量内的 \uXXXX 转义是否存在未配对的 UTF-16 代理项（0xD800–0xDFFF）。
+// 不替代 encoding/json 的完整语法校验；遇到畸形转义时返回 false 交由后续 json.Decoder 报语法错。
+func hasLoneJSONSurrogate(data []byte) bool {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		b := data[i]
+		if !inString {
+			if b == '"' {
+				inString = true
+			}
+			continue
+		}
+		if b == '"' {
+			inString = false
+			continue
+		}
+		if b != '\\' {
+			continue
+		}
+		if i+1 >= len(data) {
+			return false
+		}
+		if data[i+1] != 'u' {
+			// 跳过普通转义（包含 \" 与 \\），避免把 \\uD800 误判为代理转义。
+			i++
+			continue
+		}
+		if i+5 >= len(data) {
+			return false
+		}
+		u1, ok := parseHex4(data[i+2 : i+6])
+		if !ok {
+			return false
+		}
+		i += 5
+
+		switch {
+		case u1 >= 0xD800 && u1 <= 0xDBFF:
+			// 高位代理必须紧跟合法低位代理 \uDC00–\uDFFF 组成有效代理对。
+			if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+				return true
+			}
+			u2, ok := parseHex4(data[i+3 : i+7])
+			if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 6
+		case u1 >= 0xDC00 && u1 <= 0xDFFF:
+			// 单独出现或反序出现的低位代理非法。
+			return true
+		}
+	}
+	return false
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v uint16
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 // classifyJSONDecodeError 将底层 json 错误归一为脱敏后的安全提示，不回显原始请求正文。
