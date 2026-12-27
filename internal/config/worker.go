@@ -1,9 +1,13 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,6 +21,8 @@ const (
 	EnvWorkerMaxConcurrency = "INFERGATE_WORKER_MAX_CONCURRENCY"
 	// EnvWorkerMockDelay 指定 Mock 执行器的单次模拟推理时延（Go duration 格式，如 "0s"、"100ms"、"1s"）。
 	EnvWorkerMockDelay = "INFERGATE_WORKER_MOCK_DELAY"
+	// EnvWorkerID 指定 Worker 实例的稳定唯一标识；未设置时在启动期生成一次本地默认标识。
+	EnvWorkerID = "INFERGATE_WORKER_ID"
 
 	// DefaultWorkerAdminAddr 是 Worker 管理 HTTP 的默认监听地址。
 	DefaultWorkerAdminAddr = ":9091"
@@ -41,6 +47,8 @@ type WorkerConfig struct {
 	MaxConcurrency int
 	// MockDelay 为 Mock 执行器模拟单次推理耗时的时长（默认 1s，必须 >= 0，零值表示立即返回）。
 	MockDelay time.Duration
+	// WorkerID 为当前 Worker 实例生命周期内固定不变的标识（未来 K8s 环境可由 Downward API 注入 Pod UID）。
+	WorkerID string
 }
 
 // LoadWorker 从环境变量加载并校验 Worker 配置。
@@ -89,10 +97,41 @@ func LoadWorker() (WorkerConfig, error) {
 		return WorkerConfig{}, err
 	}
 
+	workerID, err := loadWorkerID()
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
 	return WorkerConfig{
 		AdminAddr:      adminAddr,
 		GRPCAddr:       grpcAddr,
 		MaxConcurrency: maxConcurrency,
 		MockDelay:      mockDelay,
+		WorkerID:       workerID,
 	}, nil
+}
+
+// loadWorkerID 解析可选的 INFERGATE_WORKER_ID；未设置时在启动期生成一次带主机名、PID 与随机后缀的
+// 本地唯一标识，确保同机多实例不冲突且整个进程生命周期内 GetStatus 返回值稳定不变。
+func loadWorkerID() (string, error) {
+	val, ok := os.LookupEnv(EnvWorkerID)
+	if !ok {
+		return defaultWorkerID(), nil
+	}
+	if val == "" || strings.TrimSpace(val) != val {
+		return "", fmt.Errorf("%s: must not be empty or contain leading/trailing whitespace", EnvWorkerID)
+	}
+	return val, nil
+}
+
+func defaultWorkerID() string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "local"
+	}
+	var suffix [4]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Sprintf("worker-%s-%d", host, os.Getpid())
+	}
+	return fmt.Sprintf("worker-%s-%d-%s", host, os.Getpid(), hex.EncodeToString(suffix[:]))
 }

@@ -25,18 +25,20 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 			},
 		},
 		{
-			name: "合法覆盖全部配置（含 100ms Mock 时延）",
+			name: "合法覆盖全部配置（含 100ms Mock 时延与显式 Worker ID）",
 			env: map[string]string{
 				EnvWorkerAdminAddr:      "127.0.0.1:19091",
 				EnvWorkerGRPCAddr:       "127.0.0.1:50052",
 				EnvWorkerMaxConcurrency: "8",
 				EnvWorkerMockDelay:      "100ms",
+				EnvWorkerID:             "worker-local-a",
 			},
 			want: WorkerConfig{
 				AdminAddr:      "127.0.0.1:19091",
 				GRPCAddr:       "127.0.0.1:50052",
 				MaxConcurrency: 8,
 				MockDelay:      100 * time.Millisecond,
+				WorkerID:       "worker-local-a",
 			},
 		},
 		{
@@ -140,6 +142,13 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 			got, err := LoadWorker()
 			if err != nil {
 				t.Fatalf("LoadWorker() unexpected error: %v", err)
+			}
+			// 未显式配置 INFERGATE_WORKER_ID 时会自动生成非空默认实例标识。
+			if tc.want.WorkerID == "" {
+				if got.WorkerID == "" {
+					t.Fatal("LoadWorker() generated empty default WorkerID")
+				}
+				tc.want.WorkerID = got.WorkerID
 			}
 			if got != tc.want {
 				t.Fatalf("LoadWorker() = %+v, want %+v", got, tc.want)
@@ -270,6 +279,21 @@ func TestLoadWorkerValidationErrors(t *testing.T) {
 			name:      "Mock 时延非法格式",
 			env:       map[string]string{EnvWorkerMockDelay: "fast"},
 			wantField: EnvWorkerMockDelay,
+		},
+		{
+			name:      "Worker ID 显式空字符串",
+			env:       map[string]string{EnvWorkerID: ""},
+			wantField: EnvWorkerID,
+		},
+		{
+			name:      "Worker ID 仅含空白字符",
+			env:       map[string]string{EnvWorkerID: "   "},
+			wantField: EnvWorkerID,
+		},
+		{
+			name:      "Worker ID 含首尾空白",
+			env:       map[string]string{EnvWorkerID: " worker-1 "},
+			wantField: EnvWorkerID,
 		},
 		{
 			name: "Admin 地址与 gRPC 地址完全相同（空主机）",
