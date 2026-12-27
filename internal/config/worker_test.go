@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
@@ -20,19 +21,46 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				AdminAddr:      DefaultWorkerAdminAddr,
 				GRPCAddr:       DefaultWorkerGRPCAddr,
 				MaxConcurrency: DefaultWorkerMaxConcurrency,
+				MockDelay:      DefaultWorkerMockDelay,
 			},
 		},
 		{
-			name: "合法覆盖全部配置",
+			name: "合法覆盖全部配置（含 100ms Mock 时延）",
 			env: map[string]string{
 				EnvWorkerAdminAddr:      "127.0.0.1:19091",
 				EnvWorkerGRPCAddr:       "127.0.0.1:50052",
 				EnvWorkerMaxConcurrency: "8",
+				EnvWorkerMockDelay:      "100ms",
 			},
 			want: WorkerConfig{
 				AdminAddr:      "127.0.0.1:19091",
 				GRPCAddr:       "127.0.0.1:50052",
 				MaxConcurrency: 8,
+				MockDelay:      100 * time.Millisecond,
+			},
+		},
+		{
+			name: "合法零值 Mock 时延 0s",
+			env: map[string]string{
+				EnvWorkerMockDelay: "0s",
+			},
+			want: WorkerConfig{
+				AdminAddr:      DefaultWorkerAdminAddr,
+				GRPCAddr:       DefaultWorkerGRPCAddr,
+				MaxConcurrency: DefaultWorkerMaxConcurrency,
+				MockDelay:      0,
+			},
+		},
+		{
+			name: "合法短时延 10ms",
+			env: map[string]string{
+				EnvWorkerMockDelay: "10ms",
+			},
+			want: WorkerConfig{
+				AdminAddr:      DefaultWorkerAdminAddr,
+				GRPCAddr:       DefaultWorkerGRPCAddr,
+				MaxConcurrency: DefaultWorkerMaxConcurrency,
+				MockDelay:      10 * time.Millisecond,
 			},
 		},
 		{
@@ -46,6 +74,7 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				AdminAddr:      "127.0.0.1:19091",
 				GRPCAddr:       "[::1]:19091",
 				MaxConcurrency: 1,
+				MockDelay:      DefaultWorkerMockDelay,
 			},
 		},
 		{
@@ -58,6 +87,7 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				AdminAddr:      ":8080",
 				GRPCAddr:       "[::1]:8080",
 				MaxConcurrency: DefaultWorkerMaxConcurrency,
+				MockDelay:      DefaultWorkerMockDelay,
 			},
 		},
 		{
@@ -70,6 +100,7 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				AdminAddr:      "[::]:8080",
 				GRPCAddr:       "[::1]:50051",
 				MaxConcurrency: DefaultWorkerMaxConcurrency,
+				MockDelay:      DefaultWorkerMockDelay,
 			},
 		},
 		{
@@ -81,6 +112,7 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				AdminAddr:      DefaultWorkerAdminAddr,
 				GRPCAddr:       DefaultWorkerGRPCAddr,
 				MaxConcurrency: math.MaxInt32,
+				MockDelay:      DefaultWorkerMockDelay,
 			},
 		},
 		{
@@ -93,6 +125,7 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				AdminAddr:      ":19092",
 				GRPCAddr:       "[::]:8080",
 				MaxConcurrency: DefaultWorkerMaxConcurrency,
+				MockDelay:      DefaultWorkerMockDelay,
 			},
 		},
 	}
@@ -212,6 +245,31 @@ func TestLoadWorkerValidationErrors(t *testing.T) {
 			name:      "最大并发数整数溢出",
 			env:       map[string]string{EnvWorkerMaxConcurrency: overflow},
 			wantField: EnvWorkerMaxConcurrency,
+		},
+		{
+			name:      "Mock 时延显式空字符串",
+			env:       map[string]string{EnvWorkerMockDelay: ""},
+			wantField: EnvWorkerMockDelay,
+		},
+		{
+			name:      "Mock 时延为负数",
+			env:       map[string]string{EnvWorkerMockDelay: "-10ms"},
+			wantField: EnvWorkerMockDelay,
+		},
+		{
+			name:      "Mock 时延缺少单位",
+			env:       map[string]string{EnvWorkerMockDelay: "100"},
+			wantField: EnvWorkerMockDelay,
+		},
+		{
+			name:      "Mock 时延含首尾空白",
+			env:       map[string]string{EnvWorkerMockDelay: " 1s "},
+			wantField: EnvWorkerMockDelay,
+		},
+		{
+			name:      "Mock 时延非法格式",
+			env:       map[string]string{EnvWorkerMockDelay: "fast"},
+			wantField: EnvWorkerMockDelay,
 		},
 		{
 			name: "Admin 地址与 gRPC 地址完全相同（空主机）",

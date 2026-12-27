@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -157,6 +158,19 @@ func isAllASCIIDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// parseNonNegativeDuration 解析非负 Go 时长字符串（如 "0s"、"10ms"、"1s"），
+// 拒绝前后空白、非法格式与负数。
+func parseNonNegativeDuration(envKey, raw string) (time.Duration, error) {
+	if strings.TrimSpace(raw) != raw || raw == "" {
+		return 0, fmt.Errorf("%s: must be a valid non-negative duration (e.g. 0s, 100ms, 1s)", envKey)
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("%s: must be a valid non-negative duration (e.g. 0s, 100ms, 1s)", envKey)
+	}
+	return d, nil
 }
 
 // canonicalListenAddr 将已通过校验的监听地址规范化为“规范主机 + 十进制端口”，

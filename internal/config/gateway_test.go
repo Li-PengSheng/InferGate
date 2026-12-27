@@ -26,6 +26,7 @@ var allConfigEnvKeys = []string{
 	EnvWorkerAdminAddr,
 	EnvWorkerGRPCAddr,
 	EnvWorkerMaxConcurrency,
+	EnvWorkerMockDelay,
 }
 
 func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
