@@ -59,9 +59,9 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 
 单网关是 v1 的容量边界。kind 采用 Recreate 更新网关，允许升级期间短暂不可用。Worker 自身也硬限制并发。远程和本地模型各自独立配置，禁止请求在不同提供方之间自动切换。没有多网关全局配额、高可用或真实 GPU 自动扩容承诺。
 
-### A1 开发起点
+### A1–A3 开发起点与配置入口
 
-在 Debian WSL 中使用项目级 mise，工具链和 Module 路径见 [README](../README.md)。A1 只用环境变量覆盖默认值，Gateway 与 Worker 各自读取配置并提供 HTTP 存活检查。Worker 的 gRPC 地址先校验，A3 再监听。具体字段、失败条件和验收范围以 [SPEC 第 1 节](SPEC.md) 为准。
+在 Debian WSL 中使用项目级 mise，工具链和 Module 路径见 [README](../README.md)。配置采用环境变量覆盖默认值，Gateway 与 Worker 各自独立加载校验。A1/A3 全部环境变量（含 `INFERGATE_WORKER_MOCK_DELAY`、`INFERGATE_WORKER_ID`、`INFERGATE_WORKER_SHUTDOWN_TIMEOUT`、`int32` 并发容量上界）、确定性 Mock 回显行为以及失败条件统一以 [SPEC 第 1 节](SPEC.md) 为单一权威定义，手册不重复维护完整配置表。
 
 ### 代码归属
 

@@ -41,6 +41,12 @@ type Snapshot struct {
 //     完成 active++。若先读取 active 再独立递增，多协程并发进入时会产生 TOCTOU 竞态导致超发；
 //   - 使用整型计数器仅占 O(1) 内存，即使配置大至 math.MaxInt32 也不会预分配等比例内存；
 //   - 锁内仅做内存状态读写，严禁在持锁期间执行 Mock、网络 I/O 或 RPC 调用。
+//
+// 状态组合语义（为后续 D1 GPU 显存保护预留清晰边界，不提前建立空框架）：
+//   - draining=false, accepting=true  ：正常运行，可接收新请求（瞬时满载时仍维持该组合）。
+//   - draining=false, accepting=false ：保留给 D1 资源保护暂停/样本过期状态（未停机但暂不接新流）。
+//   - draining=true,  accepting=false ：已进入停机排空，不可逆地停止接收新请求，等待在途归零。
+//   - draining=true,  accepting=true  ：非法组合，任何状态变更方法均不得产生此状态。
 type Admission struct {
 	mu             sync.Mutex
 	maxConcurrency int32
@@ -90,8 +96,12 @@ func (a *Admission) Acquire() (func(), error) {
 	}, nil
 }
 
-// release 归还一个已获取的执行名额；调用方仅通过 Acquire 返回的 sync.Once 闭包触发，
-// 确保每个名额至多释放一次。若已进入排空且最后一个在途任务刚退出，则关闭 drainedCh 唤醒停机协程。
+// release 归还一个已获取的执行名额。
+//
+// 不变量说明：release 为未导出方法，仅由 Acquire 在成功递增 active 后创建的 sync.Once 闭包调用，
+// 因而每次成功 Acquire 与 release 严格一一对应，调用方重复调用释放闭包已在 sync.Once 层拦截。
+// 这里保留 active > 0 防御判断仅用于避免极端内部编码错误导致计数下溢为负数，
+// 不为此引入不必要的 panic 或额外日志依赖；测试侧始终断言全部完成后 active == 0。
 func (a *Admission) release() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
