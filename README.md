@@ -4,30 +4,22 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（A1–A3 已验收，A4 待审核）
+## 当前状态（Phase 1 · A1–A4 已验收）
 
-### 已完成（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4` 已合并 `main`）
+### 已实现（Phase 1：A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4` 及 A4 已完成验收）
 
-- 单 Go Module 初始化（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）与 `cmd/gateway` / `cmd/worker` 双进程启动骨架。
-- 环境变量配置校验（`internal/config`）、HTTP `/healthz` 进程存活检查与优雅停机（`internal/httpserver`）。
-- `inference.v1` Protobuf 协议契约（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)）、Buf v2 离线代码生成（[gen/inference/v1/](gen/inference/v1/)）与二进制往返测试（[tests/proto/inference_test.go](tests/proto/inference_test.go)）。
-- Worker 非阻塞并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化错误（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
-- `Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
-
-### 本次新增（A4 范围，待审查验收）
-
-- **Gateway 配置扩展（`internal/config`）**：新增必填 `INFERGATE_GATEWAY_API_KEY`（无默认密钥，绝不写入日志或透传上游）、静态 Worker 拨号地址（拒绝空主机与通配地址）、模型别名与上游模型名映射、`default_max_tokens`/`max_output_tokens`（`<= math.MaxInt32`）与请求总超时配置。
-- **Gin 非流式接入层（`internal/gateway`、`cmd/gateway`）**：基于 `gin.New()` 复用既有 `internal/httpserver.Serve`（关闭尾斜杠自动重定向、启用统一 404/405 JSON 错误），提供免鉴权免限流的 `GET /healthz` 与业务接口 `POST /v1/chat/completions`（不伪造 `/readyz`）。实现网关独立 `X-Request-ID`、安全脱敏 Panic Recovery、唯一静态 Bearer 常量时间鉴权（401，拒绝重复/歧义 Header）、非阻塞入口 Handler 并发限制（429）、`1 MiB` 请求体硬限制（413）及 `ResponseController.SetReadDeadline` 慢请求体读超时约束（504）。
-- **严格 DTO 校验与 Protobuf 双向转换（`internal/gateway`）**：外部 JSON 与生成 Protobuf 解耦；解码前拒绝非法原始 UTF-8 字节与未配对 JSON UTF-16 代理项（400，保留合法 `U+FFFD` 与合法代理对）；区分 `max_tokens` 省略（套用池默认值）与显式 `null`/非法类型/越界（400）；`stream=true` 明确返回 400（说明 B1 尚未支持）；原样保留 UTF-8 中文、换行、空格、Emoji、显式空串 `""`、`assistant` 无文本 `null`、`tool_calls` 原始 JSON `arguments`、`tools` 参数 schema 及可选 `usage`；出站恢复配置模型别名。
-- **可复用 Worker Unary gRPC 客户端（`internal/workerclient`）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（延迟建连，Worker 离线不影响 Gateway 启动，关闭 `WaitForReady`，无每请求探测或自动重试）；从 HTTP Request Context 派生入口计时的 RPC deadline，客户端取消与超时直达 Worker；停机先排空 HTTP 再关闭 `ClientConn`。
-- **结构化错误映射与双进程真实 TCP 集成测试（`tests/integration`）**：按 SPEC 映射 `400/401/404/413/429/500/502/503/504`，区分 Gateway 入口 429 与 Worker `CAPACITY_FULL` 429，并在真实双二进制进程上验证全部 18 项端到端链路与资源归零。
+- **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
+- **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
+- **Gin HTTP Gateway 与双层并发保护（A4）**：基于 `gin.New()` 复用 `internal/httpserver.Serve`（关闭尾斜杠自动重定向、统一 404/405 JSON 错误），提供免鉴权免限流的 `GET /healthz` 与非流式 `POST /v1/chat/completions`（不伪造 `/readyz`）；支持唯一静态 Bearer 鉴权（401）、非阻塞入口 Handler 限流（429 `max_handlers_reached`，与 Worker 满载 429 `capacity_full` 双层独立）、`1 MiB` 请求体硬限制（413）、原始 UTF-8 与未配对代理项校验（400）、静态模型别名隔离与一次性 `max_tokens` 解析。
+- **请求上下文取消传播与连接生命周期（A4）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（`internal/workerclient`，延迟建连、关闭 `WaitForReady`、先排空 HTTP 后唯一关闭）；端到端总超时预算覆盖请求体读取（`http.ResponseController.SetReadDeadline`）与 Worker RPC 两个阶段；HTTP/1.x 提前拒绝携带未读正文时主动关闭连接并过期读截止时间，防止客户端与服务端连接协程阻塞；HTTP 客户端取消直达 Worker 并验证两端名额归零。
+- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证中文/换行/空串保真、全部错误码映射、两种 429、取消与超时回收以及优雅停机端口释放。
 
 ### 尚未实现（后续阶段）
 
-- `B1`–`B3`：流式 `GenerateStream` 转 SSE、真实 Ollama 执行器接入、远程 OpenAI 兼容 API 直连与完整流式取消传播。
-- `C1`–`C4`：Gateway 单层有界等待队列、工作量预算、高低优先级老化调度与大规模并发回收压测。
-- `D1`–`D3`：NVML GPU 显存保护、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
-- `E1`–`F3`：对照实验与 kind + Prometheus Adapter + Worker HPA 水平扩缩容验收。
+- `B1`–`B3`：Streaming（`GenerateStream` 转 SSE）、真实 Ollama 执行器、真实模型推理与远程 OpenAI 兼容 API 直连。
+- `C1`–`C4`：Gateway 排队调度（单层有界队列、工作量预算、高低优先级老化与大规模并发压测）。
+- `D1`–`D3`：GPU 显存保护（NVML）、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
+- `E1`–`F3`：对照实验与 Kubernetes 扩缩容（kind + Prometheus Adapter + Worker HPA）验收。
 
 ## 目标架构
 

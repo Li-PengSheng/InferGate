@@ -10,7 +10,7 @@
 
 ### A4-06 · P1 · 未读请求体在提前拒绝路径阻塞响应与服务端连接收尾
 
-**状态**　已实际运行期复现并修复（`d5fd57d`），待 GPT 复审。
+**状态**　已实际运行期复现、修复并完成验收（`d5fd57d`）。
 
 **触发与复现**　在 `c156f28` 上以真实 TCP HTTP Server 启动项目 Gin Router，客户端发送完整 HTTP/1.1 请求头（小 `Content-Length: 64` 或 `Transfer-Encoding: chunked`）与部分正文后保持连接打开：401（错误/缺失 Bearer）、入口 429（`MaxHandlers=1` 且请求 1 占用执行器）、404（未知 POST 路径）与 405（`PUT /v1/chat/completions`）共 7 组用例在 400ms 内均未收到任何响应字节（`i/o timeout`）。
 
@@ -22,7 +22,7 @@
 
 ### A4-01 · P1 · 慢速请求体未受端到端总超时预算约束（含 net/http 读超时取消陷阱）
 
-**状态**　已实际运行期复现并修复（`814646f`），待 GPT 复审。
+**状态**　已实际运行期复现、修复并完成验收（`814646f`）。
 
 **触发与复现**　在 `f0e462e` 上以真实 TCP HTTP Server 启动 Gateway（`MaxHandlers=1`、`RequestTimeout=150ms`），发送完整请求头（`Content-Length: 120`）与前 18 字节正文后保持连接打开。旧实现仅配置 `ReadHeaderTimeout`，`io.ReadAll(body)` 阻塞超过 1 秒仍未返回，`HandlerLimiter.Active()` 持续停留在 `1`，慢客户端可长期占满入口名额。
 
@@ -34,7 +34,7 @@
 
 ### A4-02 · P1 · 非法原始 UTF-8 与未配对 JSON 代理项被静默替换为 U+FFFD
 
-**状态**　已实际运行期复现并修复（`3e49891`），待 GPT 复审。
+**状态**　已实际运行期复现、修复并完成验收（`3e49891`）。
 
 **触发与复现**　在 `f0e462e` 上运行 `TestDecodeAndConvertRequestUTF8AndSurrogates`：包含原始 `0xFF 0xFE`、截断三字节中文（`0xE4 0xB8`）、过长编码（`0xC0 0xAF`）以及未配对 JSON 转义代理项（`\uD800`、`\uDC00`、`\uDC00\uD83D`、`\uD83D\u0041`）的请求均被 `encoding/json` 静默替换成 `U+FFFD`（``），甚至穿透至 Worker 返回 HTTP 200。
 
@@ -46,19 +46,19 @@
 
 ### A4-03 · P2 · 共享 Worker ClientConn 关闭所有权分散
 
-**状态**　静态审查确认并重构（`03b622d`，非运行期故障），待 GPT 复审。
+**状态**　静态审查确认、重构并完成验收（`03b622d`，非运行期故障）。
 
 **根因与修复**　原 `run()` 挂有 `defer workerClient.Close()` 且 `serveGateway()` 末尾再次调用 `Close()`，虽有 `sync.Once` 兜底但所有权不唯一。`03b622d` 将创建与唯一 `defer Close()` 收归 [runWithDeps](../cmd/gateway/main.go)，`serveGateway` 仅借用只读 `gateway.UnaryWorkerClient`。回归测试见 [cmd/gateway/main_test.go](../cmd/gateway/main_test.go) 的 `TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce`、`TestRunWithDepsClosesWorkerClientOnceOnListenFailure` 与 `TestRunWithDepsSingleRequestCancelDoesNotCloseSharedClient`。
 
 ### A4-04 · P2 · Gin 默认尾斜杠重定向绕过全局 RequestID 与错误信封
 
-**状态**　已实际运行期复现并修复（`8ac2dc9`），待 GPT 复审。
+**状态**　已实际运行期复现、修复并完成验收（`8ac2dc9`）。
 
 **触发与修复**　在 `f0e462e` 上关闭客户端自动跟随重定向后实测：`POST /v1/chat/completions/` 返回 307、`GET /healthz/` 返回 301 HTML 且绕开 `X-Request-ID`，`GET /v1/chat/completions` 返回 404 而非 405。`8ac2dc9` 在 [NewRouter](../internal/gateway/router.go) 中关闭 `RedirectTrailingSlash` 与 `RedirectFixedPath`，开启 `HandleMethodNotAllowed` 并注册统一 `NoMethod`（405 JSON + `X-Request-ID`）。回归见 `TestRouterNoAutoRedirectAndUniformRouteErrors`。
 
 ### A4-05 · P2 · 重复 Authorization Header 仅检查首个值
 
-**状态**　已实际运行期复现并修复（`8ac2dc9`），待 GPT 复审。
+**状态**　已实际运行期复现、修复并完成验收（`8ac2dc9`）。
 
 **触发与修复**　在 `f0e462e` 上发送两个相同有效 Bearer、有效+无效 Bearer 或有效+空 `Authorization` Header 时，旧实现 `c.GetHeader("Authorization")` 仅读首值导致放行返回 200 并调用 Worker RPC。`8ac2dc9` 在 [staticBearerAuthMiddleware](../internal/gateway/router.go) 中要求 `len(c.Request.Header.Values("Authorization")) == 1`，并在 `extractBearerToken` 与启动校验 [validateAPIKey](../internal/config/validate.go) 中统一拒绝逗号拼接凭据。回归见 `TestRouterDuplicateAndAmbiguousAuthorizationHeaders`。
 
