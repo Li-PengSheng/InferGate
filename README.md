@@ -168,6 +168,8 @@ mise exec -- go test -count=10 ./tests/integration/...
 
 ## 相关文档
 
+- [开发问题记录](docs/ISSUES.md) 收录待处理问题、根因分析与回归用例。
+
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–A3 契约、HTTP/gRPC 协议与调度规格。
 - [开发路线](docs/ROADMAP.md)：Phase 1–6 任务顺序与实时验收进度。
