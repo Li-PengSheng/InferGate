@@ -6,6 +6,20 @@ modules:
 lint:
   use:
     - STANDARD
+  # 以下 3 条规则仅针对 inference/v1/inference.proto 做最小范围豁免，不关闭全局 lint：
+  # docs/SPEC.md 第 2 节明确冻结了 InferenceService 的三个 RPC 签名：
+  #   Generate(GenerateRequest) returns (GenerateResponse)
+  #   GenerateStream(GenerateRequest) returns (stream GenerateChunk)
+  #   GetStatus(StatusRequest) returns (StatusResponse)
+  # 因此 Generate 与 GenerateStream 必须共用 GenerateRequest，且 GenerateChunk / StatusRequest / StatusResponse
+  # 必须保持规格既有命名，不得为迁就默认命名规则擅自修改 RPC 契约。
+  ignore_only:
+    RPC_REQUEST_RESPONSE_UNIQUE:
+      - api/proto/inference/v1/inference.proto
+    RPC_REQUEST_STANDARD_NAME:
+      - api/proto/inference/v1/inference.proto
+    RPC_RESPONSE_STANDARD_NAME:
+      - api/proto/inference/v1/inference.proto
 breaking:
   use:
     - FILE
