@@ -37,6 +37,91 @@ func lookupOrDefault(envKey, defaultVal string) (string, error) {
 	return val, nil
 }
 
+// lookupRequired 读取必填环境变量。
+//
+// 与 lookupOrDefault 一致使用 os.LookupEnv 区分未设置与显式空值；
+// 校验失败仅返回环境变量名，绝不打印字段值，防止凭据泄密。
+func lookupRequired(envKey string) (string, error) {
+	val, ok := os.LookupEnv(envKey)
+	if !ok {
+		return "", fmt.Errorf("%s: is required", envKey)
+	}
+	if val == "" {
+		return "", fmt.Errorf("%s: must not be empty", envKey)
+	}
+	return val, nil
+}
+
+// validateAPIKey 校验静态 Bearer API Key 格式。
+//
+// 仅允许非空且不含空白字符、逗号或控制字符（含 CR/LF/DEL）的可见 ASCII 字符，
+// 避免在 HTTP Authorization Header 中引入换行注入、复制粘贴不可见字符，
+// 或与入口拒绝逗号拼接凭据的鉴权规则冲突。
+// 错误信息仅报告环境变量名与原因，绝不回显密钥原文。
+func validateAPIKey(envKey, val string) error {
+	if val == "" || strings.TrimSpace(val) == "" {
+		return fmt.Errorf("%s: must not be empty or whitespace-only", envKey)
+	}
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if b <= 0x20 || b >= 0x7f || b == ',' {
+			return fmt.Errorf("%s: must contain only visible ASCII characters without spaces, commas, or control characters", envKey)
+		}
+	}
+	return nil
+}
+
+// validateModelName 校验模型别名或上游实际模型标识。
+//
+// 要求非空、无首尾空白且不包含控制字符。
+func validateModelName(envKey, val string) error {
+	if val == "" || strings.TrimSpace(val) != val {
+		return fmt.Errorf("%s: must not be empty or contain leading/trailing whitespace", envKey)
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x20 || val[i] == 0x7f {
+			return fmt.Errorf("%s: must not contain control characters", envKey)
+		}
+	}
+	return nil
+}
+
+// validateDialAddr 校验客户端拨号目标地址（host:port）。
+//
+// 与监听地址 validateListenAddr 的关键区别：
+//   - 监听地址允许空主机（":8080"）与通配地址（"0.0.0.0:8080"、"[::]:8080"）；
+//   - 客户端拨号目标必须指定明确主机，拒绝空主机、通配地址以及带协议前缀的 URI（如 "http://..."），
+//     防止把服务端监听地址误配为拨号目标或在无意间依赖未预期的默认回环解析。
+func validateDialAddr(envKey, addr string) error {
+	if strings.TrimSpace(addr) != addr || addr == "" {
+		return fmt.Errorf("%s: invalid target address format", envKey)
+	}
+	if strings.Contains(addr, "://") {
+		return fmt.Errorf("%s: target address must be host:port without URI scheme", envKey)
+	}
+
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s: invalid target address format: %w", envKey, err)
+	}
+	if host == "" {
+		return fmt.Errorf("%s: target address must include an explicit host", envKey)
+	}
+
+	if err := validateHost(envKey, addr, host); err != nil {
+		return err
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
+		return fmt.Errorf("%s: target address must not use an unspecified wildcard IP", envKey)
+	}
+
+	port, err := parseStrictDecimalInt(portStr)
+	if err != nil || port < minTCPPort || port > maxTCPPort {
+		return fmt.Errorf("%s: port must be a decimal integer between %d and %d", envKey, minTCPPort, maxTCPPort)
+	}
+	return nil
+}
+
 // validateListenAddr 校验 host:port 形式的监听地址。
 //
 // 支持空主机（如 ":8080"）、合法 IPv4、带方括号的合法 IPv6 及合法主机名，

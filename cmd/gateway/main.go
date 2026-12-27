@@ -1,16 +1,19 @@
 // Command gateway 启动 InferGate 的 Gateway 独立进程。
 //
-// A1 阶段职责边界：
-//   - 从环境变量加载并校验 Gateway 启动配置（监听地址与入口 Handler 容量上限）。
-//   - 在独立 HTTP 监听端口提供 GET /healthz 进程存活检查，不伪造 /readyz 就绪状态，
-//     也不提前引入推理路由、调度器或 gRPC 客户端。
-//   - 监听 SIGINT / SIGTERM 信号，通过 internal/httpserver 执行有限时间排空并等待退出后
-//     返回退出码 0；任何配置错误、端口监听失败或停机超时均返回非零退出码。
+// A4 阶段职责边界：
+//   - 从环境变量加载并校验 Gateway 启动配置（监听地址、入口 Handler 上限、静态 Bearer 密钥、
+//     单个静态 Worker 地址、静态模型别名映射、max_tokens 边界与请求总超时）。
+//   - 使用 gin.New() 挂载 GET /healthz（存活检查）与 POST /v1/chat/completions（非流式 Unary 推理），
+//     复用 internal/httpserver.Serve 管理 HTTP 监听与优雅停机，不伪造 /readyz 就绪状态。
+//   - 在 Gateway 进程生命周期内复用单个 workerclient.Client（共享 grpc.ClientConn），
+//     由 runWithDeps 唯一持有其创建与关闭所有权：启动失败时立即释放，正常停机时先排空 HTTP 再关闭一次；
+//     serveGateway 仅借用只读推理接口，不负责关闭连接。
 package main
 
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -19,10 +22,21 @@ import (
 	"time"
 
 	"github.com/Li-PengSheng/InferGate/internal/config"
+	"github.com/Li-PengSheng/InferGate/internal/gateway"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
+	"github.com/Li-PengSheng/InferGate/internal/workerclient"
 )
 
 const serviceName = "gateway"
+
+// closableWorkerClient 仅在连接所有者（runWithDeps）内部使用，统一管理共享 ClientConn 的创建与唯一关闭。
+type closableWorkerClient interface {
+	gateway.UnaryWorkerClient
+	io.Closer
+}
+
+type workerClientFactory func(target string) (closableWorkerClient, error)
+type listenerFactory func(network, address string) (net.Listener, error)
 
 // main 通过 runMain 返回退出码后再调用 os.Exit，
 // 确保 signal.NotifyContext 的 stop 等 defer 清理在进程退出前一定执行，不被 os.Exit 跳过。
@@ -43,29 +57,111 @@ func runMain() int {
 	return 0
 }
 
-// run 装配 Gateway 的配置、TCP 监听与 HTTP 服务生命周期。
-// 任一阶段失败都返回非 nil 错误，由 runMain 记录结构化日志并转换为非零退出码。
+// run 从环境变量加载配置，并交由 runWithDeps 统一装配与管理资源生命周期。
 func run(ctx context.Context, logger *slog.Logger, shutdownTimeout time.Duration) error {
-	// 阶段 1：加载并校验配置。校验失败时不打印完整配置，只透出出错字段名和原因。
+	// 阶段 1：加载并校验配置。校验失败时不打印完整配置或密钥原文，只透出出错字段名和原因。
 	cfg, err := config.LoadGateway()
 	if err != nil {
 		return fmt.Errorf("load gateway config: %w", err)
 	}
 
-	// 阶段 2：同步绑定 TCP 监听端口。
-	// 先显式 net.Listen 再把 listener 移交给 httpserver.Serve，可在端口被占用或地址不可绑定时
-	// 立即同步返回失败，避免后台 goroutine 启动竞态，也能确认套接字已进入监听状态。
-	ln, err := net.Listen("tcp", cfg.HTTPAddr)
+	return runWithDeps(
+		ctx,
+		cfg,
+		func(target string) (closableWorkerClient, error) {
+			return workerclient.New(target)
+		},
+		net.Listen,
+		logger,
+		shutdownTimeout,
+	)
+}
+
+// runWithDeps 是共享 Worker ClientConn 的唯一生命周期所有者。
+//
+// 所有权与关闭顺序保证：
+//   - 在此创建 workerClient，并注册唯一关闭入口（defer）；
+//   - 启动期若 net.Listen 或路由初始化失败，defer 在返回前立即关闭 workerClient，无连接泄漏；
+//   - 正常运行时 serveGateway 仅借用 gateway.UnaryWorkerClient，直到 httpserver.Serve
+//     停止监听并完成在途 HTTP 请求排空（或超时强停）返回后，defer 才关闭共享 ClientConn；
+//   - workerclient.Client 内部仍保留 sync.Once 作为防御性幂等保障。
+func runWithDeps(
+	ctx context.Context,
+	cfg config.GatewayConfig,
+	newClient workerClientFactory,
+	listen listenerFactory,
+	logger *slog.Logger,
+	shutdownTimeout time.Duration,
+) error {
+	// 阶段 2：创建可复用的 Worker gRPC Client（延迟建连，不要求 Worker 已在线）。
+	workerClient, err := newClient(cfg.WorkerAddr)
+	if err != nil {
+		return fmt.Errorf("init worker client: %w", err)
+	}
+	defer func() {
+		if closeErr := workerClient.Close(); closeErr != nil {
+			logger.Warn("close worker client conn failed", "err", closeErr)
+		}
+	}()
+
+	// 阶段 3：同步绑定 TCP 监听端口。
+	// 先显式 listen 再移交 httpserver.Serve，可在端口被占用时立即同步失败并触发上方 defer 关闭 ClientConn。
+	ln, err := listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen gateway http on %s: %w", cfg.HTTPAddr, err)
 	}
 
+	// 阶段 4：运行 HTTP 服务并等待排空退出；返回后由本函数唯一 defer 关闭共享 ClientConn。
+	return serveGateway(ctx, cfg, workerClient, ln, logger, shutdownTimeout)
+}
+
+// serveGateway 借用只读的 gateway.UnaryWorkerClient 装配 Gin Router 并运行 HTTP 生命周期。
+// 本函数不持有也不关闭 workerClient，确保连接释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
+func serveGateway(
+	ctx context.Context,
+	cfg config.GatewayConfig,
+	workerClient gateway.UnaryWorkerClient,
+	ln net.Listener,
+	logger *slog.Logger,
+	shutdownTimeout time.Duration,
+) error {
+	limiter, err := gateway.NewHandlerLimiter(cfg.MaxHandlers)
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("init handler limiter: %w", err)
+	}
+
+	router, err := gateway.NewRouter(gateway.RouterConfig{
+		ServiceName: serviceName,
+		APIKey:      cfg.APIKey,
+		Pool: gateway.StaticPoolConfig{
+			ModelAlias:       cfg.ModelAlias,
+			UpstreamModel:    cfg.UpstreamModel,
+			DefaultMaxTokens: cfg.DefaultMaxTokens,
+			MaxOutputTokens:  cfg.MaxOutputTokens,
+		},
+		RequestTimeout: cfg.RequestTimeout,
+		Limiter:        limiter,
+		WorkerClient:   workerClient,
+		Logger:         logger,
+	})
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("init gateway router: %w", err)
+	}
+
+	// 启动日志仅记录脱敏后的运行参数，严禁打印 cfg.APIKey 或整个 cfg 结构体。
 	logger.Info("gateway listening",
 		"service", serviceName,
 		"addr", ln.Addr().String(),
+		"worker_addr", cfg.WorkerAddr,
+		"model_alias", cfg.ModelAlias,
+		"upstream_model", cfg.UpstreamModel,
 		"max_handlers", cfg.MaxHandlers,
+		"default_max_tokens", cfg.DefaultMaxTokens,
+		"max_output_tokens", cfg.MaxOutputTokens,
+		"request_timeout", cfg.RequestTimeout.String(),
 	)
 
-	// 阶段 3：启动 HTTP 服务并协调信号停机。
-	return httpserver.Serve(ctx, ln, httpserver.NewHealthMux(serviceName), logger, shutdownTimeout)
+	return httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
 }

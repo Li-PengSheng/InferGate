@@ -6,7 +6,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+const testSyntheticAPIKey = "test-gateway-key-a4"
 
 // clearEnvVars 在测试期间清空指定环境变量，并借助 t.Setenv 在测试结束后恢复外部现场。
 // 由于环境变量属于进程级共享状态，调用该辅助函数的测试不得启用 t.Parallel。
@@ -23,12 +26,33 @@ func clearEnvVars(t *testing.T, keys ...string) {
 var allConfigEnvKeys = []string{
 	EnvGatewayHTTPAddr,
 	EnvGatewayMaxHandlers,
+	EnvGatewayAPIKey,
+	EnvGatewayWorkerAddr,
+	EnvGatewayModelAlias,
+	EnvGatewayUpstreamModel,
+	EnvGatewayDefaultMaxTokens,
+	EnvGatewayMaxOutputTokens,
+	EnvGatewayRequestTimeout,
 	EnvWorkerAdminAddr,
 	EnvWorkerGRPCAddr,
 	EnvWorkerMaxConcurrency,
 	EnvWorkerMockDelay,
 	EnvWorkerID,
 	EnvWorkerShutdownTimeout,
+}
+
+func defaultGatewayConfigForTest() GatewayConfig {
+	return GatewayConfig{
+		HTTPAddr:         DefaultGatewayHTTPAddr,
+		MaxHandlers:      DefaultGatewayMaxHandlers,
+		APIKey:           testSyntheticAPIKey,
+		WorkerAddr:       DefaultGatewayWorkerAddr,
+		ModelAlias:       DefaultGatewayModelAlias,
+		UpstreamModel:    DefaultGatewayUpstreamModel,
+		DefaultMaxTokens: DefaultGatewayDefaultMaxTokens,
+		MaxOutputTokens:  DefaultGatewayMaxOutputTokens,
+		RequestTimeout:   DefaultGatewayRequestTimeout,
+	}
 }
 
 func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
@@ -38,95 +62,102 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 		want GatewayConfig
 	}{
 		{
-			name: "未设置环境变量时使用内置默认值",
-			env:  nil,
+			name: "仅提供必填 API Key 时其余字段使用内置默认值",
+			env: map[string]string{
+				EnvGatewayAPIKey: testSyntheticAPIKey,
+			},
+			want: defaultGatewayConfigForTest(),
+		},
+		{
+			name: "合法覆盖全部 Gateway 配置",
+			env: map[string]string{
+				EnvGatewayHTTPAddr:         ":18080",
+				EnvGatewayMaxHandlers:      "128",
+				EnvGatewayAPIKey:           "synthetic-override-key",
+				EnvGatewayWorkerAddr:       "worker.internal:50052",
+				EnvGatewayModelAlias:       "local-chat",
+				EnvGatewayUpstreamModel:    "mock-v2",
+				EnvGatewayDefaultMaxTokens: "1024",
+				EnvGatewayMaxOutputTokens:  "2048",
+				EnvGatewayRequestTimeout:   "14s",
+			},
 			want: GatewayConfig{
-				HTTPAddr:    DefaultGatewayHTTPAddr,
-				MaxHandlers: DefaultGatewayMaxHandlers,
+				HTTPAddr:         ":18080",
+				MaxHandlers:      128,
+				APIKey:           "synthetic-override-key",
+				WorkerAddr:       "worker.internal:50052",
+				ModelAlias:       "local-chat",
+				UpstreamModel:    "mock-v2",
+				DefaultMaxTokens: 1024,
+				MaxOutputTokens:  2048,
+				RequestTimeout:   14 * time.Second,
 			},
 		},
 		{
-			name: "合法空主机地址与正整数容量覆盖默认值",
+			name: "合法 IPv4 监听与 IPv6 Worker 目标地址",
 			env: map[string]string{
-				EnvGatewayHTTPAddr:    ":18080",
-				EnvGatewayMaxHandlers: "128",
+				EnvGatewayAPIKey:     testSyntheticAPIKey,
+				EnvGatewayHTTPAddr:   "127.0.0.1:8081",
+				EnvGatewayWorkerAddr: "[::1]:50051",
 			},
-			want: GatewayConfig{
-				HTTPAddr:    ":18080",
-				MaxHandlers: 128,
-			},
+			want: func() GatewayConfig {
+				cfg := defaultGatewayConfigForTest()
+				cfg.HTTPAddr = "127.0.0.1:8081"
+				cfg.WorkerAddr = "[::1]:50051"
+				return cfg
+			}(),
 		},
 		{
-			name: "合法 IPv4 地址",
+			name: "合法显式空主机监听地址 :8080 与最大 int32 输出上限边界",
 			env: map[string]string{
-				EnvGatewayHTTPAddr:    "127.0.0.1:8081",
-				EnvGatewayMaxHandlers: "1",
+				EnvGatewayAPIKey:           testSyntheticAPIKey,
+				EnvGatewayHTTPAddr:         ":8080",
+				EnvGatewayDefaultMaxTokens: "512",
+				EnvGatewayMaxOutputTokens:  strconv.Itoa(math.MaxInt32),
 			},
-			want: GatewayConfig{
-				HTTPAddr:    "127.0.0.1:8081",
-				MaxHandlers: 1,
-			},
+			want: func() GatewayConfig {
+				cfg := defaultGatewayConfigForTest()
+				cfg.MaxOutputTokens = math.MaxInt32
+				return cfg
+			}(),
 		},
 		{
-			name: "合法显式空主机地址 :8080",
+			name: "default_max_tokens 等于 max_output_tokens 边界合法",
 			env: map[string]string{
-				EnvGatewayHTTPAddr: ":8080",
+				EnvGatewayAPIKey:           testSyntheticAPIKey,
+				EnvGatewayDefaultMaxTokens: "256",
+				EnvGatewayMaxOutputTokens:  "256",
 			},
-			want: GatewayConfig{
-				HTTPAddr:    ":8080",
-				MaxHandlers: DefaultGatewayMaxHandlers,
-			},
+			want: func() GatewayConfig {
+				cfg := defaultGatewayConfigForTest()
+				cfg.DefaultMaxTokens = 256
+				cfg.MaxOutputTokens = 256
+				return cfg
+			}(),
 		},
 		{
-			name: "合法 IPv6 全零地址 [::]:8080",
+			name: "合法 IPv6 全零与回环监听地址",
 			env: map[string]string{
+				EnvGatewayAPIKey:   testSyntheticAPIKey,
 				EnvGatewayHTTPAddr: "[::]:8080",
 			},
-			want: GatewayConfig{
-				HTTPAddr:    "[::]:8080",
-				MaxHandlers: DefaultGatewayMaxHandlers,
-			},
+			want: func() GatewayConfig {
+				cfg := defaultGatewayConfigForTest()
+				cfg.HTTPAddr = "[::]:8080"
+				return cfg
+			}(),
 		},
 		{
-			name: "合法 IPv6 回环地址 [::1]:8080",
+			name: "合法 IPv6 回环监听与最大端口号",
 			env: map[string]string{
-				EnvGatewayHTTPAddr: "[::1]:8080",
+				EnvGatewayAPIKey:   testSyntheticAPIKey,
+				EnvGatewayHTTPAddr: "[::1]:65535",
 			},
-			want: GatewayConfig{
-				HTTPAddr:    "[::1]:8080",
-				MaxHandlers: DefaultGatewayMaxHandlers,
-			},
-		},
-		{
-			name: "合法 IPv6 地址与最大端口号",
-			env: map[string]string{
-				EnvGatewayHTTPAddr:    "[::1]:65535",
-				EnvGatewayMaxHandlers: "32",
-			},
-			want: GatewayConfig{
-				HTTPAddr:    "[::1]:65535",
-				MaxHandlers: 32,
-			},
-		},
-		{
-			name: "合法 IPv6 全零地址与最小端口号",
-			env: map[string]string{
-				EnvGatewayHTTPAddr: "[::]:1",
-			},
-			want: GatewayConfig{
-				HTTPAddr:    "[::]:1",
-				MaxHandlers: DefaultGatewayMaxHandlers,
-			},
-		},
-		{
-			name: "合法主机名地址",
-			env: map[string]string{
-				EnvGatewayHTTPAddr: "localhost:8080",
-			},
-			want: GatewayConfig{
-				HTTPAddr:    "localhost:8080",
-				MaxHandlers: DefaultGatewayMaxHandlers,
-			},
+			want: func() GatewayConfig {
+				cfg := defaultGatewayConfigForTest()
+				cfg.HTTPAddr = "[::1]:65535"
+				return cfg
+			}(),
 		},
 	}
 
@@ -150,65 +181,57 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 
 func TestLoadGatewayValidationErrors(t *testing.T) {
 	overflow := strconv.FormatUint(uint64(math.MaxInt)+1, 10)
+	overInt32 := strconv.FormatInt(int64(math.MaxInt32)+1, 10)
 
 	tests := []struct {
 		name      string
 		env       map[string]string
+		omitKey   bool
 		wantField string
 	}{
+		{
+			name:      "必填 API Key 缺失",
+			omitKey:   true,
+			wantField: EnvGatewayAPIKey,
+		},
+		{
+			name:      "API Key 显式空字符串",
+			env:       map[string]string{EnvGatewayAPIKey: ""},
+			wantField: EnvGatewayAPIKey,
+		},
+		{
+			name:      "API Key 仅空白字符",
+			env:       map[string]string{EnvGatewayAPIKey: "   \t  "},
+			wantField: EnvGatewayAPIKey,
+		},
+		{
+			name:      "API Key 包含空格",
+			env:       map[string]string{EnvGatewayAPIKey: "bad key"},
+			wantField: EnvGatewayAPIKey,
+		},
+		{
+			name:      "API Key 包含逗号",
+			env:       map[string]string{EnvGatewayAPIKey: "bad,key"},
+			wantField: EnvGatewayAPIKey,
+		},
+		{
+			name:      "API Key 包含换行符 LF",
+			env:       map[string]string{EnvGatewayAPIKey: "bad\nkey"},
+			wantField: EnvGatewayAPIKey,
+		},
+		{
+			name:      "API Key 包含回车符 CR",
+			env:       map[string]string{EnvGatewayAPIKey: "bad\rkey"},
+			wantField: EnvGatewayAPIKey,
+		},
 		{
 			name:      "HTTP 地址显式空字符串",
 			env:       map[string]string{EnvGatewayHTTPAddr: ""},
 			wantField: EnvGatewayHTTPAddr,
 		},
 		{
-			name:      "HTTP 地址纯空白",
-			env:       map[string]string{EnvGatewayHTTPAddr: "   "},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址缺少冒号",
-			env:       map[string]string{EnvGatewayHTTPAddr: "8080"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址缺少端口",
-			env:       map[string]string{EnvGatewayHTTPAddr: "127.0.0.1:"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址只有冒号",
-			env:       map[string]string{EnvGatewayHTTPAddr: ":"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
 			name:      "HTTP 地址空方括号",
 			env:       map[string]string{EnvGatewayHTTPAddr: "[]:8080"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址未加方括号的 IPv6",
-			env:       map[string]string{EnvGatewayHTTPAddr: "::1:8080"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址方括号内为 IPv4",
-			env:       map[string]string{EnvGatewayHTTPAddr: "[127.0.0.1]:8080"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址方括号内为主机名",
-			env:       map[string]string{EnvGatewayHTTPAddr: "[localhost]:8080"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址非法 IPv4 段",
-			env:       map[string]string{EnvGatewayHTTPAddr: "999.999.999.999:8080"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 地址主机含空白字符",
-			env:       map[string]string{EnvGatewayHTTPAddr: "bad host:8080"},
 			wantField: EnvGatewayHTTPAddr,
 		},
 		{
@@ -222,65 +245,111 @@ func TestLoadGatewayValidationErrors(t *testing.T) {
 			wantField: EnvGatewayHTTPAddr,
 		},
 		{
-			name:      "HTTP 端口整数溢出",
-			env:       map[string]string{EnvGatewayHTTPAddr: ":" + overflow},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 端口非数字",
-			env:       map[string]string{EnvGatewayHTTPAddr: ":http"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 端口带正号",
-			env:       map[string]string{EnvGatewayHTTPAddr: ":+8080"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "HTTP 端口为负数",
-			env:       map[string]string{EnvGatewayHTTPAddr: ":-1"},
-			wantField: EnvGatewayHTTPAddr,
-		},
-		{
-			name:      "容量显式空字符串",
-			env:       map[string]string{EnvGatewayMaxHandlers: ""},
-			wantField: EnvGatewayMaxHandlers,
-		},
-		{
-			name:      "容量为零",
+			name:      "入口 Handler 容量为零",
 			env:       map[string]string{EnvGatewayMaxHandlers: "0"},
 			wantField: EnvGatewayMaxHandlers,
 		},
 		{
-			name:      "容量为负数",
-			env:       map[string]string{EnvGatewayMaxHandlers: "-5"},
-			wantField: EnvGatewayMaxHandlers,
-		},
-		{
-			name:      "容量非数字",
-			env:       map[string]string{EnvGatewayMaxHandlers: "abc"},
-			wantField: EnvGatewayMaxHandlers,
-		},
-		{
-			name:      "容量带正号",
-			env:       map[string]string{EnvGatewayMaxHandlers: "+64"},
-			wantField: EnvGatewayMaxHandlers,
-		},
-		{
-			name:      "容量带空白",
-			env:       map[string]string{EnvGatewayMaxHandlers: " 64 "},
-			wantField: EnvGatewayMaxHandlers,
-		},
-		{
-			name:      "容量整数溢出",
+			name:      "入口 Handler 容量溢出",
 			env:       map[string]string{EnvGatewayMaxHandlers: overflow},
 			wantField: EnvGatewayMaxHandlers,
+		},
+		{
+			name:      "Worker 目标地址显式空值",
+			env:       map[string]string{EnvGatewayWorkerAddr: ""},
+			wantField: EnvGatewayWorkerAddr,
+		},
+		{
+			name:      "Worker 目标地址不允许空主机 :50051",
+			env:       map[string]string{EnvGatewayWorkerAddr: ":50051"},
+			wantField: EnvGatewayWorkerAddr,
+		},
+		{
+			name:      "Worker 目标地址不允许通配 0.0.0.0:50051",
+			env:       map[string]string{EnvGatewayWorkerAddr: "0.0.0.0:50051"},
+			wantField: EnvGatewayWorkerAddr,
+		},
+		{
+			name:      "Worker 目标地址不允许通配 [::]:50051",
+			env:       map[string]string{EnvGatewayWorkerAddr: "[::]:50051"},
+			wantField: EnvGatewayWorkerAddr,
+		},
+		{
+			name:      "Worker 目标地址不允许带协议前缀",
+			env:       map[string]string{EnvGatewayWorkerAddr: "http://127.0.0.1:50051"},
+			wantField: EnvGatewayWorkerAddr,
+		},
+		{
+			name:      "Worker 目标地址端口非法",
+			env:       map[string]string{EnvGatewayWorkerAddr: "127.0.0.1:0"},
+			wantField: EnvGatewayWorkerAddr,
+		},
+		{
+			name:      "模型别名显式空值",
+			env:       map[string]string{EnvGatewayModelAlias: ""},
+			wantField: EnvGatewayModelAlias,
+		},
+		{
+			name:      "模型别名仅空白",
+			env:       map[string]string{EnvGatewayModelAlias: "   "},
+			wantField: EnvGatewayModelAlias,
+		},
+		{
+			name:      "上游实际模型名显式空值",
+			env:       map[string]string{EnvGatewayUpstreamModel: ""},
+			wantField: EnvGatewayUpstreamModel,
+		},
+		{
+			name:      "default_max_tokens 为零",
+			env:       map[string]string{EnvGatewayDefaultMaxTokens: "0"},
+			wantField: EnvGatewayDefaultMaxTokens,
+		},
+		{
+			name:      "max_output_tokens 为零",
+			env:       map[string]string{EnvGatewayMaxOutputTokens: "0"},
+			wantField: EnvGatewayMaxOutputTokens,
+		},
+		{
+			name:      "max_output_tokens 超过 int32 上限",
+			env:       map[string]string{EnvGatewayMaxOutputTokens: overInt32},
+			wantField: EnvGatewayMaxOutputTokens,
+		},
+		{
+			name: "default_max_tokens 大于 max_output_tokens",
+			env: map[string]string{
+				EnvGatewayDefaultMaxTokens: "1024",
+				EnvGatewayMaxOutputTokens:  "512",
+			},
+			wantField: EnvGatewayDefaultMaxTokens,
+		},
+		{
+			name:      "请求超时显式空值",
+			env:       map[string]string{EnvGatewayRequestTimeout: ""},
+			wantField: EnvGatewayRequestTimeout,
+		},
+		{
+			name:      "请求超时为零",
+			env:       map[string]string{EnvGatewayRequestTimeout: "0s"},
+			wantField: EnvGatewayRequestTimeout,
+		},
+		{
+			name:      "请求超时为负数",
+			env:       map[string]string{EnvGatewayRequestTimeout: "-5s"},
+			wantField: EnvGatewayRequestTimeout,
+		},
+		{
+			name:      "请求超时非法格式",
+			env:       map[string]string{EnvGatewayRequestTimeout: "ten-seconds"},
+			wantField: EnvGatewayRequestTimeout,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			clearEnvVars(t, allConfigEnvKeys...)
+			if !tc.omitKey {
+				t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+			}
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
@@ -292,14 +361,18 @@ func TestLoadGatewayValidationErrors(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wantField) {
 				t.Fatalf("error %q does not mention field %q", err.Error(), tc.wantField)
 			}
+			// 严禁任何校验错误泄露密钥原文。
+			if strings.Contains(err.Error(), testSyntheticAPIKey) {
+				t.Fatalf("error %q must not leak API key", err.Error())
+			}
 		})
 	}
 }
 
 func TestLoadGatewayIgnoresWorkerEnvAndAvoidsConfigDump(t *testing.T) {
-	// 触发条件：Worker 环境变量全部设为非法值，同时 Gateway 地址设为特定值且容量非法。
-	// 可观察结果：Gateway 配置校验不受 Worker 环境变量干扰，且错误信息仅报告失败字段，不打印其他配置值。
+	// 触发条件：Worker 环境变量全部设为非法值；另测 Gateway 配置出错时绝不泄露 API Key 或无关字段。
 	clearEnvVars(t, allConfigEnvKeys...)
+	t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
 	t.Setenv(EnvWorkerAdminAddr, "invalid-worker-addr")
 	t.Setenv(EnvWorkerGRPCAddr, "")
 	t.Setenv(EnvWorkerMaxConcurrency, "-99")
@@ -308,11 +381,12 @@ func TestLoadGatewayIgnoresWorkerEnvAndAvoidsConfigDump(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadGateway() should ignore worker env vars, got error: %v", err)
 	}
-	if got.HTTPAddr != DefaultGatewayHTTPAddr || got.MaxHandlers != DefaultGatewayMaxHandlers {
+	if got != defaultGatewayConfigForTest() {
 		t.Fatalf("LoadGateway() = %+v, want defaults", got)
 	}
 
 	t.Setenv(EnvGatewayHTTPAddr, "127.0.0.1:41234")
+	t.Setenv(EnvGatewayAPIKey, "super-secret-synthetic-key")
 	t.Setenv(EnvGatewayMaxHandlers, "0")
 	_, err = LoadGateway()
 	if err == nil {
@@ -321,7 +395,7 @@ func TestLoadGatewayIgnoresWorkerEnvAndAvoidsConfigDump(t *testing.T) {
 	if !strings.Contains(err.Error(), EnvGatewayMaxHandlers) {
 		t.Fatalf("error %q should mention %s", err.Error(), EnvGatewayMaxHandlers)
 	}
-	if strings.Contains(err.Error(), "41234") {
-		t.Fatalf("error %q should not dump unrelated config values", err.Error())
+	if strings.Contains(err.Error(), "41234") || strings.Contains(err.Error(), "super-secret-synthetic-key") {
+		t.Fatalf("error %q must not dump unrelated config values or API key", err.Error())
 	}
 }

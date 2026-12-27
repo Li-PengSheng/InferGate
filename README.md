@@ -4,30 +4,22 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（A1–A2 已验收，A3 待审核）
+## 当前状态（Phase 1 · A1–A4 已验收）
 
-### 已完成（A1 `568a4b1`、A2 `5b7c584` 已合并 `main`）
+### 已实现（Phase 1：A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4` 及 A4 已完成验收）
 
-- 单 Go Module 初始化（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）与 `cmd/gateway` / `cmd/worker` 双进程启动骨架。
-- 环境变量配置校验（`internal/config`）、HTTP `/healthz` 进程存活检查与优雅停机（`internal/httpserver`）。
-- `inference.v1` Protobuf 协议契约（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)）、Buf v2 离线代码生成（[gen/inference/v1/](gen/inference/v1/)）与二进制往返测试（[tests/proto/inference_test.go](tests/proto/inference_test.go)）。
-- `Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
-
-### 本次新增（A3 范围，待审查验收）
-
-- **Worker 非阻塞并发准入（`internal/worker`）**：基于 `sync.Mutex` + 整型计数器实现无等待、无第二层队列的本地硬并发限制；瞬时满载不改变 `accepting_requests`；每个已获取名额通过唯一 `sync.Once` 释放闭包在执行器实际退出后归还；`INFERGATE_WORKER_MAX_CONCURRENCY` 校验收紧至 `[1, math.MaxInt32]`。
-- **可控时延 Mock 执行器（`internal/backend`）**：通过 `INFERGATE_WORKER_MOCK_DELAY`（默认 `1s`）与可取消 `time.Timer` 模拟推理耗时，响应 RPC Context 取消与 deadline，原样回显最后一条 `user` 消息的 UTF-8 文本，`finish_reason` 为 `"stop"`，`usage` 保持缺失，不输出文本内容到日志。
-- **gRPC 服务与结构化错误（`internal/grpcserver`）**：实现 `Generate`（Unary）与 `GetStatus`（`GenerateStream` 保持 `Unimplemented`）；满载立即返回 `ResourceExhausted` + `google.rpc.ErrorInfo{reason: "CAPACITY_FULL"}`；Mock 模式报告 `GPU_GUARD_STATE_DISABLED` 且 GPU 可选字段缺失。
-- **Worker 双端口生命周期与标准 gRPC Health（`cmd/worker`）**：同时运行管理 HTTP（`:9091`）与内部 gRPC（`:50051`，注册 `""` 与 `inference.v1.InferenceService` 标准 Health）；任一端口绑定失败自动清理另一 Listener；任一服务意外退出自动停机另一端；`SIGINT`/`SIGTERM` 按停新准入 → Health 置 `NOT_SERVING` → 共享停机预算内并发排空 HTTP/gRPC → 超时 `grpc.Server.Stop` 强制终止执行器的顺序退出。
-- **全套单元、并发与真实 TCP 集成测试**：覆盖 `TestSaturatedWorkerRemainsAccepting`、100 协程争抢容量 4 峰值校验、执行器退出前不提前释放名额，以及双进程真实 TCP `Generate` / `GetStatus` / `Health` / 取消 / 超时 / 满载 / 排空 / 强停测试。
+- **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
+- **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
+- **Gin HTTP Gateway 与双层并发保护（A4）**：基于 `gin.New()` 复用 `internal/httpserver.Serve`（关闭尾斜杠自动重定向、统一 404/405 JSON 错误），提供免鉴权免限流的 `GET /healthz` 与非流式 `POST /v1/chat/completions`（不伪造 `/readyz`）；支持唯一静态 Bearer 鉴权（401）、非阻塞入口 Handler 限流（429 `max_handlers_reached`，与 Worker 满载 429 `capacity_full` 双层独立）、`1 MiB` 请求体硬限制（413）、原始 UTF-8 与未配对代理项校验（400）、静态模型别名隔离与一次性 `max_tokens` 解析。
+- **请求上下文取消传播与连接生命周期（A4）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（`internal/workerclient`，延迟建连、关闭 `WaitForReady`、先排空 HTTP 后唯一关闭）；端到端总超时预算覆盖请求体读取（`http.ResponseController.SetReadDeadline`）与 Worker RPC 两个阶段；HTTP/1.x 提前拒绝携带未读正文时主动关闭连接并过期读截止时间，防止客户端与服务端连接协程阻塞；HTTP 客户端取消直达 Worker 并验证两端名额归零。
+- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证中文/换行/空串保真、全部错误码映射、两种 429、取消与超时回收以及优雅停机端口释放。
 
 ### 尚未实现（后续阶段）
 
-- `A4`：Gateway 接入 Gin、静态鉴权、模型映射与 HTTP → gRPC → Mock 联调。
-- `B1`–`B3`：`GenerateStream` 转 SSE、Ollama 接入、远程兼容 API 直连与端到端取消传播。
-- `C1`–`C4`：Gateway 单层有界队列、工作量预算、优先级老化与并发回收压测。
-- `D1`–`D3`：NVML 显存保护、动态状态刷新与最少在途路由、Prometheus / OTel / Jaeger 可观测性。
-- `E1`–`F3`：对照实验与 kind + Prometheus Adapter + Worker HPA 扩缩容验收。
+- `B1`–`B3`：Streaming（`GenerateStream` 转 SSE）、真实 Ollama 执行器、真实模型推理与远程 OpenAI 兼容 API 直连。
+- `C1`–`C4`：Gateway 排队调度（单层有界队列、工作量预算、高低优先级老化与大规模并发压测）。
+- `D1`–`D3`：GPU 显存保护（NVML）、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
+- `E1`–`F3`：对照实验与 Kubernetes 扩缩容（kind + Prometheus Adapter + Worker HPA）验收。
 
 ## 目标架构
 
@@ -41,7 +33,7 @@ flowchart TD
     W --> O[Ollama]
 ```
 
-只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。
+只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前 A4 仅启用单个静态 Mock 池的直连非流式 Unary 链路，本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
 
 ## 开发环境（WSL Debian + mise）
 
@@ -71,18 +63,20 @@ mise exec -- protoc-gen-go-grpc --version
 ├── .github/workflows/ci.yml
 ├── api/proto/inference/v1/inference.proto
 ├── cmd/
-│   ├── gateway/{main.go, main_test.go}
+│   ├── gateway/{main.go, main_test.go}         # Gateway Gin HTTP + 共享 Worker ClientConn 装配与停机
 │   └── worker/{main.go, main_test.go}          # Worker 管理 HTTP + gRPC 双服务装配与停机协调
-├── docs/{InferGate-Handbook.md, ROADMAP.md, SPEC.md}
+├── docs/{ISSUES.md, InferGate-Handbook.md, ROADMAP.md, SPEC.md}
 ├── gen/inference/v1/{inference.pb.go, inference_grpc.pb.go}
 ├── internal/
 │   ├── backend/{mock.go, mock_test.go}         # 可取消确定性回显 Mock 执行器
 │   ├── config/{gateway.go, gateway_test.go, validate.go, worker.go, worker_test.go}
+│   ├── gateway/{dto.go, dto_test.go, early_reject_test.go, errors.go, errors_test.go, limiter.go, limiter_test.go, router.go, router_test.go, slow_body_test.go}
 │   ├── grpcserver/{server.go, server_test.go}  # Generate / GetStatus RPC 与结构化错误映射
 │   ├── httpserver/{server.go, server_test.go}  # 公共 HTTP /healthz 与优雅停机
-│   └── worker/{admission.go, admission_test.go, executor.go} # 非阻塞并发准入与 Unary 接口
+│   ├── worker/{admission.go, admission_test.go, executor.go} # 非阻塞并发准入与 Unary 接口
+│   └── workerclient/{client.go, client_test.go}# 可复用单实例 Worker gRPC Unary 客户端
 ├── tests/
-│   ├── integration/{race_disabled.go, race_enabled.go, startup_test.go, worker_grpc_test.go}
+│   ├── integration/{gateway_worker_test.go, race_disabled.go, race_enabled.go, startup_test.go, worker_grpc_test.go}
 │   └── proto/inference_test.go
 ├── AGENTS.md
 ├── GEMINI.md
@@ -94,14 +88,21 @@ mise exec -- protoc-gen-go-grpc --version
 └── mise.toml
 ```
 
-## 环境变量配置（A1–A3）
+## 环境变量配置（A1–A4）
 
-仅支持通过环境变量覆盖内置默认值，不读取 `.env` 或 YAML，不支持热更新。显式空值、非法地址/端口、越界容量或非法时长均会在启动期直接报错并非零退出（仅报告出错字段，不打印完整配置）。
+仅支持通过环境变量覆盖内置默认值，不读取 `.env` 或 YAML，不支持热更新。显式空值、非法地址/端口、越界容量或非法时长均会在启动期直接报错并非零退出（仅报告出错字段，不打印完整配置或密钥）。详细校验规则以 [docs/SPEC.md](docs/SPEC.md) 第 1 节为准。
 
 | 进程 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | Gateway | `INFERGATE_GATEWAY_HTTP_ADDR` | `:8080` | Gateway HTTP 监听地址（`host:port`） |
-| Gateway | `INFERGATE_GATEWAY_MAX_HANDLERS` | `64` | 入口活跃 Handler 上限（启动期校验，C1 接入限流） |
+| Gateway | `INFERGATE_GATEWAY_MAX_HANDLERS` | `64` | 入口活跃业务 Handler 非阻塞并发上限 |
+| Gateway | `INFERGATE_GATEWAY_API_KEY` | **必填（无默认）** | 静态 Bearer 鉴权密钥（仅可见 ASCII、无空白/逗号/换行；请求须仅携带唯一 `Authorization` Header） |
+| Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC） |
+| Gateway | `INFERGATE_GATEWAY_MODEL_ALIAS` | `mock-chat` | 对外暴露的静态模型别名 |
+| Gateway | `INFERGATE_GATEWAY_UPSTREAM_MODEL` | `mock` | 转发给 Worker 的实际模型名 |
+| Gateway | `INFERGATE_GATEWAY_DEFAULT_MAX_TOKENS` | `512` | 省略 `max_tokens` 时的池默认输出上限（A4 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_MAX_OUTPUT_TOKENS` | `4096` | 显式 `max_tokens` 允许上限（`<= 2147483647`） |
+| Gateway | `INFERGATE_GATEWAY_REQUEST_TIMEOUT` | `10s` | 从 HTTP 入口计算的端到端请求总超时预算（须 `> 0`） |
 | Worker | `INFERGATE_WORKER_ADMIN_ADDR` | `:9091` | Worker 管理 HTTP 监听地址（`GET /healthz`） |
 | Worker | `INFERGATE_WORKER_GRPC_ADDR` | `:50051` | Worker 内部 gRPC 监听地址（`InferenceService` + 标准 `Health`） |
 | Worker | `INFERGATE_WORKER_MAX_CONCURRENCY` | `4` | 单实例本地硬并发执行上限，范围 `[1, 2147483647]` |
@@ -111,33 +112,85 @@ mise exec -- protoc-gen-go-grpc --version
 
 ## 运行与验证
 
-### 启动进程
+### 1. 启动 Worker 与 Gateway（本地测试示例）
+
+下面使用临时合成测试密钥（请勿在仓库或生产配置中复用）：
 
 ```bash
-# 终端 1：启动 Gateway（默认 :8080）
-mise exec -- make run-gateway
-
-# 终端 2：启动 Worker（默认管理 HTTP :9091，内部 gRPC :50051，Mock 时延 1s）
-mise exec -- make run-worker
-
-# 或调整 Mock 时延与并发上限后启动编译产物
+# 先构建两个二进制
 mise exec -- make build
-INFERGATE_WORKER_MAX_CONCURRENCY=4 INFERGATE_WORKER_MOCK_DELAY=100ms ./bin/worker
+
+# 终端 1：启动 Worker（默认管理 HTTP :9091，内部 gRPC :50051，Mock 时延 100ms）
+INFERGATE_WORKER_MOCK_DELAY=100ms ./bin/worker
+
+# 终端 2：启动 Gateway（默认 HTTP :8080，连接 127.0.0.1:50051）
+export INFERGATE_GATEWAY_API_KEY="local-dev-synthetic-key"
+./bin/gateway
 ```
 
-### curl 存活检查示例
+也可直接通过 `Makefile` 运行：
 
 ```bash
-curl -i http://127.0.0.1:8080/healthz
-# HTTP/1.1 200 OK
-# Content-Type: application/json; charset=utf-8
-# {"status":"ok","service":"gateway"}
-
-curl -i http://127.0.0.1:9091/healthz
-# HTTP/1.1 200 OK
-# Content-Type: application/json; charset=utf-8
-# {"status":"ok","service":"worker"}
+INFERGATE_WORKER_MOCK_DELAY=100ms mise exec -- make run-worker
+INFERGATE_GATEWAY_API_KEY="local-dev-synthetic-key" mise exec -- make run-gateway
 ```
+
+### 2. 健康检查与非流式聊天示例
+
+```bash
+# 进程存活检查（免鉴权、免入口限流）
+curl -i http://127.0.0.1:8080/healthz
+curl -i http://127.0.0.1:9091/healthz
+
+# 非流式推理请求（HTTP -> Gin -> gRPC -> Worker Mock）
+curl -i -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer ${INFERGATE_GATEWAY_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "mock-chat",
+    "messages": [
+      {"role": "user", "content": "你好，InferGate！\n第二行测试"}
+    ],
+    "max_tokens": 128
+  }'
+```
+
+成功响应示例（Mock 不伪造 `usage`，对外返回配置别名 `mock-chat`，响应头携带网关生成的 `X-Request-ID`）：
+
+```json
+{
+  "id": "chatcmpl-req-...",
+  "object": "chat.completion",
+  "created": 1700000000,
+  "model": "mock-chat",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "你好，InferGate！\n第二行测试"
+      },
+      "finish_reason": "stop"
+    }
+  ]
+}
+```
+
+### 3. 错误响应格式说明
+
+所有非流式错误均返回统一 JSON 信封并携带 `X-Request-ID`（绝不回显原始请求正文、密钥或 gRPC 内部错误原文）：
+
+```json
+{
+  "error": {
+    "message": "worker capacity full",
+    "type": "overload",
+    "code": "capacity_full"
+  }
+}
+```
+
+常见状态码：`400`（参数/JSON 非法或 `stream=true` 尚未支持）、`401`（鉴权失败）、`404`（未知模型别名）、`413`（请求体超过 `1 MiB`）、`429`（Gateway 入口 Handler 满载 `max_handlers_reached` 或 Worker 并发满载 `capacity_full`）、`500`（内部错误）、`502`（上游响应畸形或异常中断）、`503`（Worker 离线或资源保护）、`504`（请求总超时）。
 
 ## Makefile 与测试命令
 
@@ -154,11 +207,11 @@ curl -i http://127.0.0.1:9091/healthz
 | `make build` | 编译输出 `bin/gateway` 与 `bin/worker` |
 | `make check` | 依次执行 `fmt-check`、`proto-lint`、`proto-check`、`mod-check`、`vet`、`test`、`race`、`build` |
 
-并发与真实 TCP 重复测试：
+并发与真实双进程 TCP 重复测试：
 
 ```bash
-mise exec -- go test -race -count=50 ./internal/worker/...
-mise exec -- go test -race -count=10 ./internal/grpcserver/...
+mise exec -- go test -race -count=20 ./internal/gateway/...
+mise exec -- go test -race -count=20 ./internal/workerclient/...
 mise exec -- go test -count=10 ./tests/integration/...
 ```
 
@@ -168,10 +221,9 @@ mise exec -- go test -count=10 ./tests/integration/...
 
 ## 相关文档
 
-- [开发问题记录](docs/ISSUES.md) 收录待处理问题、根因分析与回归用例。
-
+- [开发问题记录](docs/ISSUES.md)：收录待处理问题、根因分析与回归用例。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
-- [技术规格](docs/SPEC.md)：A1–A3 契约、HTTP/gRPC 协议与调度规格。
+- [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
 - [开发路线](docs/ROADMAP.md)：Phase 1–6 任务顺序与实时验收进度。
 - [协作约定](AGENTS.md)：本地 Git 自动化提交、Go 中文注释规范、审查分级与完成标准。
 - [Gemini 入口](GEMINI.md)：主开发流程与交审格式。

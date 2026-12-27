@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
 )
 
@@ -16,11 +20,26 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func testGatewayConfig(addr string) config.GatewayConfig {
+	return config.GatewayConfig{
+		HTTPAddr:         addr,
+		MaxHandlers:      4,
+		APIKey:           "synthetic-shutdown-key",
+		WorkerAddr:       "127.0.0.1:50051",
+		ModelAlias:       "mock-chat",
+		UpstreamModel:    "mock",
+		DefaultMaxTokens: 512,
+		MaxOutputTokens:  4096,
+		RequestTimeout:   5 * time.Second,
+	}
+}
+
 func TestGatewayRunInvalidConfig(t *testing.T) {
 	// 触发条件：环境变量配置非法。
 	// 可观察结果：run 立即返回包含出错字段名的错误，不尝试监听端口。
 	t.Setenv(config.EnvGatewayHTTPAddr, "[]:8080")
 	t.Setenv(config.EnvGatewayMaxHandlers, "64")
+	t.Setenv(config.EnvGatewayAPIKey, "test-gateway-key")
 
 	err := run(context.Background(), discardLogger(), time.Second)
 	if err == nil {
@@ -28,6 +47,21 @@ func TestGatewayRunInvalidConfig(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), config.EnvGatewayHTTPAddr) {
 		t.Fatalf("error %q should mention %s", err.Error(), config.EnvGatewayHTTPAddr)
+	}
+}
+
+func TestGatewayRunMissingAPIKey(t *testing.T) {
+	// 触发条件：未提供必填的 INFERGATE_GATEWAY_API_KEY。
+	// 可观察结果：run 在配置阶段即返回错误并指出字段名，不启动监听。
+	t.Setenv(config.EnvGatewayHTTPAddr, "127.0.0.1:18080")
+	t.Setenv(config.EnvGatewayAPIKey, "")
+
+	err := run(context.Background(), discardLogger(), time.Second)
+	if err == nil {
+		t.Fatal("run() expected error for missing API key, got nil")
+	}
+	if !strings.Contains(err.Error(), config.EnvGatewayAPIKey) {
+		t.Fatalf("error %q should mention %s", err.Error(), config.EnvGatewayAPIKey)
 	}
 }
 
@@ -42,9 +76,310 @@ func TestGatewayRunPortOccupied(t *testing.T) {
 
 	t.Setenv(config.EnvGatewayHTTPAddr, occupied.Addr().String())
 	t.Setenv(config.EnvGatewayMaxHandlers, "64")
+	t.Setenv(config.EnvGatewayAPIKey, "test-gateway-key")
 
 	err = run(context.Background(), discardLogger(), time.Second)
 	if err == nil {
 		t.Fatal("run() expected error when port is occupied, got nil")
+	}
+}
+
+type orderTrackingWorkerClient struct {
+	generateFn  func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	closeCount  atomic.Int32
+	closedEarly atomic.Bool
+	closeCh     chan struct{}
+}
+
+func (c *orderTrackingWorkerClient) Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+	if c.generateFn != nil {
+		return c.generateFn(ctx, req)
+	}
+	out := "ok"
+	return &inferencev1.GenerateResponse{
+		Model:        req.GetModel(),
+		Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+		FinishReason: "stop",
+	}, nil
+}
+
+func (c *orderTrackingWorkerClient) Close() error {
+	if c.closeCount.Add(1) == 1 && c.closeCh != nil {
+		close(c.closeCh)
+	}
+	return nil
+}
+
+type closeNotifyListener struct {
+	net.Listener
+	closedCh chan struct{}
+	once     atomic.Bool
+}
+
+func (l *closeNotifyListener) Close() error {
+	err := l.Listener.Close()
+	if l.once.CompareAndSwap(false, true) {
+		close(l.closedCh)
+	}
+	return err
+}
+
+func TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce(t *testing.T) {
+	// 触发条件：在途推理请求阻塞在 Worker RPC 时触发停机取消。
+	// 可观察结果：
+	//   1. HTTP Listener 先关闭以停止接收新连接；
+	//   2. 排空期间共享 workerClient 的关闭次数仍为 0；
+	//   3. 放行在途请求后客户端正常收到 HTTP 200；
+	//   4. runWithDeps 返回后，workerClient.Close 被调用恰好 1 次（唯一所有权，不重复关闭）。
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	ln := &closeNotifyListener{
+		Listener: rawLn,
+		closedCh: make(chan struct{}),
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	client := &orderTrackingWorkerClient{
+		closeCh: make(chan struct{}),
+	}
+	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+		close(entered)
+		select {
+		case <-release:
+			if client.closeCount.Load() > 0 {
+				client.closedEarly.Store(true)
+			}
+			out := "drained-ok"
+			return &inferencev1.GenerateResponse{
+				Model:        req.GetModel(),
+				Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+				FinishReason: "stop",
+			}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	cfg := testGatewayConfig(rawLn.Addr().String())
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- runWithDeps(
+			srvCtx,
+			cfg,
+			func(string) (closableWorkerClient, error) { return client, nil },
+			func(string, string) (net.Listener, error) { return ln, nil },
+			discardLogger(),
+			3*time.Second,
+		)
+	}()
+
+	type respResult struct {
+		status int
+		err    error
+	}
+	respCh := make(chan respResult, 1)
+	go func() {
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+		defer httpClient.CloseIdleConnections()
+		req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+			strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"drain"}]}`))
+		if err != nil {
+			respCh <- respResult{err: err}
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			respCh <- respResult{err: err}
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		respCh <- respResult{status: resp.StatusCode}
+	}()
+
+	select {
+	case <-entered:
+	case res := <-respCh:
+		t.Fatalf("client returned prematurely before entering RPC: %+v", res)
+	case err := <-serveErrCh:
+		t.Fatalf("runWithDeps exited prematurely: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight request did not reach workerClient")
+	}
+
+	cancelSrv()
+	select {
+	case <-ln.closedCh:
+	case err := <-serveErrCh:
+		t.Fatalf("runWithDeps exited before listener close signal: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener was not closed after shutdown signal")
+	}
+
+	if got := client.closeCount.Load(); got != 0 {
+		t.Fatalf("workerClient.Close() called %d times while HTTP request still draining, want 0", got)
+	}
+
+	close(release)
+
+	select {
+	case res := <-respCh:
+		if res.err != nil || res.status != http.StatusOK {
+			t.Fatalf("in-flight request result = %+v, want HTTP 200", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight request did not complete after release")
+	}
+
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			t.Fatalf("runWithDeps returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runWithDeps did not exit after drain")
+	}
+
+	if client.closedEarly.Load() {
+		t.Fatal("workerClient was closed before in-flight RPC finished")
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("workerClient.Close() call count = %d, want exactly 1", got)
+	}
+}
+
+func TestRunWithDepsClosesWorkerClientOnceOnListenFailure(t *testing.T) {
+	// 触发条件：创建 workerClient 成功后，TCP 监听失败。
+	// 可观察结果：runWithDeps 返回监听错误，且共享 workerClient 被关闭恰好 1 次。
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	wantErr := errors.New("simulated bind failure")
+
+	err := runWithDeps(
+		context.Background(),
+		testGatewayConfig("127.0.0.1:18080"),
+		func(string) (closableWorkerClient, error) { return client, nil },
+		func(string, string) (net.Listener, error) { return nil, wantErr },
+		discardLogger(),
+		time.Second,
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("err = %v, want %v", err, wantErr)
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("workerClient.Close() call count on listen failure = %d, want 1", got)
+	}
+}
+
+func TestRunWithDepsSingleRequestCancelDoesNotCloseSharedClient(t *testing.T) {
+	// 触发条件：单个 HTTP 请求取消后，再发起第二个正常 HTTP 请求，最后停机。
+	// 可观察结果：单请求取消不关闭共享 workerClient（closeCount 保持 0），第二个请求正常 200，
+	// 仅在服务停机后关闭恰好 1 次。
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	enteredFirst := make(chan struct{})
+	firstExited := make(chan struct{})
+	var callNum atomic.Int32
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+		if callNum.Add(1) == 1 {
+			close(enteredFirst)
+			<-ctx.Done()
+			close(firstExited)
+			return nil, ctx.Err()
+		}
+		out := "second-ok"
+		return &inferencev1.GenerateResponse{
+			Model:        req.GetModel(),
+			Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+			FinishReason: "stop",
+		}, nil
+	}
+
+	cfg := testGatewayConfig(rawLn.Addr().String())
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- runWithDeps(
+			srvCtx,
+			cfg,
+			func(string) (closableWorkerClient, error) { return client, nil },
+			func(string, string) (net.Listener, error) { return rawLn, nil },
+			discardLogger(),
+			2*time.Second,
+		)
+	}()
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	defer httpClient.CloseIdleConnections()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	reqDone := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+			strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"cancel-me"}]}`))
+		if err != nil {
+			reqDone <- err
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		resp, err := httpClient.Do(req)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		reqDone <- err
+	}()
+
+	select {
+	case <-enteredFirst:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not enter RPC")
+	}
+	cancelReq()
+	select {
+	case <-firstExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first RPC did not observe cancel")
+	}
+	<-reqDone
+
+	if got := client.closeCount.Load(); got != 0 {
+		t.Fatalf("single request cancel must not close shared client, closeCount = %d", got)
+	}
+
+	req2, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+		strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"second"}]}`))
+	if err != nil {
+		t.Fatalf("build second request: %v", err)
+	}
+	req2.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	resp2, err := httpClient.Do(req2)
+	if err != nil {
+		t.Fatalf("second request failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second request status = %d, want 200", resp2.StatusCode)
+	}
+
+	cancelSrv()
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			t.Fatalf("runWithDeps shutdown error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runWithDeps did not exit")
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("final workerClient.Close() call count = %d, want 1", got)
 	}
 }
