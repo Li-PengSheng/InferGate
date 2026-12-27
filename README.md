@@ -17,8 +17,8 @@
 ### 本次新增（A4 范围，待审查验收）
 
 - **Gateway 配置扩展（`internal/config`）**：新增必填 `INFERGATE_GATEWAY_API_KEY`（无默认密钥，绝不写入日志或透传上游）、静态 Worker 拨号地址（拒绝空主机与通配地址）、模型别名与上游模型名映射、`default_max_tokens`/`max_output_tokens`（`<= math.MaxInt32`）与请求总超时配置。
-- **Gin 非流式接入层（`internal/gateway`、`cmd/gateway`）**：基于 `gin.New()` 复用既有 `internal/httpserver.Serve`，提供免鉴权免限流的 `GET /healthz` 与业务接口 `POST /v1/chat/completions`（不伪造 `/readyz`）。实现网关独立 `X-Request-ID`、安全脱敏 Panic Recovery、静态 Bearer 常量时间鉴权（401）、非阻塞入口 Handler 并发限制（429）、`1 MiB` 请求体硬限制（413，覆盖 `Content-Length` 与 chunked 尾部字节）。
-- **严格 DTO 校验与 Protobuf 双向转换（`internal/gateway`）**：外部 JSON 与生成 Protobuf 解耦；区分 `max_tokens` 省略（套用池默认值）与显式 `null`/非法类型/越界（400）；`stream=true` 明确返回 400（说明 B1 尚未支持）；原样保留 UTF-8 中文、换行、空格、Emoji、显式空串 `""`、`assistant` 无文本 `null`、`tool_calls` 原始 JSON `arguments`、`tools` 参数 schema 及可选 `usage`；出站恢复配置模型别名。
+- **Gin 非流式接入层（`internal/gateway`、`cmd/gateway`）**：基于 `gin.New()` 复用既有 `internal/httpserver.Serve`（关闭尾斜杠自动重定向、启用统一 404/405 JSON 错误），提供免鉴权免限流的 `GET /healthz` 与业务接口 `POST /v1/chat/completions`（不伪造 `/readyz`）。实现网关独立 `X-Request-ID`、安全脱敏 Panic Recovery、唯一静态 Bearer 常量时间鉴权（401，拒绝重复/歧义 Header）、非阻塞入口 Handler 并发限制（429）、`1 MiB` 请求体硬限制（413）及 `ResponseController.SetReadDeadline` 慢请求体读超时约束（504）。
+- **严格 DTO 校验与 Protobuf 双向转换（`internal/gateway`）**：外部 JSON 与生成 Protobuf 解耦；解码前拒绝非法原始 UTF-8 字节与未配对 JSON UTF-16 代理项（400，保留合法 `U+FFFD` 与合法代理对）；区分 `max_tokens` 省略（套用池默认值）与显式 `null`/非法类型/越界（400）；`stream=true` 明确返回 400（说明 B1 尚未支持）；原样保留 UTF-8 中文、换行、空格、Emoji、显式空串 `""`、`assistant` 无文本 `null`、`tool_calls` 原始 JSON `arguments`、`tools` 参数 schema 及可选 `usage`；出站恢复配置模型别名。
 - **可复用 Worker Unary gRPC 客户端（`internal/workerclient`）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（延迟建连，Worker 离线不影响 Gateway 启动，关闭 `WaitForReady`，无每请求探测或自动重试）；从 HTTP Request Context 派生入口计时的 RPC deadline，客户端取消与超时直达 Worker；停机先排空 HTTP 再关闭 `ClientConn`。
 - **结构化错误映射与双进程真实 TCP 集成测试（`tests/integration`）**：按 SPEC 映射 `400/401/404/413/429/500/502/503/504`，区分 Gateway 入口 429 与 Worker `CAPACITY_FULL` 429，并在真实双二进制进程上验证全部 18 项端到端链路与资源归零。
 
@@ -78,7 +78,7 @@ mise exec -- protoc-gen-go-grpc --version
 ├── internal/
 │   ├── backend/{mock.go, mock_test.go}         # 可取消确定性回显 Mock 执行器
 │   ├── config/{gateway.go, gateway_test.go, validate.go, worker.go, worker_test.go}
-│   ├── gateway/{dto.go, dto_test.go, errors.go, errors_test.go, limiter.go, limiter_test.go, router.go, router_test.go}
+│   ├── gateway/{dto.go, dto_test.go, errors.go, errors_test.go, limiter.go, limiter_test.go, router.go, router_test.go, slow_body_test.go}
 │   ├── grpcserver/{server.go, server_test.go}  # Generate / GetStatus RPC 与结构化错误映射
 │   ├── httpserver/{server.go, server_test.go}  # 公共 HTTP /healthz 与优雅停机
 │   ├── worker/{admission.go, admission_test.go, executor.go} # 非阻塞并发准入与 Unary 接口
@@ -104,7 +104,7 @@ mise exec -- protoc-gen-go-grpc --version
 |---|---|---|---|
 | Gateway | `INFERGATE_GATEWAY_HTTP_ADDR` | `:8080` | Gateway HTTP 监听地址（`host:port`） |
 | Gateway | `INFERGATE_GATEWAY_MAX_HANDLERS` | `64` | 入口活跃业务 Handler 非阻塞并发上限 |
-| Gateway | `INFERGATE_GATEWAY_API_KEY` | **必填（无默认）** | 静态 Bearer 鉴权密钥（仅可见 ASCII、无空白/换行） |
+| Gateway | `INFERGATE_GATEWAY_API_KEY` | **必填（无默认）** | 静态 Bearer 鉴权密钥（仅可见 ASCII、无空白/逗号/换行；请求须仅携带唯一 `Authorization` Header） |
 | Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC） |
 | Gateway | `INFERGATE_GATEWAY_MODEL_ALIAS` | `mock-chat` | 对外暴露的静态模型别名 |
 | Gateway | `INFERGATE_GATEWAY_UPSTREAM_MODEL` | `mock` | 转发给 Worker 的实际模型名 |
