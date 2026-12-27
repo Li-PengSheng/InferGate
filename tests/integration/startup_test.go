@@ -400,6 +400,8 @@ func assertPortReusable(t *testing.T, addr string) {
 	}
 }
 
+const testGatewayAPIKey = "test-integration-gateway-key"
+
 func TestGatewayStandaloneStartupAndSIGTERM(t *testing.T) {
 	// 触发条件：单独启动真实 Gateway 二进制，不启动 Worker。
 	// 可观察结果：/healthz 返回 200 JSON，/readyz 不伪造成功，收到 SIGTERM 后退出码为 0 且端口可复用。
@@ -407,6 +409,7 @@ func TestGatewayStandaloneStartupAndSIGTERM(t *testing.T) {
 	proc := startProcess(t, "gateway", gatewayBinPath, map[string]string{
 		config.EnvGatewayHTTPAddr:    addr,
 		config.EnvGatewayMaxHandlers: "32",
+		config.EnvGatewayAPIKey:      testGatewayAPIKey,
 	})
 
 	waitForHealthz(t, proc, addr, "gateway", 5*time.Second)
@@ -499,7 +502,9 @@ func TestDualProcessIndependentLifecycle(t *testing.T) {
 	gwAddr, workerAdminAddr, workerGRPCAddr := addrs[0], addrs[1], addrs[2]
 
 	gw := startProcess(t, "gateway", gatewayBinPath, map[string]string{
-		config.EnvGatewayHTTPAddr: gwAddr,
+		config.EnvGatewayHTTPAddr:   gwAddr,
+		config.EnvGatewayAPIKey:     testGatewayAPIKey,
+		config.EnvGatewayWorkerAddr: workerGRPCAddr,
 	})
 	wk := startProcess(t, "worker", workerBinPath, map[string]string{
 		config.EnvWorkerAdminAddr: workerAdminAddr,
@@ -567,6 +572,9 @@ func TestStartupFailsWhenPortOccupied(t *testing.T) {
 			env := map[string]string{
 				tc.envKey: occupied.Addr().String(),
 			}
+			if tc.binPath == gatewayBinPath {
+				env[config.EnvGatewayAPIKey] = testGatewayAPIKey
+			}
 			var siblingAddr string
 			if tc.siblingEnvKey != "" {
 				siblingAddr = reserveLoopbackAddr(t)
@@ -603,6 +611,7 @@ func TestStartupFailsOnInvalidConfig(t *testing.T) {
 			binPath: gatewayBinPath,
 			env: map[string]string{
 				config.EnvGatewayHTTPAddr: "",
+				config.EnvGatewayAPIKey:   testGatewayAPIKey,
 			},
 			wantField: config.EnvGatewayHTTPAddr,
 		},
@@ -612,8 +621,17 @@ func TestStartupFailsOnInvalidConfig(t *testing.T) {
 			env: map[string]string{
 				config.EnvGatewayHTTPAddr:    "127.0.0.1:18080",
 				config.EnvGatewayMaxHandlers: "0",
+				config.EnvGatewayAPIKey:      testGatewayAPIKey,
 			},
 			wantField: config.EnvGatewayMaxHandlers,
+		},
+		{
+			name:    "Gateway 缺失必填 API Key",
+			binPath: gatewayBinPath,
+			env: map[string]string{
+				config.EnvGatewayHTTPAddr: "127.0.0.1:18080",
+			},
+			wantField: config.EnvGatewayAPIKey,
 		},
 		{
 			name:    "Worker 并发上限为负数",

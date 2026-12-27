@@ -21,6 +21,7 @@ func TestGatewayRunInvalidConfig(t *testing.T) {
 	// 可观察结果：run 立即返回包含出错字段名的错误，不尝试监听端口。
 	t.Setenv(config.EnvGatewayHTTPAddr, "[]:8080")
 	t.Setenv(config.EnvGatewayMaxHandlers, "64")
+	t.Setenv(config.EnvGatewayAPIKey, "test-gateway-key")
 
 	err := run(context.Background(), discardLogger(), time.Second)
 	if err == nil {
@@ -28,6 +29,21 @@ func TestGatewayRunInvalidConfig(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), config.EnvGatewayHTTPAddr) {
 		t.Fatalf("error %q should mention %s", err.Error(), config.EnvGatewayHTTPAddr)
+	}
+}
+
+func TestGatewayRunMissingAPIKey(t *testing.T) {
+	// 触发条件：未提供必填的 INFERGATE_GATEWAY_API_KEY。
+	// 可观察结果：run 在配置阶段即返回错误并指出字段名，不启动监听。
+	t.Setenv(config.EnvGatewayHTTPAddr, "127.0.0.1:18080")
+	t.Setenv(config.EnvGatewayAPIKey, "")
+
+	err := run(context.Background(), discardLogger(), time.Second)
+	if err == nil {
+		t.Fatal("run() expected error for missing API key, got nil")
+	}
+	if !strings.Contains(err.Error(), config.EnvGatewayAPIKey) {
+		t.Fatalf("error %q should mention %s", err.Error(), config.EnvGatewayAPIKey)
 	}
 }
 
@@ -42,6 +58,7 @@ func TestGatewayRunPortOccupied(t *testing.T) {
 
 	t.Setenv(config.EnvGatewayHTTPAddr, occupied.Addr().String())
 	t.Setenv(config.EnvGatewayMaxHandlers, "64")
+	t.Setenv(config.EnvGatewayAPIKey, "test-gateway-key")
 
 	err = run(context.Background(), discardLogger(), time.Second)
 	if err == nil {
