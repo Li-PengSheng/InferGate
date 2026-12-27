@@ -107,6 +107,15 @@ func newBadGatewayError(code, msg string) *APIError {
 	}
 }
 
+func newRequestTimeoutError(msg string) *APIError {
+	return &APIError{
+		Status:  http.StatusGatewayTimeout,
+		Message: msg,
+		Type:    "timeout_error",
+		Code:    "request_timeout",
+	}
+}
+
 func newInternalError(code, msg string) *APIError {
 	return &APIError{
 		Status:  http.StatusInternalServerError,

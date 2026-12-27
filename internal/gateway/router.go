@@ -217,19 +217,80 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 		reqID := requestIDFromContext(c)
 		reqCtx := c.Request.Context()
 
-		// 阶段 1：1 MiB 请求体硬限制。
-		// 对已声明超限的 Content-Length 直接快速拒绝；同时始终使用 http.MaxBytesReader 包装 Body，
-		// 确保 chunked / 未知长度或合法 JSON 后方的超限尾部字节同样严格触发 413。
+		// 计算端到端有效截止时间：取入口锚定时间（entryDeadline）与调用方 reqCtx 已有截止时间中较早者。
+		// 该截止时间同时约束后续的“请求体读取阶段”和“Worker gRPC 调用阶段”，
+		// 避免慢速请求体在进入 RPC 之前绕过总超时预算长期占用入口 Handler 名额。
+		effectiveDeadline := entryDeadlineFromContext(c, cfg.RequestTimeout)
+		if ctxDeadline, ok := reqCtx.Deadline(); ok && ctxDeadline.Before(effectiveDeadline) {
+			effectiveDeadline = ctxDeadline
+		}
+
+		if err := reqCtx.Err(); err != nil {
+			if errors.Is(err, context.Canceled) {
+				cfg.Logger.Info("gateway request cancelled before reading body",
+					"request_id", reqID,
+					"outcome", "cancelled",
+				)
+				return
+			}
+			c.Header("Connection", "close")
+			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
+			return
+		}
+		if !time.Now().Before(effectiveDeadline) {
+			c.Header("Connection", "close")
+			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
+			return
+		}
+
+		// 阶段 1：1 MiB 请求体硬限制与真实连接读截止时间。
+		// 对已声明超限的 Content-Length 直接快速拒绝，并显式设置 Connection: close，
+		// 防止 net/http 在 finishRequest 时尝试排空未读请求体（最多 256 KiB）导致被慢客户端阻塞。
 		if c.Request.ContentLength > MaxRequestBodyBytes {
+			c.Header("Connection", "close")
 			writeAPIError(c, *newRequestTooLargeError())
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxRequestBodyBytes)
 
+		// 使用标准库 http.ResponseController.SetReadDeadline 直接作用于底层 net.Conn 的读截止时间：
+		//   - Gin v1.13 的 ResponseWriter 实现了 Unwrap() http.ResponseWriter，可穿透至 net/http 连接；
+		//   - 直接在底层套接字中断阻塞的 Body.Read，无需派生无法回收的后台读取 goroutine；
+		//   - 不依赖全局短 WriteTimeout，避免影响后续 B1 长时 SSE 流式输出；
+		//   - 在 httptest.ResponseRecorder 等无真实连接环境下会返回 http.ErrNotSupported，按预期静默降级。
+		rc := http.NewResponseController(c.Writer)
+		readDeadlineSet := false
+		if err := rc.SetReadDeadline(effectiveDeadline); err == nil {
+			readDeadlineSet = true
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			cfg.Logger.Warn("gateway failed to set request body read deadline",
+				"request_id", reqID,
+				"err", err,
+			)
+		}
+
 		// 阶段 2：严格解码外部 JSON、校验参数、映射静态模型别名并一次性解析 max_tokens。
 		pbReq, apiErr := DecodeAndConvertRequest(c.Request.Body, reqID, cfg.Pool)
+		if readDeadlineSet {
+			// 请求体读取结束后立即清除读截止时间，避免残留截止时间污染：
+			//   1) net/http 在 RPC 期间的后台客户端断连探测；
+			//   2) 同一 Keep-Alive TCP 连接上的后续正常请求。
+			_ = rc.SetReadDeadline(time.Time{})
+		}
 		if apiErr != nil {
+			// 必须先判断 504（读超时）与 413（请求体超限），再判断 reqCtx.Err() == context.Canceled：
+			// Go 标准库 net/http 的 connReader.handleReadError 在 SetReadDeadline 触发 os.ErrDeadlineExceeded
+			// 时会同步调用 cr.conn.cancelCtx()，导致 reqCtx.Err() 也变成 context.Canceled。
+			// 若先检查 reqCtx.Err()，会把真实的慢请求体超时误判为客户端取消并吞掉 504 响应。
+			if apiErr.Status == http.StatusGatewayTimeout || apiErr.Status == http.StatusRequestEntityTooLarge {
+				// 读超时或超限时 TCP 流上仍残留未读请求体，必须声明 Connection: close，
+				// 防止 net/http 在 finishRequest 阶段尝试排空未读字节导致再次阻塞或破坏 Keep-Alive 帧边界。
+				c.Header("Connection", "close")
+				writeAPIError(c, *apiErr)
+				return
+			}
 			if errors.Is(reqCtx.Err(), context.Canceled) {
+				c.Header("Connection", "close")
 				cfg.Logger.Info("gateway request cancelled while reading body",
 					"request_id", reqID,
 					"outcome", "cancelled",
@@ -240,12 +301,10 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			return
 		}
 
-		// 阶段 3：从 HTTP Request Context 派生 RPC Context，并沿用入口锚定的总截止时间。
-		// context.WithDeadline 会自动取 reqCtx 已有 deadline 与 entryDeadline 中更早的一个，
-		// 且绝不使用 context.Background 切断取消传播：当 HTTP 客户端断开连接时，
+		// 阶段 3：从 HTTP Request Context 派生 RPC Context，并沿用同一个端到端 effectiveDeadline。
+		// 绝不使用 context.Background 切断取消传播：当 HTTP 客户端断开连接时，
 		// reqCtx 取消会立即传递到 rpcCtx，从而向 Worker 发送 gRPC CANCEL 帧触发执行器退出。
-		entryDeadline := entryDeadlineFromContext(c, cfg.RequestTimeout)
-		rpcCtx, cancel := context.WithDeadline(reqCtx, entryDeadline)
+		rpcCtx, cancel := context.WithDeadline(reqCtx, effectiveDeadline)
 		defer cancel()
 
 		if err := rpcCtx.Err(); err != nil {

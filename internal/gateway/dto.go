@@ -2,12 +2,15 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -211,6 +214,10 @@ func DecodeAndConvertRequest(body io.Reader, requestID string, pool StaticPoolCo
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			return nil, newRequestTooLargeError()
+		}
+		var netErr net.Error
+		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return nil, newRequestTimeoutError("request body read timed out")
 		}
 		return nil, newBadRequestError("invalid_request", "failed to read request body")
 	}
