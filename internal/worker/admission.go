@@ -1,0 +1,143 @@
+// Package worker 实现 InferGate Worker 进程的本地非阻塞并发准入控制与执行器抽象。
+//
+// 边界说明：
+//   - 仅 Gateway 维护等待队列；Worker 只做即时准入或拒绝，绝不设立第二层等待队列，
+//     避免双层排队导致延迟不可控、背压失真以及取消传播复杂化。
+//   - 本包仅负责本地并发名额与排空状态管理，不涉及网络监听、gRPC 编码或 Gateway 路由。
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+)
+
+// 准入拒绝的结构化错误，供 gRPC 层精确映射为对应的标准 gRPC Status 与 ErrorInfo。
+var (
+	// ErrCapacityFull 表示 Worker 瞬时在途执行数已达本地硬上限（不代表节点不健康）。
+	ErrCapacityFull = errors.New("worker capacity full")
+	// ErrDraining 表示 Worker 已进入停机排空或停止接收新请求状态。
+	ErrDraining = errors.New("worker is draining")
+)
+
+// Snapshot 表示某一时刻 Worker 准入状态的一致性只读快照。
+type Snapshot struct {
+	// MaxConcurrency 为单实例本地硬并发上限（单位：请求数）。
+	MaxConcurrency int32
+	// ActiveRequests 为当前正在执行的请求数（单位：请求数），始终满足 0 <= ActiveRequests <= MaxConcurrency。
+	ActiveRequests int32
+	// AcceptingRequests 表示是否允许接收新请求（排空或资源保护时为 false；瞬时满载时仍为 true）。
+	AcceptingRequests bool
+	// Draining 表示是否已进入停机排空状态。
+	Draining bool
+}
+
+// Admission 使用互斥锁与整型计数器维护 Worker 的本地非阻塞并发硬上限。
+//
+// 为什么采用 sync.Mutex + Counter 而非带缓冲 channel 或先读后加：
+//   - 准入判断需要同时检查 draining/accepting 与 active < maxConcurrency，并在同一临界区内
+//     完成 active++。若先读取 active 再独立递增，多协程并发进入时会产生 TOCTOU 竞态导致超发；
+//   - 使用整型计数器仅占 O(1) 内存，即使配置大至 math.MaxInt32 也不会预分配等比例内存；
+//   - 锁内仅做内存状态读写，严禁在持锁期间执行 Mock、网络 I/O 或 RPC 调用。
+type Admission struct {
+	mu             sync.Mutex
+	maxConcurrency int32
+	active         int32
+	accepting      bool
+	draining       bool
+	// drainedCh 在进入排空且 active 降为 0 时由持锁路径唯一关闭，供停机流程等待在途任务退出。
+	drainedCh     chan struct{}
+	drainedClosed bool
+}
+
+// NewAdmission 创建本地并发准入控制器，要求 maxConcurrency 位于 [1, math.MaxInt32]。
+func NewAdmission(maxConcurrency int) (*Admission, error) {
+	if maxConcurrency <= 0 || maxConcurrency > math.MaxInt32 {
+		return nil, fmt.Errorf("maxConcurrency must be in [1, %d], got %d", math.MaxInt32, maxConcurrency)
+	}
+	return &Admission{
+		maxConcurrency: int32(maxConcurrency),
+		accepting:      true,
+		drainedCh:      make(chan struct{}),
+	}, nil
+}
+
+// Acquire 尝试非阻塞获取一个执行名额。
+//
+// 返回值约定：
+//   - 成功时递增 active 并返回唯一释放函数 release；调用方必须在执行器实际退出后调用 release，
+//     且内部由 sync.Once 保护，防止正常完成与取消路径竞争时重复扣减导致计数下溢。
+//   - 失败时返回 nil 与结构化错误（ErrDraining 或 ErrCapacityFull），不改变 active 也不改变 accepting。
+//   - 瞬时满载仅返回 ErrCapacityFull，绝不将 accepting 置为 false，防止满载 Worker 被误判为故障节点。
+func (a *Admission) Acquire() (func(), error) {
+	a.mu.Lock()
+	if a.draining || !a.accepting {
+		a.mu.Unlock()
+		return nil, ErrDraining
+	}
+	if a.active >= a.maxConcurrency {
+		a.mu.Unlock()
+		return nil, ErrCapacityFull
+	}
+	a.active++
+	a.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(a.release)
+	}, nil
+}
+
+// release 归还一个已获取的执行名额；调用方仅通过 Acquire 返回的 sync.Once 闭包触发，
+// 确保每个名额至多释放一次。若已进入排空且最后一个在途任务刚退出，则关闭 drainedCh 唤醒停机协程。
+func (a *Admission) release() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.active > 0 {
+		a.active--
+	}
+	if a.draining && a.active == 0 && !a.drainedClosed {
+		close(a.drainedCh)
+		a.drainedClosed = true
+	}
+}
+
+// BeginDrain 将 Worker 标记为排空状态并停止接收新请求，但不中断已在执行的任务。
+// 多次调用幂等安全；若此时已无在途任务，立即关闭 drainedCh。
+func (a *Admission) BeginDrain() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.draining = true
+	a.accepting = false
+	if a.active == 0 && !a.drainedClosed {
+		close(a.drainedCh)
+		a.drainedClosed = true
+	}
+}
+
+// WaitDrained 阻塞等待排空完成（BeginDrain 已调用且 active 归零），或因 ctx 取消/超时提前返回。
+func (a *Admission) WaitDrained(ctx context.Context) error {
+	select {
+	case <-a.drainedCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Snapshot 在同一把锁保护下返回当前容量与接收状态的一致快照，供 GetStatus RPC 使用。
+func (a *Admission) Snapshot() Snapshot {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	return Snapshot{
+		MaxConcurrency:    a.maxConcurrency,
+		ActiveRequests:    a.active,
+		AcceptingRequests: a.accepting,
+		Draining:          a.draining,
+	}
+}

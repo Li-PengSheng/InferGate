@@ -73,6 +73,17 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 			},
 		},
 		{
+			name: "最大并发数等于 math.MaxInt32 边界合法",
+			env: map[string]string{
+				EnvWorkerMaxConcurrency: strconv.Itoa(math.MaxInt32),
+			},
+			want: WorkerConfig{
+				AdminAddr:      DefaultWorkerAdminAddr,
+				GRPCAddr:       DefaultWorkerGRPCAddr,
+				MaxConcurrency: math.MaxInt32,
+			},
+		},
+		{
 			name: "合法空主机与 IPv6 全零地址",
 			env: map[string]string{
 				EnvWorkerAdminAddr: ":19092",
@@ -190,6 +201,11 @@ func TestLoadWorkerValidationErrors(t *testing.T) {
 		{
 			name:      "最大并发数非数字",
 			env:       map[string]string{EnvWorkerMaxConcurrency: "four"},
+			wantField: EnvWorkerMaxConcurrency,
+		},
+		{
+			name:      "最大并发数超过 math.MaxInt32",
+			env:       map[string]string{EnvWorkerMaxConcurrency: strconv.FormatInt(int64(math.MaxInt32)+1, 10)},
 			wantField: EnvWorkerMaxConcurrency,
 		},
 		{

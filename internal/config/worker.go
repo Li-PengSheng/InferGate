@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 )
 
@@ -31,8 +32,9 @@ type WorkerConfig struct {
 	// A1 阶段尚未引入 Protobuf 与 gRPC 服务，因此只做格式校验和端口冲突检查而不实际监听，
 	// 这样既避免提前构建未来阶段框架，又能在部署清单配错 gRPC 地址时立刻暴露问题。
 	GRPCAddr string
-	// MaxConcurrency 为单实例本地硬并发执行上限（单位：请求数，默认 4，必须 > 0）。
-	// A1 阶段仅在启动时校验，确保非法容量无法通过配置检查；A3 将据此执行本地准入限制。
+	// MaxConcurrency 为单实例本地硬并发执行上限（单位：请求数，默认 4，范围 [1, math.MaxInt32]）。
+	// A2 协议 StatusResponse.max_concurrency 为 int32，因此启动期即限制在 int32 正整数范围内，
+	// 防止 64 位平台上发生静默截断，且准入组件采用计数器而非按容量预分配切片，避免大值耗尽内存。
 	MaxConcurrency int
 }
 
@@ -68,6 +70,9 @@ func LoadWorker() (WorkerConfig, error) {
 	maxConcurrency, err := parsePositiveInt(EnvWorkerMaxConcurrency, maxConcurrencyRaw)
 	if err != nil {
 		return WorkerConfig{}, err
+	}
+	if maxConcurrency > math.MaxInt32 {
+		return WorkerConfig{}, fmt.Errorf("%s: must not exceed %d", EnvWorkerMaxConcurrency, math.MaxInt32)
 	}
 
 	return WorkerConfig{
