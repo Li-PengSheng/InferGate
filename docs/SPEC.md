@@ -56,6 +56,24 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 - **Mock 执行器行为**：A3 Mock 为确定性回显执行器（不模拟真实 Token 截断、工具执行或 GPU 推理）。使用可取消 `time.Timer` + `select` 模拟 `MockDelay` 并响应 RPC `context` 取消与 deadline；原样返回请求中最后一条 `user` 消息的 UTF-8 内容作为 `assistant` 回复，`finish_reason` 为 `"stop"`，`model` 保持请求值，`usage` 保持缺失（不伪造统计），不向日志输出提示词或生成文本。
 - **Worker 非阻塞准入与 Health**：Worker 仅做即时准入或拒绝，不设内部等待队列。瞬时满载时 `GetStatus` 仍报告 `accepting_requests = true`，标准 gRPC Health 保持 `SERVING`；超额 `Generate` 立即返回 `ResourceExhausted` 并附带 `google.rpc.ErrorInfo{reason: "CAPACITY_FULL"}`，且不进入执行器。`GenerateStream` 在 A3 保持标准 `Unimplemented`。
 
+### A4 Gateway 配置与非流式 Unary 契约
+
+在保持 A1/A2/A3 契约不变的基础上，A4 冻结 Gateway 非流式接入层（Gin + 单个静态 Mock 模型池 + 复用 gRPC ClientConn）的环境变量与工程默认值（下列数值均为 A4 工程初值，不作为压测结论或模型容量承诺）：
+
+| 环境变量 | 默认值 | 校验与用途 |
+|---|---|---|
+| INFERGATE_GATEWAY_API_KEY | 必填（无默认值） | 静态 Bearer 鉴权密钥；拒绝缺失、空值、空白与 CR/LF 等非可见 ASCII 字符；绝不打印日志或透传至 Worker |
+| INFERGATE_GATEWAY_WORKER_ADDR | `127.0.0.1:50051` | 单个静态 Worker gRPC 拨号地址；须为明确 `host:port`，拒绝空主机、通配 IP（`0.0.0.0`/`[::]`）及协议前缀 |
+| INFERGATE_GATEWAY_MODEL_ALIAS | `mock-chat` | 对外暴露的模型别名；客户端只能提交已配置别名，未知别名或直接提交上游模型名均返回 404 |
+| INFERGATE_GATEWAY_UPSTREAM_MODEL | `mock` | 写入 `GenerateRequest.model` 下发给 Worker 的实际模型名；HTTP 响应始终恢复对外别名 |
+| INFERGATE_GATEWAY_DEFAULT_MAX_TOKENS | `512` | 请求省略 `max_tokens` 时采用的池默认输出上限；须满足 `0 < default <= max_output <= math.MaxInt32` |
+| INFERGATE_GATEWAY_MAX_OUTPUT_TOKENS | `4096` | 显式 `max_tokens` 允许上限；须为不超过 `math.MaxInt32` 的正整数 |
+| INFERGATE_GATEWAY_REQUEST_TIMEOUT | `10s` | 正数 Go duration；从 HTTP 请求入口开始计算的端到端超时预算，并遵守调用方上下文中更早的 deadline |
+
+- **接入边界**：Gateway 不依赖 Worker 先行在线即可启动；整个进程生命周期复用单个 `grpc.ClientConn`（当前本地开发采用明文 gRPC，关闭 `WaitForReady`、不做每请求拨号或自动重试）。
+- **请求处理顺序**：入口生成独立 `X-Request-ID` 并锚定超时截止时间 → 安全异常恢复 → `/healthz`（免鉴权、免入口限流）或业务链（静态 Bearer 鉴权 401 → 非阻塞入口 Handler 限流 429 → `1 MiB` 请求体限制 413 → 严格单 JSON 解析与模型映射 400/404 → 一次性 `max_tokens` 解析 → Worker `Generate` RPC → HTTP JSON 响应）。`stream=true` 在 A4 明确返回 400（说明 B1 尚未支持），A4 暂不伪造 `/readyz`。
+- **停机顺序**：收到 `SIGINT`/`SIGTERM` 后，先停止接收新 HTTP 连接并在停机预算内排空在途请求（超时取消请求上下文并强制关闭），待 HTTP 服务退出后再关闭共享 `ClientConn`。
+
 ## 2. HTTP 与 gRPC 契约
 
 - POST /v1/chat/completions 接受 Bearer Key。静态配置将客户端 Key 映射到优先级，使用独立的上游凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。
