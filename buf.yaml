@@ -1,0 +1,11 @@
+# Buf v2 工作区与协议质量规则配置。
+# 源文件统一放在 api/proto 下，以 inference.v1 等版本化目录组织。
+version: v2
+modules:
+  - path: api/proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

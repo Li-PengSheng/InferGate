@@ -1,0 +1,15 @@
+# Buf v2 代码生成配置：仅使用 mise 安装的本地插件，保证工具就绪后可完全离线生成。
+# 模块根为 api/proto，因此 paths=source_relative 会将 api/proto/inference/v1/inference.proto
+# 直接生成到 gen/inference/v1/，不产生重复的 api/proto 或 github.com 目录层级。
+version: v2
+managed:
+  enabled: false
+plugins:
+  - local: protoc-gen-go
+    out: gen
+    opt:
+      - paths=source_relative
+  - local: protoc-gen-go-grpc
+    out: gen
+    opt:
+      - paths=source_relative
