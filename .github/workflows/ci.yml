@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: Go Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # A1 仅使用 Go 标准库，仓库中尚无 go.sum；待后续引入第三方依赖生成 go.sum 后再启用缓存。
+          cache: false
+
+      - name: Verify Go version consistency with mise.toml
+        run: |
+          mise_go=$(awk -F'"' '/^go[[:space:]]*=/ {print $2; exit}' mise.toml)
+          mod_go=$(awk '/^go[[:space:]]+/ {print $2; exit}' go.mod)
+          actual_go=$(go version | awk '{sub(/^go/, "", $3); print $3}')
+          echo "mise.toml: ${mise_go}"
+          echo "go.mod:    ${mod_go}"
+          echo "actual:    ${actual_go}"
+          go version
+          test -n "${mise_go}"
+          test "${mise_go}" = "${mod_go}"
+          test "${mise_go}" = "${actual_go}"
+
+      - name: Run repository checks
+        run: make check
