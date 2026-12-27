@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
+	"github.com/Li-PengSheng/InferGate/internal/httpserver"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -125,6 +127,489 @@ type funcExecutor struct {
 
 func (f funcExecutor) Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 	return f.fn(ctx, req)
+}
+
+// injectFailListener 包装真实 TCP Listener：先正常放行真实连接，
+// 调用 triggerError 后在不关闭已有连接的前提下向 Accept 注入非临时错误；
+// Close 时关闭底层真实 Listener 并回收转发协程，保证端口可立即重新绑定。
+type injectFailListener struct {
+	raw        net.Listener
+	connCh     chan net.Conn
+	rawErrCh   chan error
+	failCh     chan struct{}
+	closedCh   chan struct{}
+	failOnce   sync.Once
+	closeOnce  sync.Once
+	mu         sync.Mutex
+	injected   error
+	pumpDoneCh chan struct{}
+}
+
+func newInjectFailListener(t *testing.T) *injectFailListener {
+	t.Helper()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	l := &injectFailListener{
+		raw:        raw,
+		connCh:     make(chan net.Conn),
+		rawErrCh:   make(chan error, 1),
+		failCh:     make(chan struct{}),
+		closedCh:   make(chan struct{}),
+		pumpDoneCh: make(chan struct{}),
+	}
+	// 后台转发协程在 Close 关闭底层 raw Listener 后退出，由 t.Cleanup 回收。
+	go func() {
+		defer close(l.pumpDoneCh)
+		for {
+			c, err := raw.Accept()
+			if err != nil {
+				l.rawErrCh <- err
+				return
+			}
+			select {
+			case l.connCh <- c:
+			case <-l.closedCh:
+				_ = c.Close()
+				return
+			case <-l.failCh:
+				_ = c.Close()
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = l.Close()
+		<-l.pumpDoneCh
+	})
+	return l
+}
+
+func (l *injectFailListener) triggerError(err error) {
+	l.failOnce.Do(func() {
+		l.mu.Lock()
+		l.injected = err
+		l.mu.Unlock()
+		close(l.failCh)
+	})
+}
+
+func (l *injectFailListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.failCh:
+		l.mu.Lock()
+		err := l.injected
+		l.mu.Unlock()
+		return nil, err
+	case <-l.closedCh:
+		return nil, net.ErrClosed
+	case c := <-l.connCh:
+		return c, nil
+	case err := <-l.rawErrCh:
+		return nil, err
+	}
+}
+
+func (l *injectFailListener) Close() error {
+	var err error
+	l.closeOnce.Do(func() {
+		close(l.closedCh)
+		err = l.raw.Close()
+	})
+	return err
+}
+
+func (l *injectFailListener) Addr() net.Addr { return l.raw.Addr() }
+
+func TestServeDualForcedStopIgnoresCancelBoundedExit(t *testing.T) {
+	// P1-01 回归测试：执行器故意忽略 Context 取消时，强制停机必须在有限的
+	// ShutdownTimeout + forceReclaimTimeout 内返回错误，绝不永久阻塞在 GracefulStop，
+	// 且不得伪造 active_requests 归零。测试结束前主动放行执行器避免测试自身泄漏 goroutine。
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen admin: %v", err)
+	}
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = adminLn.Close()
+		t.Fatalf("listen grpc: %v", err)
+	}
+	grpcAddr := grpcLn.Addr().String()
+
+	entered := make(chan struct{})
+	unblockIgnored := make(chan struct{})
+	execExited := make(chan struct{})
+	var unblockOnce sync.Once
+	doUnblock := func() { unblockOnce.Do(func() { close(unblockIgnored) }) }
+
+	exec := funcExecutor{
+		fn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			defer close(execExited)
+			close(entered)
+			// 故意忽略 ctx.Done()，模拟失控/不可取消执行器。
+			<-unblockIgnored
+			return nil, ctx.Err()
+		},
+	}
+
+	adm, _ := worker.NewAdmission(2)
+	cfg := config.WorkerConfig{WorkerID: "w-uncoop", MaxConcurrency: 2, ShutdownTimeout: 60 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), 100*time.Millisecond)
+	}()
+
+	conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		cancel()
+		doUnblock()
+		<-serveDone
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		doUnblock()
+		cancel()
+		_ = conn.Close()
+		<-execExited
+	})
+
+	client := inferencev1.NewInferenceServiceClient(conn)
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := client.Generate(context.Background(), &inferencev1.GenerateRequest{
+			Model:     "m",
+			MaxTokens: 16,
+			Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("uncoop")}},
+		})
+		callDone <- err
+	}()
+
+	select {
+	case <-entered:
+	case err := <-callDone:
+		t.Fatalf("call returned early: %v", err)
+	case err := <-serveDone:
+		t.Fatalf("serveDual returned early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for uncooperative executor entry")
+	}
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-serveDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("serveDual() error = %v, want DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("serveDual took %v, expected bounded exit near shutdown+forceReclaim budget", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("P1-01: serveDual blocked indefinitely when executor ignored context cancellation")
+	}
+
+	// 关键断言：执行器尚未退出时不得伪造 active_requests == 0。
+	if got := adm.Snapshot().ActiveRequests; got != 1 {
+		t.Fatalf("active_requests = %d while uncooperative executor still running, want 1", got)
+	}
+
+	// 测试收尾主动放行阻塞的执行器，确保零测试协程泄漏并观察最终名额归零。
+	doUnblock()
+	select {
+	case <-execExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unblocked executor did not exit")
+	}
+	select {
+	case <-callDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client call did not finish")
+	}
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer drainCancel()
+	if err := adm.WaitDrained(drainCtx); err != nil {
+		t.Fatalf("admission did not drain after unblocking executor: %v", err)
+	}
+}
+
+func TestServeDualForcedStopDelayedCancelReclaimsCleanly(t *testing.T) {
+	// P1-01 回归测试：执行器在收到取消后延迟退出（但在强制回收预算内），
+	// 协调逻辑应等待其完成退出并归还名额，返回 DeadlineExceeded 且 active == 0。
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen admin: %v", err)
+	}
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = adminLn.Close()
+		t.Fatalf("listen grpc: %v", err)
+	}
+	grpcAddr := grpcLn.Addr().String()
+
+	entered := make(chan struct{})
+	cancelSeen := make(chan struct{})
+	allowDelayedExit := make(chan struct{})
+	execExited := make(chan struct{})
+	var exitOnce sync.Once
+	letExit := func() { exitOnce.Do(func() { close(allowDelayedExit) }) }
+
+	exec := funcExecutor{
+		fn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			defer close(execExited)
+			close(entered)
+			<-ctx.Done()
+			close(cancelSeen)
+			<-allowDelayedExit
+			return nil, ctx.Err()
+		},
+	}
+
+	adm, _ := worker.NewAdmission(2)
+	cfg := config.WorkerConfig{WorkerID: "w-delay-cancel", MaxConcurrency: 2, ShutdownTimeout: 60 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), 2*time.Second)
+	}()
+
+	conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		cancel()
+		letExit()
+		<-serveDone
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		letExit()
+		cancel()
+		_ = conn.Close()
+	})
+
+	client := inferencev1.NewInferenceServiceClient(conn)
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := client.Generate(context.Background(), &inferencev1.GenerateRequest{
+			Model:     "m",
+			MaxTokens: 16,
+			Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("delay-cancel")}},
+		})
+		callDone <- err
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for executor entry")
+	}
+
+	cancel()
+
+	// 等待强制停机触发执行器收到取消，但执行器尚未退出。
+	select {
+	case <-cancelSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("executor did not observe forced-stop cancellation")
+	}
+
+	// 在强制回收预算内放行延迟退出，验证 serveDual 等待执行器退出后归零并回收全部协程。
+	letExit()
+
+	select {
+	case err := <-serveDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("serveDual() error = %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serveDual did not exit after delayed executor finished")
+	}
+	<-execExited
+	<-callDone
+	if got := adm.Snapshot().ActiveRequests; got != 0 {
+		t.Fatalf("final active = %d, want 0", got)
+	}
+}
+
+func TestServeDualUnexpectedAcceptErrorDrainsActiveConnections(t *testing.T) {
+	// P1-02 回归测试：在已有真实 TCP 连接与在途请求活跃时触发 Listener 非临时 Accept 错误，
+	// 验证：即使出错端的 Serve 已返回，仍正确执行停准入、关闭已有连接与在途任务、停掉另一端服务、
+	// 释放双端口并保留原始错误。
+	boom := errors.New("synthetic mid-run accept failure")
+
+	t.Run("gRPC Listener 运行中发生 Accept 错误仍回收在途 Generate 与 HTTP", func(t *testing.T) {
+		adminLn := newInjectFailListener(t)
+		grpcLn := newInjectFailListener(t)
+		adminAddr := adminLn.Addr().String()
+		grpcAddr := grpcLn.Addr().String()
+
+		entered := make(chan struct{})
+		execExited := make(chan struct{})
+		exec := funcExecutor{
+			fn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				defer close(execExited)
+				close(entered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+
+		adm, _ := worker.NewAdmission(2)
+		cfg := config.WorkerConfig{WorkerID: "w-mid-grpc", MaxConcurrency: 2, ShutdownTimeout: 80 * time.Millisecond}
+
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- serveDualWithConfig(context.Background(), adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), time.Second)
+		}()
+
+		conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+
+		client := inferencev1.NewInferenceServiceClient(conn)
+		callDone := make(chan error, 1)
+		go func() {
+			_, err := client.Generate(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 16,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("in-flight")}},
+			})
+			callDone <- err
+		}()
+
+		select {
+		case <-entered:
+		case err := <-callDone:
+			t.Fatalf("Generate returned early: %v", err)
+		case err := <-serveDone:
+			t.Fatalf("serveDual returned early: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for in-flight Generate entry")
+		}
+
+		// 在真实连接与在途执行器运行期间注入 gRPC Listener Accept 故障。
+		grpcLn.triggerError(boom)
+
+		select {
+		case err := <-serveDone:
+			if !errors.Is(err, boom) {
+				t.Fatalf("serveDual() error = %v, want errors.Is(_, boom)", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveDual did not exit after mid-run gRPC accept error")
+		}
+
+		// 验证在途执行器已真正退出且 active 归零。
+		select {
+		case <-execExited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("P1-02: in-flight executor was not stopped after gRPC Serve accept failure")
+		}
+		select {
+		case <-callDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight client RPC did not terminate")
+		}
+		if got := adm.Snapshot().ActiveRequests; got != 0 {
+			t.Fatalf("active_requests = %d, want 0", got)
+		}
+		if !adm.Snapshot().Draining {
+			t.Fatal("expected admission to be draining after accept failure")
+		}
+
+		// 验证管理 HTTP 与 gRPC 双端口均已释放可重新绑定。
+		for _, addr := range []string{adminAddr, grpcAddr} {
+			ln, rebindErr := net.Listen("tcp", addr)
+			if rebindErr != nil {
+				t.Fatalf("port %s not reusable after mid-run grpc failure: %v", addr, rebindErr)
+			}
+			_ = ln.Close()
+		}
+	})
+
+	t.Run("管理 HTTP Listener 运行中发生 Accept 错误仍回收在途 HTTP 与 gRPC", func(t *testing.T) {
+		adminLn := newInjectFailListener(t)
+		grpcLn := newInjectFailListener(t)
+		adminAddr := adminLn.Addr().String()
+		grpcAddr := grpcLn.Addr().String()
+
+		httpEntered := make(chan struct{})
+		httpExited := make(chan struct{})
+		adminHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(httpExited)
+			close(httpEntered)
+			<-r.Context().Done()
+		})
+
+		adm, _ := worker.NewAdmission(2)
+		cfg := config.WorkerConfig{WorkerID: "w-mid-http", MaxConcurrency: 2, ShutdownTimeout: 80 * time.Millisecond}
+
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- serveDualWithConfig(context.Background(), adminLn, grpcLn, adminHandler, cfg, adm, funcExecutor{}, discardLogger(), time.Second)
+		}()
+
+		httpClient := &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
+		t.Cleanup(httpClient.CloseIdleConnections)
+
+		reqDone := make(chan error, 1)
+		go func() {
+			resp, err := httpClient.Get("http://" + adminAddr + "/slow")
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			reqDone <- err
+		}()
+
+		select {
+		case <-httpEntered:
+		case err := <-reqDone:
+			t.Fatalf("http request returned early: %v", err)
+		case err := <-serveDone:
+			t.Fatalf("serveDual returned early: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for in-flight HTTP handler entry")
+		}
+
+		// 在已有 HTTP 连接活跃期间触发管理 HTTP Listener Accept 故障。
+		adminLn.triggerError(boom)
+
+		select {
+		case err := <-serveDone:
+			if !errors.Is(err, boom) {
+				t.Fatalf("serveDual() error = %v, want errors.Is(_, boom)", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("serveDual did not exit after mid-run HTTP accept error")
+		}
+
+		select {
+		case <-httpExited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("P1-02: in-flight HTTP handler was not canceled/closed after HTTP Serve accept failure")
+		}
+		select {
+		case <-reqDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("HTTP client did not terminate")
+		}
+
+		for _, addr := range []string{adminAddr, grpcAddr} {
+			ln, rebindErr := net.Listen("tcp", addr)
+			if rebindErr != nil {
+				t.Fatalf("port %s not reusable after mid-run http failure: %v", addr, rebindErr)
+			}
+			_ = ln.Close()
+		}
+	})
 }
 
 func TestServeDualUnexpectedServerExitStopsSibling(t *testing.T) {

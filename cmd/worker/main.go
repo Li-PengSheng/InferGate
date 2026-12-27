@@ -4,9 +4,10 @@
 //   - 加载并校验 Worker 配置（管理 HTTP 地址、gRPC 地址、最大并发、Mock 时延、实例 ID 与停机预算）。
 //   - 同时运行管理 HTTP（GET /healthz，默认 :9091）与内部 gRPC 服务（Generate、GetStatus 及标准
 //     grpc.health.v1.Health，默认 :50051）；仅做非阻塞本地并发准入，绝不维护第二层等待队列。
-//   - 监听 SIGINT / SIGTERM：先停新准入并置 gRPC Health 为 NOT_SERVING，再在共享停机预算内协调
-//     HTTP Shutdown 与 gRPC GracefulStop；超时触发 grpc.Server.Stop 并强制取消剩余执行器，
-//     等待全部 goroutine 回收后返回准确退出码（正常排空返回 0，配置/监听/强停超时返回 1）。
+//   - 监听 SIGINT / SIGTERM 或任一服务运行期故障：先停新准入并置 gRPC Health 为 NOT_SERVING，
+//     在共享优雅排空预算内并发排空管理 HTTP 与 gRPC；超时进入有限的强制回收预算（取消执行器并
+//     调用 grpc.Server.Stop），保证完整停机过程严格受 ShutdownTimeout + forceReclaimTimeout
+//     约束，绝不进入无期限等待。
 package main
 
 import (
@@ -34,8 +35,10 @@ import (
 )
 
 const (
-	serviceName            = "worker"
-	forceDrainWaitDeadline = 2 * time.Second
+	serviceName = "worker"
+	// defaultForceReclaimTimeout 是优雅排空超时后触发强停、等待执行器响应取消与服务协程回收的最终预算。
+	// 完整停机最坏总时长严格有界：cfg.ShutdownTimeout + defaultForceReclaimTimeout（默认 5s + 2s = 7s）。
+	defaultForceReclaimTimeout = 2 * time.Second
 )
 
 // main 通过 runMain 返回退出码后再调用 os.Exit，
@@ -103,17 +106,6 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	return serveDual(ctx, adminLn, grpcLn, cfg, adm, exec, logger)
 }
 
-// serveDual 协调管理 HTTP Server 与内部 gRPC Server 的并发运行与统一停机。
-//
-// 为什么两个服务必须协调退出：
-//   - 若运行期任一关键 Server 意外退出，必须立即触发另一端停机，禁止出现半残存活状态；
-//   - 收到 SIGINT/SIGTERM 时按以下顺序停机：
-//     1. adm.BeginDrain() 拒绝新准入，但不中断排空窗口内可完成的在途推理；
-//     2. healthSrv.Shutdown() 将 "" 与 inference.v1.InferenceService 置为 NOT_SERVING；
-//     3. 以共享的 shutdownCtx 并发执行 HTTP Shutdown 与 gRPC GracefulStop；
-//     4. 为什么 GracefulStop 必须有超时保护：grpc.Server.GracefulStop 会无限等待慢 RPC 完成，
-//     若不设上界进程会永久卡死；超过预算后取消 forceStopCtx 并调用 grpc.Server.Stop，
-//     随后有限等待 adm.WaitDrained 确认执行器实际退出归还名额，再等待所有后台 goroutine 结束。
 func serveDual(
 	ctx context.Context,
 	adminLn net.Listener,
@@ -123,14 +115,62 @@ func serveDual(
 	exec worker.UnaryExecutor,
 	logger *slog.Logger,
 ) error {
+	return serveDualWithConfig(
+		ctx,
+		adminLn,
+		grpcLn,
+		httpserver.NewHealthMux(serviceName),
+		cfg,
+		adm,
+		exec,
+		logger,
+		defaultForceReclaimTimeout,
+	)
+}
+
+// serveDualWithConfig 协调管理 HTTP Server 与内部 gRPC Server 的并发运行与有界停机。
+//
+// 停机协调关键不变量：
+//  1. 严格区分“Serve 接受循环已退出”与“Server 已有连接和 Handler 已清理完成”：
+//     当任一 Listener 在运行期返回非临时 Accept 错误时，Serve() 虽已返回，但已建立的 TCP 连接与
+//     在途请求仍可能继续运行；因此无论由信号还是由任一 Serve 失败触发停机，都必须对两个 Server
+//     完整执行 Shutdown / GracefulStop 清理流程，同时避免重复读取已消费的 serveErrCh。
+//  2. 区分“优雅排空预算（cfg.ShutdownTimeout）”与“强制回收预算（forceReclaimTimeout）”：
+//     在 grpc-go v1.86.0 中，GracefulStop 会先排空连接再阻塞等待 handlersWG.Wait()，
+//     即便并发调用 Stop() 关闭传输层，若执行器拒绝响应 Context 取消，GracefulStop 仍不会返回；
+//     且 Stop() 本身也会等待 serveWG 与 conns 归零。因此强停阶段对 Stop()、adm.WaitDrained()、
+//     GracefulStop() 及未退出的 Serve 协程全部施加共享的 forceCtx 上界，绝不无期限裸等。
+//  3. 若强停预算耗尽仍有不合作执行器未退出，不伪造 active==0，明确记录告警日志并返回错误，
+//     交由 main 执行 os.Exit(1) 由操作系统回收进程资源（Go 无法强杀单个不合作 goroutine）。
+func serveDualWithConfig(
+	ctx context.Context,
+	adminLn net.Listener,
+	grpcLn net.Listener,
+	adminHandler http.Handler,
+	cfg config.WorkerConfig,
+	adm *worker.Admission,
+	exec worker.UnaryExecutor,
+	logger *slog.Logger,
+	forceReclaimTimeout time.Duration,
+) error {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if forceReclaimTimeout <= 0 {
+		forceReclaimTimeout = defaultForceReclaimTimeout
 	}
 
 	adminAddr := adminLn.Addr().String()
 	grpcAddr := grpcLn.Addr().String()
 
-	// forceStopCtx 仅在优雅停机超时触发强停时取消，保证正常 SIGTERM 期间在途推理不被提前打断。
+	// 防御性确保函数返回时两个 Listener 必定已关闭（例如某自定义 Listener 在 Accept 出错后
+	// 已被 Serve 从内部集合移除，需在此兜底保证端口立即释放）。
+	defer func() {
+		_ = adminLn.Close()
+		_ = grpcLn.Close()
+	}()
+
+	// forceStopCtx 仅在优雅排空超时触发强停时取消，保证正常 SIGTERM 期间在途推理不被提前打断。
 	forceStopCtx, cancelForceStop := context.WithCancel(context.Background())
 	defer cancelForceStop()
 
@@ -141,8 +181,6 @@ func serveDual(
 		grpcserver.WithForceStopContext(forceStopCtx),
 	)
 	if err != nil {
-		_ = adminLn.Close()
-		_ = grpcLn.Close()
 		return fmt.Errorf("init inference grpc server: %w", err)
 	}
 
@@ -158,13 +196,13 @@ func serveDual(
 	defer cancelHTTPReqs()
 
 	httpSrv := &http.Server{
-		Handler:           httpserver.NewHealthMux(serviceName),
+		Handler:           adminHandler,
 		ReadHeaderTimeout: httpserver.DefaultReadHeaderTimeout,
 		IdleTimeout:       httpserver.DefaultIdleTimeout,
 		BaseContext:       func(net.Listener) context.Context { return httpReqCtx },
 	}
 
-	// 两个服务 goroutine 各自向缓冲为 1 的 channel 发送唯一结果，主流程在每条路径都会等待它们退出。
+	// 两个服务 goroutine 各自向缓冲为 1 的 channel 发送唯一结果，避免写入阻塞。
 	httpErrCh := make(chan error, 1)
 	grpcErrCh := make(chan error, 1)
 
@@ -189,25 +227,27 @@ func serveDual(
 	}()
 
 	var triggerErr error
-	var httpExited, grpcExited bool
+	// httpServeConsumed / grpcServeConsumed 仅标记对应 Serve 错误通道是否已被消费，
+	// 不代表该 Server 的已有连接与在途 Handler 已清理完毕。
+	var httpServeConsumed, grpcServeConsumed bool
 
 	select {
 	case err := <-httpErrCh:
-		httpExited = true
+		httpServeConsumed = true
 		if err != nil {
 			triggerErr = fmt.Errorf("worker admin http server failed: %w", err)
 		} else {
 			triggerErr = errors.New("worker admin http server exited unexpectedly")
 		}
-		logger.Error("worker admin http exited unexpectedly, shutting down grpc server", "err", triggerErr)
+		logger.Error("worker admin http exited unexpectedly, shutting down worker servers", "err", triggerErr)
 	case err := <-grpcErrCh:
-		grpcExited = true
+		grpcServeConsumed = true
 		if err != nil {
 			triggerErr = fmt.Errorf("worker grpc server failed: %w", err)
 		} else {
 			triggerErr = errors.New("worker grpc server exited unexpectedly")
 		}
-		logger.Error("worker grpc server exited unexpectedly, shutting down admin http server", "err", triggerErr)
+		logger.Error("worker grpc server exited unexpectedly, shutting down worker servers", "err", triggerErr)
 	case <-ctx.Done():
 		logger.Info("shutdown signal received, draining worker servers",
 			"admin_addr", adminAddr,
@@ -219,67 +259,105 @@ func serveDual(
 	adm.BeginDrain()
 	healthSrv.Shutdown()
 
-	// 停机步骤 3：基于 context.Background 创建共享的限时排空上下文，不能复用已取消的信号 ctx。
+	// 停机步骤 3：基于 context.Background 创建共享的优雅排空上下文（不复用已取消的信号 ctx）。
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()
 
-	// 并发排空管理 HTTP 与内部 gRPC，避免一端耗时挤占另一端的停机预算。
+	// 无论哪一端触发停机，都必须对管理 HTTP 执行 Shutdown，以排空并清理已有活跃 HTTP 连接。
 	httpShutdownErrCh := make(chan error, 1)
-	if !httpExited {
-		// HTTP 停机 goroutine：受 shutdownCtx 约束，超时则取消请求并强制关闭连接。
-		go func() {
-			if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-				cancelHTTPReqs()
-				closeErr := httpSrv.Close()
-				httpShutdownErrCh <- fmt.Errorf("shutdown worker admin http: %w", errors.Join(err, closeErr))
-				return
-			}
-			httpShutdownErrCh <- nil
-		}()
-	} else {
+	go func() {
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			cancelHTTPReqs()
+			closeErr := httpSrv.Close()
+			httpShutdownErrCh <- fmt.Errorf("shutdown worker admin http: %w", errors.Join(err, closeErr))
+			return
+		}
 		httpShutdownErrCh <- nil
-	}
+	}()
+
+	// 无论哪一端触发停机，都必须对 gRPC 执行 GracefulStop，以排空并清理已有活跃连接和在途 RPC。
+	grpcGracefulDone := make(chan struct{})
+	go func() {
+		defer close(grpcGracefulDone)
+		grpcSrv.GracefulStop()
+	}()
 
 	var grpcShutdownErr error
-	if !grpcExited {
-		grpcGracefulDone := make(chan struct{})
-		// gRPC 优雅停机 goroutine：等待在途 RPC 完成；若超时由主流程调用 grpcSrv.Stop 解除阻塞并退出。
+	var forceCtx context.Context
+	var cancelForce context.CancelFunc
+
+	select {
+	case <-grpcGracefulDone:
+		// 正常优雅排空完成：所有 gRPC 连接与在途 Handler 均已退出。
+	case <-shutdownCtx.Done():
+		// 停机步骤 4：超过优雅排空预算，进入严格有界的强制回收阶段（总时长上界为
+		// cfg.ShutdownTimeout + forceReclaimTimeout）。
+		logger.Warn("worker grpc graceful stop timed out, entering bounded forced reclaim",
+			"grpc_addr", grpcAddr,
+			"shutdown_timeout", cfg.ShutdownTimeout.String(),
+			"force_reclaim_timeout", forceReclaimTimeout.String(),
+		)
+		grpcShutdownErr = fmt.Errorf("grpc graceful stop timed out: %w", shutdownCtx.Err())
+
+		forceCtx, cancelForce = context.WithTimeout(context.Background(), forceReclaimTimeout)
+		defer cancelForce()
+
+		// 取消在途执行器上下文并异步调用 grpcSrv.Stop 关闭所有 gRPC 传输层。
+		cancelForceStop()
+		grpcStopDone := make(chan struct{})
+		// 该 goroutine 仅用于使 grpcSrv.Stop 的内部等待受 forceCtx 约束，不产生无限后台任务。
 		go func() {
-			defer close(grpcGracefulDone)
-			grpcSrv.GracefulStop()
+			defer close(grpcStopDone)
+			grpcSrv.Stop()
 		}()
 
-		select {
-		case <-grpcGracefulDone:
-		case <-shutdownCtx.Done():
-			// 超过共享停机期限：必须强制终止 gRPC 连接并取消执行器上下文。
-			// 注意 grpcSrv.Stop() 立即返回而不等待 Handler 退出，因此随后再等待 adm.WaitDrained
-			// 确认执行器实际退出并归还本地名额，并等待 grpcGracefulDone 回收停机协程。
-			logger.Warn("worker grpc graceful stop timed out, forcing stop",
-				"grpc_addr", grpcAddr,
-				"shutdown_timeout", cfg.ShutdownTimeout.String(),
+		if err := waitDone(forceCtx, grpcStopDone); err != nil {
+			grpcShutdownErr = errors.Join(grpcShutdownErr, fmt.Errorf("grpc forced stop timed out: %w", err))
+		}
+		if err := adm.WaitDrained(forceCtx); err != nil {
+			snap := adm.Snapshot()
+			logger.Error("worker forced shutdown reclaim budget exceeded with active tasks still running",
+				"active_requests", snap.ActiveRequests,
+				"force_reclaim_timeout", forceReclaimTimeout.String(),
 			)
-			grpcShutdownErr = fmt.Errorf("grpc graceful stop timed out: %w", shutdownCtx.Err())
-			cancelForceStop()
-			grpcSrv.Stop()
-
-			drainWaitCtx, cancelDrainWait := context.WithTimeout(context.Background(), forceDrainWaitDeadline)
-			if waitErr := adm.WaitDrained(drainWaitCtx); waitErr != nil {
-				grpcShutdownErr = errors.Join(grpcShutdownErr, fmt.Errorf("wait executors drained after forced stop: %w", waitErr))
-			}
-			cancelDrainWait()
-			<-grpcGracefulDone
+			grpcShutdownErr = errors.Join(grpcShutdownErr, fmt.Errorf("forced shutdown reclaim timed out with %d active request(s): %w", snap.ActiveRequests, err))
+		}
+		// 正常可取消执行器退出后 GracefulStop 会立即释放 handlersWG 并关闭 grpcGracefulDone；
+		// 若执行器不合作导致 forceCtx 已耗尽，此处有界返回而非永久挂死。
+		if err := waitDone(forceCtx, grpcGracefulDone); err != nil {
+			grpcShutdownErr = errors.Join(grpcShutdownErr, fmt.Errorf("wait grpc graceful stop after forced stop: %w", err))
 		}
 	}
 
-	httpShutdownErr := <-httpShutdownErrCh
+	// 若未进入强停阶段，为剩余回收通道建立兜底有界等待（正常路径下这些通道此时均已就绪）。
+	if forceCtx == nil {
+		forceCtx, cancelForce = context.WithTimeout(context.Background(), forceReclaimTimeout)
+		defer cancelForce()
+	}
+
+	var httpShutdownErr error
+	select {
+	case httpShutdownErr = <-httpShutdownErrCh:
+	case <-forceCtx.Done():
+		cancelHTTPReqs()
+		_ = httpSrv.Close()
+		httpShutdownErr = fmt.Errorf("wait worker admin http shutdown: %w", forceCtx.Err())
+	}
 
 	var httpServeErr, grpcServeErr error
-	if !httpExited {
-		httpServeErr = <-httpErrCh
+	if !httpServeConsumed {
+		select {
+		case httpServeErr = <-httpErrCh:
+		case <-forceCtx.Done():
+			httpServeErr = fmt.Errorf("wait worker admin http serve exit: %w", forceCtx.Err())
+		}
 	}
-	if !grpcExited {
-		grpcServeErr = <-grpcErrCh
+	if !grpcServeConsumed {
+		select {
+		case grpcServeErr = <-grpcErrCh:
+		case <-forceCtx.Done():
+			grpcServeErr = fmt.Errorf("wait worker grpc serve exit: %w", forceCtx.Err())
+		}
 	}
 
 	if err := errors.Join(triggerErr, httpShutdownErr, grpcShutdownErr, httpServeErr, grpcServeErr); err != nil {
@@ -288,4 +366,13 @@ func serveDual(
 
 	logger.Info("worker stopped cleanly", "admin_addr", adminAddr, "grpc_addr", grpcAddr)
 	return nil
+}
+
+func waitDone(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
