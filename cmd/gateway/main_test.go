@@ -24,15 +24,19 @@ func discardLogger() *slog.Logger {
 
 func testGatewayConfig(addr string) config.GatewayConfig {
 	return config.GatewayConfig{
-		HTTPAddr:         addr,
-		MaxHandlers:      4,
-		APIKey:           "synthetic-shutdown-key",
-		WorkerAddr:       "127.0.0.1:50051",
-		ModelAlias:       "mock-chat",
-		UpstreamModel:    "mock",
-		DefaultMaxTokens: 512,
-		MaxOutputTokens:  4096,
-		RequestTimeout:   5 * time.Second,
+		HTTPAddr:            addr,
+		MaxHandlers:         4,
+		APIKey:              "synthetic-shutdown-key",
+		WorkerAddr:          "127.0.0.1:50051",
+		ModelAlias:          "mock-chat",
+		UpstreamModel:       "mock",
+		DefaultMaxTokens:    512,
+		MaxOutputTokens:     4096,
+		RequestTimeout:      5 * time.Second,
+		LocalMaxConcurrency: 4,
+		WorkerCapacity:      4,
+		LocalQueueCapacity:  16,
+		LocalMaxQueueWait:   2 * time.Second,
 	}
 }
 
@@ -437,4 +441,142 @@ func TestGatewayRunConfigErrorsNeverLeakSecretsToLogs(t *testing.T) {
 			t.Fatalf("error/log leaked gateway/remote key: %s", combined)
 		}
 	})
+}
+
+func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.T) {
+	// 触发条件：本地容量=1、队列容量=1；请求 A 进入在途执行后，并发发送 B1/B2，
+	// 其中恰有一条立即返回 429 queue_full（确定性证明另一条已占位在等待队列中，无需入队日志或 sleep）；
+	// 随后发送停机取消信号（等价 SIGTERM）。
+	// 可观察结果：
+	//   1. 队列中存活等待者立即收到 HTTP 503 service_shutting_down（不等待 5s 队列超时）；
+	//   2. 放行在途请求 A 后在排空窗口内完成并返回 HTTP 200；
+	//   3. runWithDeps 正常返回 nil 且共享 workerClient 仅关闭 1 次。
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	enteredA, releaseA := make(chan struct{}), make(chan struct{})
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+		close(enteredA)
+		select {
+		case <-releaseA:
+			out := "a-drained-ok"
+			return &inferencev1.GenerateResponse{
+				Model:        req.GetModel(),
+				Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+				FinishReason: "stop",
+			}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	cfg := testGatewayConfig(rawLn.Addr().String())
+	cfg.LocalMaxConcurrency = 1
+	cfg.WorkerCapacity = 1
+	cfg.LocalQueueCapacity = 1
+	cfg.LocalMaxQueueWait = 5 * time.Second
+
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- runWithDeps(
+			srvCtx,
+			cfg,
+			func(string) (closableWorkerClient, error) { return client, nil },
+			func(string, string) (net.Listener, error) { return rawLn, nil },
+			discardLogger(),
+			3*time.Second,
+		)
+	}()
+
+	type chatRespRes struct {
+		status int
+		body   string
+		err    error
+	}
+	sendChatReq := func(content string) <-chan chatRespRes {
+		ch := make(chan chatRespRes, 1)
+		go func() {
+			hc := &http.Client{Timeout: 5 * time.Second}
+			defer hc.CloseIdleConnections()
+			req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+				strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"`+content+`"}]}`))
+			if err != nil {
+				ch <- chatRespRes{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+			resp, err := hc.Do(req)
+			if err != nil {
+				ch <- chatRespRes{err: err}
+				return
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			ch <- chatRespRes{status: resp.StatusCode, body: string(raw)}
+		}()
+		return ch
+	}
+
+	resACh := sendChatReq("in-flight-A")
+	select {
+	case <-enteredA:
+	case r := <-resACh:
+		t.Fatalf("request A exited prematurely: %+v", r)
+	case <-time.After(2 * time.Second):
+		t.Fatal("request A did not enter workerClient")
+	}
+
+	// QueueCapacity=1：并发发出 B1/B2，率先返回 429 queue_full 者确定性证明另一条已进入队列槽位。
+	chB1 := sendChatReq("queued-B1")
+	chB2 := sendChatReq("queued-B2")
+	var survivorCh <-chan chatRespRes
+	select {
+	case r1 := <-chB1:
+		if r1.err != nil || r1.status != http.StatusTooManyRequests || !strings.Contains(r1.body, `"code":"queue_full"`) {
+			t.Fatalf("expected one 429 queue_full probe, got B1=%+v", r1)
+		}
+		survivorCh = chB2
+	case r2 := <-chB2:
+		if r2.err != nil || r2.status != http.StatusTooManyRequests || !strings.Contains(r2.body, `"code":"queue_full"`) {
+			t.Fatalf("expected one 429 queue_full probe, got B2=%+v", r2)
+		}
+		survivorCh = chB1
+	case <-time.After(2 * time.Second):
+		t.Fatal("neither B1 nor B2 returned 429 queue_full")
+	}
+
+	cancelSrv()
+	select {
+	case resQ := <-survivorCh:
+		if resQ.err != nil || resQ.status != http.StatusServiceUnavailable || !strings.Contains(resQ.body, `"code":"service_shutting_down"`) {
+			t.Fatalf("queued survivor on shutdown = %+v, want 503 service_shutting_down", resQ)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued survivor did not fail fast on shutdown")
+	}
+
+	close(releaseA)
+	select {
+	case resA := <-resACh:
+		if resA.err != nil || resA.status != http.StatusOK {
+			t.Fatalf("in-flight A after release = %+v, want 200", resA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight A did not drain")
+	}
+
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			t.Fatalf("runWithDeps returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runWithDeps did not exit")
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("workerClient.Close() call count = %d, want 1", got)
+	}
 }

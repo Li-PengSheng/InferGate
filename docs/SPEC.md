@@ -108,6 +108,29 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 - **后端安全与边界**：Ollama 与远程兼容客户端均复用共享 `http.Client`/`Transport`、禁用 HTTP 自动重定向（防止 3xx 跳转泄露上游凭据）、不做业务自动重试，并施加非流式响应体上限（`4 MiB`）与流式单事件上限（`256 KiB`）及 UTF-8/孤立代理项校验；Ollama 执行器在准入前明确拒绝不支持的 `tools`/`tool_calls`/`tool` 消息（返回 `400`），不静默丢弃字段；远程池完全独立于 Worker 健康与 Worker Admission，并直接复用 B1 唯一串行 SSE 状态机。
 - **CPU 线程数与 Worker 并发上限的区别**：`INFERGATE_WORKER_OLLAMA_NUM_THREAD` 控制 Ollama 处理单次 CPU 推理请求时的内部计算线程数（不硬编码默认线程数，也不按宿主 CPU 核数自动猜测），仅在 Worker 启动时显式设置；`INFERGATE_WORKER_MAX_CONCURRENCY` 控制单个 Worker 实例同时准入的并发请求数。真实 CPU 推理或远程长回复场景下，本地默认 `10s` 与远程默认 `14s` 超时初值可能不足，需按具体模型与硬件显式覆盖 `INFERGATE_GATEWAY_REQUEST_TIMEOUT` 与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT`。
 
+### C1 调度、单层有界 FIFO 队列与容量预留契约
+
+在保持 A1–B3 契约与 `api/proto/inference/v1/inference.proto` 冻结不变的基础上，C1 在 Gateway 引入每模型池单层有界 FIFO 等待队列与推理实例 `local_reserved` 原子容量预留（以下默认数值均为工程初值，非压测结论）：
+
+| 环境变量 | 默认值 | 单位与合法范围 | 用途与零值语义 |
+|---|---|---|---|
+| `INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY` | `4` | 请求数，`[1, math.MaxInt32]` | 本地模型池运行并发上限（同时运行的最大请求数） |
+| `INFERGATE_GATEWAY_WORKER_CAPACITY` | `4` | 请求数，`[1, math.MaxInt32]` | Gateway 侧登记的静态本地 Worker 实例容量上限（仅在 Gateway 侧独立维护 `local_reserved`，不读取 Worker 环境变量，亦不替代 Worker 本地硬并发上限） |
+| `INFERGATE_GATEWAY_LOCAL_QUEUE_CAPACITY` | `16` | 请求数，`[0, 65536]` | 本地模型池单层 FIFO 等待队列上限；`0` 表示显式禁用排队（满载立即拒绝 `429 capacity_full`） |
+| `INFERGATE_GATEWAY_LOCAL_MAX_QUEUE_WAIT` | `2s` | Go duration，`> 0` | 本地模型池单次请求最长排队时间（与端到端 `INFERGATE_GATEWAY_REQUEST_TIMEOUT` 取较早者，绝不延长总超时） |
+| `INFERGATE_GATEWAY_REMOTE_QUEUE_CAPACITY` | `16` | 请求数，`[0, 65536]` | 远程模型池单层 FIFO 等待队列上限；`0` 表示显式禁用排队（满载立即拒绝 `429 remote_capacity_full`） |
+| `INFERGATE_GATEWAY_REMOTE_MAX_QUEUE_WAIT` | `2s` | Go duration，`> 0` | 远程模型池单次请求最长排队时间（SPEC 初值 `2s`；与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT` 取较早者） |
+
+- **请求生命周期与统一准入**：入口 `HandlerLimiter` 继续在读取请求体之前执行非阻塞准入（满载立即返回 `429 max_handlers_reached`，不进入等待队列）。请求通过鉴权、读体、校验与模型池路由后，统一提交至 `internal/scheduler`（替代此前远程池单独的 `RemoteLimiter`，避免双层并发限制），仅在取得原子容量 `Lease` 后才开始执行本地 gRPC 或远程 HTTP 调用；`Lease` 覆盖完整 Unary 或 SSE 生命周期，绝不在建流成功或输出首帧时提前归还，并在执行结束后通过唯一 `defer lease.Release()` 幂等释放并立即唤醒等待队首。
+- **单层队列与原子不变量**：每模型池仅由一个串行调度循环维护 FIFO 等待队列，使用无缓冲提交通道（绝不通过多层 buffered channel 隐式扩大等待容量），且不在队列等待期间额外派生执行协程。所有池运行数（`0 <= pool_running <= pool_capacity`）、实例预留（`0 <= local_reserved[i] <= instance_capacity[i]`）、可用后端判定以及紧邻容量递增前的最新时间/取消复核都在同一把短内存锁的不可分割临界区内完成（锁内严禁网络 I/O、阻塞 channel 操作或可重入回调），只依据 `local_reserved` 判定余量；多池共享同一物理实例时共享唯一实例账目，释放后立即向关联等待池发送非阻塞唤醒（轮转起点避免固定偏向，不宣称严格跨池公平）。调度循环与 `Submit` 等待路径均不执行同步入队日志回调，也不在 Gateway 额外启动后台日志消费协程，避免外部日志 I/O 阻塞容量释放、取消回收或停机退出。
+- **错误与停机边界**：
+  - `429 max_handlers_reached`：Gateway 入口 Handler 满载，未进入调度队列；
+  - `429 queue_full`：目标模型池等待队列已满，未触碰后端；
+  - `429 capacity_full` / `429 remote_capacity_full`：目标池显式设置 `QueueCapacity=0` 且运行满载，或 Worker 独立硬上限返回 `CAPACITY_FULL`；
+  - `504 queue_timeout`：请求超过 `MaxQueueWait` 仍在队列中等待；`504 request_timeout`：端到端总预算先于（或等于）`MaxQueueWait` 到期或执行阶段超时；若两预算均已到期，按先到期的预算一致归类，而客户端主动断开始终维持 `cancelled` 优先；排队中的流式请求超时/拒绝绝不提前提交 `HTTP 200`；
+  - `503 worker_unavailable`：池绑定实例全部已知不可派发时快速失败，不进入等待队列；
+  - `503 service_shutting_down`：Gateway 收到 `SIGINT`/`SIGTERM` 时立即关闭调度器新准入并唤醒队列中未派发任务，已派发在途请求继续持有 `Lease` 并在 `httpserver.Serve` 排空窗口内完成退出。
+
 ## 2. HTTP 与 gRPC 契约
 
 - POST /v1/chat/completions 接受 Bearer Key。静态配置将客户端 Key 映射到优先级，使用独立的上游凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。

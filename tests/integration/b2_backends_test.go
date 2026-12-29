@@ -215,6 +215,7 @@ func TestGatewayWorkerOllamaAndRemoteBackendsEndToEnd(t *testing.T) {
 			config.EnvGatewayRemoteModelAlias:       remoteAlias,
 			config.EnvGatewayRemoteUpstreamModel:    remoteUpstream,
 			config.EnvGatewayRemoteMaxConcurrency:   "1",
+			config.EnvGatewayRemoteQueueCapacity:    "0",
 			config.EnvGatewayRemoteDefaultMaxTokens: "512",
 			config.EnvGatewayRemoteMaxOutputTokens:  "2048",
 			config.EnvGatewayRemoteRequestTimeout:   "10s",

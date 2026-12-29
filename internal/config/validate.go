@@ -223,6 +223,16 @@ func parsePositiveInt(envKey, raw string) (int, error) {
 	return v, nil
 }
 
+// parseBoundedNonNegativeInt 解析 [0, maxVal] 范围内的纯十进制非负整数配置（如等待队列容量，0 表示显式禁用排队），
+// 拒绝空串、符号前缀（"+0"/"-1"）、非数字、int 溢出及超过 maxVal 的超大值（防止无界预分配风险）。
+func parseBoundedNonNegativeInt(envKey, raw string, maxVal int) (int, error) {
+	v, err := parseStrictDecimalInt(raw)
+	if err != nil || v < 0 || v > maxVal {
+		return 0, fmt.Errorf("%s: must be a decimal integer between 0 and %d", envKey, maxVal)
+	}
+	return v, nil
+}
+
 // parseStrictDecimalInt 只接受纯 ASCII 十进制数字并转为 int。
 //
 // 不直接依赖 strconv.Atoi 是因为 Atoi 允许 "+64"、"-1" 等带符号形式；

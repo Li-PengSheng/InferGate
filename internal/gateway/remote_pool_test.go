@@ -15,6 +15,7 @@ import (
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/backend"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -36,16 +37,14 @@ func newDualPoolRouterForTest(
 	workerClient UnaryWorkerClient,
 	streamClient StreamWorkerClient,
 	remoteClient RemotePoolClient,
-) (http.Handler, *HandlerLimiter, *HandlerLimiter) {
+) (http.Handler, *HandlerLimiter, *scheduler.Scheduler) {
 	t.Helper()
 	limiter, err := NewHandlerLimiter(maxHandlers)
 	if err != nil {
 		t.Fatalf("NewHandlerLimiter: %v", err)
 	}
-	remoteLimiter, err := NewHandlerLimiter(remoteMaxConc)
-	if err != nil {
-		t.Fatalf("NewHandlerLimiter(remote): %v", err)
-	}
+	// B2 回归用例显式使用 QueueCapacity=0，验证禁用排队时满载立即返回 429 remote_capacity_full。
+	sched := newTestDualPoolScheduler(t, maxHandlers, remoteMaxConc, 0)
 	r, err := NewRouter(RouterConfig{
 		ServiceName: "gateway",
 		APIKey:      testRouterAPIKey,
@@ -59,6 +58,7 @@ func newDualPoolRouterForTest(
 		StreamWriteTimeout: 2 * time.Second,
 		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
 		Limiter:            limiter,
+		Scheduler:          sched,
 		WorkerClient:       workerClient,
 		StreamClient:       streamClient,
 		RemotePool: &StaticPoolConfig{
@@ -69,13 +69,12 @@ func newDualPoolRouterForTest(
 		},
 		RemoteRequestTimeout: 5 * time.Second,
 		RemoteClient:         remoteClient,
-		RemoteLimiter:        remoteLimiter,
 		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
 	}
-	return r, limiter, remoteLimiter
+	return r, limiter, sched
 }
 
 func TestGatewayRemotePoolWorksWhenWorkerOfflineAndIsolatesCredentials(t *testing.T) {
@@ -158,7 +157,7 @@ func TestGatewayRemotePoolWorksWhenWorkerOfflineAndIsolatesCredentials(t *testin
 		},
 	}
 
-	router, lim, remoteLim := newDualPoolRouterForTest(
+	router, lim, sched := newDualPoolRouterForTest(
 		t, 8, 2, offlineWorker, offlineWorker, gatewayRemoteClientAdapter{OpenAICompatClient: remoteClient},
 	)
 
@@ -230,9 +229,11 @@ func TestGatewayRemotePoolWorksWhenWorkerOfflineAndIsolatesCredentials(t *testin
 		t.Fatalf("offline worker local pool status = %d, want 503", w4.Code)
 	}
 
-	if lim.Active() != 0 || remoteLim.Active() != 0 {
-		t.Fatalf("limiters not drained: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+	if lim.Active() != 0 {
+		t.Fatalf("entry limiter not drained: entry=%d", lim.Active())
 	}
+	waitPoolZero(t, sched, "mock-chat", time.Second)
+	waitPoolZero(t, sched, "remote-chat", time.Second)
 }
 
 func TestGatewayRemoteAndLocalPoolConcurrencyIsolation(t *testing.T) {
@@ -287,7 +288,7 @@ func TestGatewayRemoteAndLocalPoolConcurrencyIsolation(t *testing.T) {
 		},
 	}
 
-	router, lim, remoteLim := newDualPoolRouterForTest(
+	router, lim, sched := newDualPoolRouterForTest(
 		t, 8, 1, workerStub, workerStub, gatewayRemoteClientAdapter{OpenAICompatClient: remoteClient},
 	)
 
@@ -345,9 +346,11 @@ func TestGatewayRemoteAndLocalPoolConcurrencyIsolation(t *testing.T) {
 		t.Fatalf("remote pool while local full = (%d, %s), want 200", wRemoteAfter.Code, wRemoteAfter.Body.String())
 	}
 
-	if lim.Active() != 0 || remoteLim.Active() != 0 {
-		t.Fatalf("limiters not zero: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+	if lim.Active() != 0 {
+		t.Fatalf("entry limiter not zero: entry=%d", lim.Active())
 	}
+	waitPoolZero(t, sched, "mock-chat", time.Second)
+	waitPoolZero(t, sched, "remote-chat", time.Second)
 }
 
 func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
@@ -381,7 +384,7 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 				defer rc.Close()
 
 				workerStub := &stubStreamWorkerClient{}
-				router, lim, remoteLim := newDualPoolRouterForTest(
+				router, lim, sched := newDualPoolRouterForTest(
 					t, 4, 2, workerStub, workerStub, gatewayRemoteClientAdapter{OpenAICompatClient: rc},
 				)
 				for _, streamFlag := range []bool{false, true} {
@@ -401,9 +404,10 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 						t.Fatalf("response leaked raw upstream error body: %s", w.Body.String())
 					}
 				}
-				if lim.Active() != 0 || remoteLim.Active() != 0 {
-					t.Fatalf("limiters not zero: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+				if lim.Active() != 0 {
+					t.Fatalf("entry limiter not zero: entry=%d", lim.Active())
 				}
+				waitPoolZero(t, sched, "remote-chat", time.Second)
 			})
 		}
 	})
@@ -425,7 +429,7 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 		defer rc.Close()
 
 		workerStub := &stubStreamWorkerClient{}
-		router, lim, remoteLim := newDualPoolRouterForTest(
+		router, lim, sched := newDualPoolRouterForTest(
 			t, 4, 2, workerStub, workerStub, gatewayRemoteClientAdapter{OpenAICompatClient: rc},
 		)
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
@@ -449,9 +453,10 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 		if err := json.Unmarshal([]byte(events[1]), &env); err != nil || env.Error.Code != "upstream_protocol_error" {
 			t.Fatalf("last event = (%+v, %v), raw=%s", env, err, events[1])
 		}
-		if lim.Active() != 0 || remoteLim.Active() != 0 {
-			t.Fatalf("limiters not zero: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+		if lim.Active() != 0 {
+			t.Fatalf("entry limiter not zero: entry=%d", lim.Active())
 		}
+		waitPoolZero(t, sched, "remote-chat", time.Second)
 	})
 
 	t.Run("真实 TCP 客户端中途断开远程 SSE 流触发上游取消并归还两层名额", func(t *testing.T) {
@@ -479,7 +484,7 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 		defer rc.Close()
 
 		workerStub := &stubStreamWorkerClient{}
-		router, lim, remoteLim := newDualPoolRouterForTest(
+		router, lim, sched := newDualPoolRouterForTest(
 			t, 4, 2, workerStub, workerStub, gatewayRemoteClientAdapter{OpenAICompatClient: rc},
 		)
 		gwSrv := httptest.NewServer(router)
@@ -523,12 +528,14 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if lim.Active() == 0 && remoteLim.Active() == 0 {
+			snap, _ := sched.PoolSnapshot("remote-chat")
+			if lim.Active() == 0 && snap.Running == 0 && snap.Queued == 0 {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		t.Fatalf("limiters did not drain after client disconnect: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+		snap, _ := sched.PoolSnapshot("remote-chat")
+		t.Fatalf("limiters did not drain after client disconnect: entry=%d remote=%+v", lim.Active(), snap)
 	})
 }
 
@@ -569,10 +576,7 @@ func TestGatewayMultiPoolDifferentTimeoutsSlowBodyBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHandlerLimiter: %v", err)
 	}
-	remoteLim, err := NewHandlerLimiter(4)
-	if err != nil {
-		t.Fatalf("NewHandlerLimiter(remote): %v", err)
-	}
+	sched := newTestDualPoolScheduler(t, 4, 4, 0)
 	router, err := NewRouter(RouterConfig{
 		ServiceName: "gateway",
 		APIKey:      testRouterAPIKey,
@@ -586,6 +590,7 @@ func TestGatewayMultiPoolDifferentTimeoutsSlowBodyBudgets(t *testing.T) {
 		StreamWriteTimeout: 2 * time.Second,
 		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
 		Limiter:            lim,
+		Scheduler:          sched,
 		WorkerClient:       workerStub,
 		StreamClient:       workerStub,
 		RemotePool: &StaticPoolConfig{
@@ -596,7 +601,6 @@ func TestGatewayMultiPoolDifferentTimeoutsSlowBodyBudgets(t *testing.T) {
 		},
 		RemoteRequestTimeout: 700 * time.Millisecond,
 		RemoteClient:         remoteStub,
-		RemoteLimiter:        remoteLim,
 		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -676,9 +680,11 @@ func TestGatewayMultiPoolDifferentTimeoutsSlowBodyBudgets(t *testing.T) {
 		}
 	})
 
-	if lim.Active() != 0 || remoteLim.Active() != 0 {
-		t.Fatalf("limiters not zero: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+	if lim.Active() != 0 {
+		t.Fatalf("entry limiter not zero: entry=%d", lim.Active())
 	}
+	waitPoolZero(t, sched, "mock-chat", time.Second)
+	waitPoolZero(t, sched, "remote-chat", time.Second)
 }
 
 type stubRemotePoolClient struct {
@@ -713,7 +719,7 @@ func TestGatewayRemoteSSETruncatedDoneEmitsSSEErrorNotDone(t *testing.T) {
 	defer rc.Close()
 
 	workerStub := &stubStreamWorkerClient{}
-	router, lim, remoteLim := newDualPoolRouterForTest(
+	router, lim, sched := newDualPoolRouterForTest(
 		t, 4, 2, workerStub, workerStub, gatewayRemoteClientAdapter{OpenAICompatClient: rc},
 	)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
@@ -733,7 +739,8 @@ func TestGatewayRemoteSSETruncatedDoneEmitsSSEErrorNotDone(t *testing.T) {
 	if len(events) != 2 || !strings.Contains(events[1], `"code":"upstream_protocol_error"`) {
 		t.Fatalf("events = %v, want [delta, upstream_protocol_error]", events)
 	}
-	if lim.Active() != 0 || remoteLim.Active() != 0 {
-		t.Fatalf("limiters not zero: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+	if lim.Active() != 0 {
+		t.Fatalf("entry limiter not zero: entry=%d", lim.Active())
 	}
+	waitPoolZero(t, sched, "remote-chat", time.Second)
 }

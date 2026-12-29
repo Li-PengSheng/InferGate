@@ -6,6 +6,26 @@
 
 暂无。
 
+## C1 · Gateway 单层有界 FIFO 队列与容量原子预留
+
+### C1-02 · P1 · 逐请求入队观测回调/消费协程导致的调度阻塞、停机挂起与 Lease 滞留
+
+**状态**　历经三轮复现与方案演进，最终于 `9366961` 彻底移除生产逐请求入队日志回调机制，已修复并经 GPT 最终复核确认关闭。
+
+**三轮触发与复现演变**　1）第一轮（`fd836c7`）：`runLoop` 内同步调用 `Config.OnEnqueue` 执行 `logger.Info`，注入阻塞回调后实测 `Submit(B)` 与 `Scheduler.Close()` 均超过 `200ms` 无法返回。2）第二轮（`5868f99`）：拆出 `cmd/gateway/main.go` 独立日志消费协程及 `defer { close(eventStop); eventWG.Wait() }`，在真实 `slog.NewJSONHandler` + 阻塞 Writer 下实测共享 Handler 互斥锁阻塞其他日志、B 超时未返回、`runWithDeps` 卡在 `httpserver.Serve` / `eventWG.Wait()`。3）第三轮（`baf64ad`）：改由 `SubmitWithEnqueueNotify` 在 HTTP 请求协程同步触发 `onEnqueued` 日志后，独立复现 `TestSchedulerR3P1BlockedOnEnqueuedStallsLeaseReleaseRepro`：A 释放后 `runLoop` 向 B 的 `resultCh` 颁发唯一 Lease（`Running=1, Queued=0`），但 B 卡在阻塞 Writer 上既无法接收 Lease 也无法响应 `ctx.Done()` 归还，导致取消 B 后请求 C 在 `200ms` 内失败（`after cancel, C err=scheduler: request deadline exceeded running=1 queued=0`；放行日志后 `running=0`）。
+
+**根因与最终处理**　三轮问题的共同根源在于为测试观测强行在调度入队热路径引入逐请求同步日志/回调机制。`9366961` 彻底删除 `SubmitWithEnqueueNotify`、`waiter.enqueuedCh`、`EnqueueEvent`、`Config.EnqueueEvents` 及 Gateway 的 `gateway request queued` 同步入队日志，恢复单一简洁的 `Scheduler.Submit(ctx, poolName, reqDeadline)` 路径——调度循环与 `Submit` 等待路径均不执行任何日志 I/O 或外部回调，从根源消除入队日志阻塞调度循环、停机收口或滞留已颁发 `Lease` 的风险。测试职责重新明确分层：包级严格 FIFO 与取消/预留验证由 [scheduler_test.go](../internal/scheduler/scheduler_test.go)（含 `TestSchedulerC1_02CancelAfterQueuedLeaseDispatchImmediatelyFreesForNext`）负责；Gateway 真实 TCP 队列深度、严格 FIFO 与 `429 queue_full` 由 [scheduler_c1_test.go](../internal/gateway/scheduler_c1_test.go) 直接通过 `Scheduler.PoolSnapshot` 验证；跨进程 [c1_scheduler_test.go](../tests/integration/c1_scheduler_test.go) 改用超额并发提交（容量 `1`、队列 `2` 下并发提交 B/C/D，放行 A 前必有恰好 1 条快速返回 `429 queue_full`）完成无 sleep、无入队日志的确定性双进程背压、取消、超时、停机与恢复验收。
+
+### C1-01 · P1 · 调度循环过期时间快照与锁前检查至原子预留之间的窗口
+
+**状态**　已分两轮实际复现并修复（`8d949f4`、`e2881af`、`e965d75`），已修复并经 GPT 最终复核确认关闭。
+
+**触发与复现**　1）第一轮在 `fd836c7` 上运行 `TestSchedulerP1_01StaleNowRepro`，同轮复用早期 `now` 快照导致已超期 `2s > 1s` 的等待者取得有效 `Lease`。2）第二轮在 `5868f99` 上运行白盒锁窗口复现 `TestSchedulerR2P1_01LockWindowRepro`（`direct=true, capacity=1`，先持 `capMu` 让 `dispatchFront` 在锁前读到未过期时间，解锁前推进时钟至 `base+2s`）：实测 `2s elapsed before lock acquired; maxQueueWait=1s lease=true err=<nil>`，确认锁前 `head.waitErr(now)` 与后续 `tryReserve()` 获取 `capMu` 之间仍存在过期窗口。
+
+**根因**　第一轮修复虽然在每步重读了 `p.sched.now()`，但 `dispatchFront` 仍在 `capMu` 外完成时间校验后再先后两次加锁执行 `hasAvailableBackend` 与 `tryReserve`，锁等待期间时钟跃过截止或上下文取消时仍会递增容量并颁发 `Lease`。
+
+**修复与回归**　`e965d75` 在 [internal/scheduler/scheduler.go](../internal/scheduler/scheduler.go) 引入 `tryReserveFor(w *waiter, queued bool)`，将停机检查、最新 `p.sched.now()` 取消/截止复核（区分直接准入 `preDispatchErr` 与排队等待 `waitErr`，双预算均到期时按先到期预算一致归类，客户端 `context.Canceled` 最高优先）、可用后端检查与 `pool.running`/`inst.localReserved` 递增合并到单一不可分割 `capMu` 临界区内，同时合并了 `hasAvailableBackend` 与 `tryReserve` 的重复加锁与实例扫描，并在 `Config.Now` 契约中明确注入时钟必须纯粹、快速、不可重入（严禁锁内回调 `Scheduler` 或执行阻塞操作）。回归见 [scheduler_test.go](../internal/scheduler/scheduler_test.go) 的 `TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification` 与白盒锁窗口测试 `TestSchedulerC1_01CriticalSectionRechecksDeadlineAndCancel`（覆盖 `direct=true` 远程池、本地实例池、排队超时、总超时、双预算到期、客户端取消与直接准入）。
+
 ## B3 · 取消传播与跨层资源回收
 
 ### B3-02 · P1 · 并发取消测试存在裸 channel 等待、清理逆序挂死风险与空转断言

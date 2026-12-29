@@ -65,6 +65,7 @@ func startRealTCPStreamGateway(
 		Limiter:            limiter,
 		WorkerClient:       client,
 		StreamClient:       client,
+		Scheduler:          newTestLocalScheduler(t, maxHandlers),
 		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {

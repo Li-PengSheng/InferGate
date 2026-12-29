@@ -13,6 +13,7 @@ import (
 	"net/http"
 
 	"github.com/Li-PengSheng/InferGate/internal/backend"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -105,6 +106,42 @@ func newRemoteCapacityFullError() *APIError {
 		Message: "remote model pool concurrency limit reached",
 		Type:    "overload",
 		Code:    "remote_capacity_full",
+	}
+}
+
+func newLocalCapacityFullError() *APIError {
+	return &APIError{
+		Status:  http.StatusTooManyRequests,
+		Message: "local model pool capacity full",
+		Type:    "overload",
+		Code:    "capacity_full",
+	}
+}
+
+func newQueueFullError() *APIError {
+	return &APIError{
+		Status:  http.StatusTooManyRequests,
+		Message: "queue full",
+		Type:    "overload",
+		Code:    "queue_full",
+	}
+}
+
+func newQueueTimeoutError() *APIError {
+	return &APIError{
+		Status:  http.StatusGatewayTimeout,
+		Message: "inference request timed out while waiting in queue",
+		Type:    "timeout_error",
+		Code:    "queue_timeout",
+	}
+}
+
+func newServiceShuttingDownError() *APIError {
+	return &APIError{
+		Status:  http.StatusServiceUnavailable,
+		Message: "gateway is shutting down",
+		Type:    "service_unavailable",
+		Code:    "service_shutting_down",
 	}
 }
 
@@ -289,6 +326,39 @@ func MapUpstreamError(reqCtx, rpcCtx context.Context, err error) (apiErr APIErro
 		}, false
 	default:
 		return *newBadGatewayError("upstream_protocol_error", "invalid response from upstream provider"), false
+	}
+}
+
+// MapSchedulerError 将调度器返回的结构化错误映射为对外受控 HTTP 错误或客户端取消语义。
+// 明确区分入口限流（max_handlers_reached）、等待队列满（queue_full）、禁排队容量满
+// （capacity_full / remote_capacity_full）、排队超时（queue_timeout）、总超时（request_timeout）
+// 与无可用后端 / 停机排空（503）。
+func MapSchedulerError(poolKind PoolKind, reqCtx, rpcCtx context.Context, err error) (apiErr APIError, clientCanceled bool) {
+	switch {
+	case errors.Is(err, scheduler.ErrQueueFull):
+		return *newQueueFullError(), false
+	case errors.Is(err, scheduler.ErrCapacityFull):
+		if poolKind == PoolKindRemote {
+			return *newRemoteCapacityFullError(), false
+		}
+		return *newLocalCapacityFullError(), false
+	case errors.Is(err, scheduler.ErrQueueTimeout):
+		return *newQueueTimeoutError(), false
+	case errors.Is(err, scheduler.ErrRequestTimeout), errors.Is(err, context.DeadlineExceeded):
+		return *newRequestTimeoutError("inference request timed out"), false
+	case errors.Is(err, scheduler.ErrNoAvailableBackend):
+		return APIError{
+			Status:  http.StatusServiceUnavailable,
+			Message: "worker unavailable",
+			Type:    "service_unavailable",
+			Code:    "worker_unavailable",
+		}, false
+	case errors.Is(err, scheduler.ErrClosed):
+		return *newServiceShuttingDownError(), false
+	case errors.Is(err, context.Canceled):
+		return classifyCanceled(reqCtx, rpcCtx)
+	default:
+		return *newInternalError("scheduler_error", "internal server error"), false
 	}
 }
 

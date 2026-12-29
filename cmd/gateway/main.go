@@ -26,6 +26,7 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"github.com/Li-PengSheng/InferGate/internal/workerclient"
 )
 
@@ -157,6 +158,54 @@ func runWithDeps(
 		}()
 	}
 
+	// 阶段 2c：创建 Gateway 模型池单层有界 FIFO 调度器并登记停机清理。
+	// 本地静态 Worker 实例 ID 仅在 Gateway 侧独立维护 local_reserved，不读取 Worker 进程内部配置。
+	// 调度器内部与等待路径均无同步日志回调或独立后台日志协程，停机时由 sched.Close() 立即唤醒排队等待者。
+	localInstanceID := "static-worker:" + cfg.WorkerAddr
+	schedCfg := scheduler.Config{
+		Instances: []scheduler.InstanceConfig{
+			{
+				ID:       localInstanceID,
+				Capacity: cfg.WorkerCapacity,
+			},
+		},
+		Pools: []scheduler.PoolConfig{
+			{
+				Name:          cfg.ModelAlias,
+				Capacity:      cfg.LocalMaxConcurrency,
+				QueueCapacity: cfg.LocalQueueCapacity,
+				MaxQueueWait:  cfg.LocalMaxQueueWait,
+				Direct:        false,
+				InstanceIDs:   []string{localInstanceID},
+			},
+		},
+	}
+	if cfg.Remote != nil {
+		schedCfg.Pools = append(schedCfg.Pools, scheduler.PoolConfig{
+			Name:          cfg.Remote.ModelAlias,
+			Capacity:      cfg.Remote.MaxConcurrency,
+			QueueCapacity: cfg.Remote.QueueCapacity,
+			MaxQueueWait:  cfg.Remote.MaxQueueWait,
+			Direct:        true,
+		})
+	}
+	sched, err := scheduler.New(schedCfg)
+	if err != nil {
+		return fmt.Errorf("init gateway scheduler: %w", err)
+	}
+	defer func() {
+		if closeErr := sched.Close(); closeErr != nil {
+			logger.Warn("close gateway scheduler failed", "err", closeErr)
+		}
+	}()
+
+	// 收到停机信号时立即关闭调度器新准入并唤醒未派发的队列等待者（返回 503），
+	// 已派发在途请求仍持有 Lease 并在 httpserver.Serve 的优雅排空窗口内完成并安全归还。
+	stopSchedAfter := context.AfterFunc(ctx, func() {
+		_ = sched.Close()
+	})
+	defer stopSchedAfter()
+
 	// 阶段 3：同步绑定 TCP 监听端口。
 	// 先显式 listen 再移交 httpserver.Serve，可在端口被占用时立即同步失败并触发上方 defer 关闭连接资源。
 	ln, err := listen("tcp", cfg.HTTPAddr)
@@ -164,17 +213,18 @@ func runWithDeps(
 		return fmt.Errorf("listen gateway http on %s: %w", cfg.HTTPAddr, err)
 	}
 
-	// 阶段 4：运行 HTTP 服务并等待排空退出；返回后由本函数唯一 defer 关闭共享 ClientConn 与远程空闲连接。
-	return serveGateway(ctx, cfg, workerClient, remoteClient, ln, logger, shutdownTimeout)
+	// 阶段 4：运行 HTTP 服务并等待排空退出；返回后由本函数唯一 defer 关闭调度器、远程空闲连接与共享 ClientConn。
+	return serveGateway(ctx, cfg, workerClient, remoteClient, sched, ln, logger, shutdownTimeout)
 }
 
-// serveGateway 借用只读的本地与远程后端客户端装配 Gin Router 并运行 HTTP 生命周期。
-// 本函数不持有也不关闭后端客户端，确保连接释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
+// serveGateway 借用只读的本地/远程后端客户端与调度器装配 Gin Router 并运行 HTTP 生命周期。
+// 本函数不持有也不关闭后端客户端或调度器，确保资源释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
 func serveGateway(
 	ctx context.Context,
 	cfg config.GatewayConfig,
 	workerClient readonlyWorkerClient,
 	remoteClient gateway.RemotePoolClient,
+	sched *scheduler.Scheduler,
 	ln net.Listener,
 	logger *slog.Logger,
 	shutdownTimeout time.Duration,
@@ -200,6 +250,7 @@ func serveGateway(
 		Limiter:            limiter,
 		WorkerClient:       workerClient,
 		StreamClient:       workerClient,
+		Scheduler:          sched,
 		Logger:             logger,
 	}
 
@@ -210,6 +261,10 @@ func serveGateway(
 		"model_alias", cfg.ModelAlias,
 		"upstream_model", cfg.UpstreamModel,
 		"max_handlers", cfg.MaxHandlers,
+		"local_max_concurrency", cfg.LocalMaxConcurrency,
+		"worker_capacity", cfg.WorkerCapacity,
+		"local_queue_capacity", cfg.LocalQueueCapacity,
+		"local_max_queue_wait", cfg.LocalMaxQueueWait.String(),
 		"default_max_tokens", cfg.DefaultMaxTokens,
 		"max_output_tokens", cfg.MaxOutputTokens,
 		"request_timeout", cfg.RequestTimeout.String(),
@@ -218,11 +273,6 @@ func serveGateway(
 	}
 
 	if cfg.Remote != nil {
-		remoteLimiter, err := gateway.NewHandlerLimiter(cfg.Remote.MaxConcurrency)
-		if err != nil {
-			_ = ln.Close()
-			return fmt.Errorf("init remote pool limiter: %w", err)
-		}
 		routerCfg.RemotePool = &gateway.StaticPoolConfig{
 			ModelAlias:       cfg.Remote.ModelAlias,
 			UpstreamModel:    cfg.Remote.UpstreamModel,
@@ -231,13 +281,14 @@ func serveGateway(
 		}
 		routerCfg.RemoteRequestTimeout = cfg.Remote.RequestTimeout
 		routerCfg.RemoteClient = remoteClient
-		routerCfg.RemoteLimiter = remoteLimiter
 		// 仅记录脱敏后的远程池运行参数，严禁打印 cfg.Remote.APIKey。
 		logFields = append(logFields,
 			"remote_base_url", cfg.Remote.BaseURL,
 			"remote_model_alias", cfg.Remote.ModelAlias,
 			"remote_upstream_model", cfg.Remote.UpstreamModel,
 			"remote_max_concurrency", cfg.Remote.MaxConcurrency,
+			"remote_queue_capacity", cfg.Remote.QueueCapacity,
+			"remote_max_queue_wait", cfg.Remote.MaxQueueWait.String(),
 			"remote_request_timeout", cfg.Remote.RequestTimeout.String(),
 		)
 	}

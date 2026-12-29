@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Phase 1 · A1–A4 与 Phase 2 · B1–B3 已验收）
+## 当前状态（Phase 1 · A1–A4、Phase 2 · B1–B3 与 Phase 3 · C1 已验收）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab` 与 B3 已完成验收）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f` 与 C1 已完成验收）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -15,11 +15,12 @@
 - **流式推理与 SSE 背压（B1）**：Worker 新增与 Unary 共享 `Admission` 的 `GenerateStream` 与按 UTF-8 rune 切分的确定性 Mock 流式执行器；Gateway 复用同一 `grpc.ClientConn` 实现严格串行 SSE 状态机（`Init → Streaming → AwaitEOF`），支持 `stream=true`、`stream_options.include_usage`、工具调用分片、`optional usage` 保真、首帧前后错误分离、`SetWriteDeadline` fail-closed + 穿透 Gin 的 `FlushError` 传播与单事件大小硬限制。
 - **本地 Ollama 与远程 OpenAI 兼容后端接入（B2）**：Worker 支持经 `INFERGATE_WORKER_BACKEND=ollama` 切换为本地 Ollama HTTP 执行器（Unary JSON 与流式 NDJSON，支持可选 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`，不支持的工具能力准入前明确返回 400）；Gateway 支持静态配置可选远程 OpenAI 兼容模型池（独立有界并发、独立上游密钥、禁重定向、不依赖 Worker 在线），并与本地池共用同一套 B1 SSE 状态机与协议转换层。真实模型验收记录见 [docs/verification/B2.md](docs/verification/B2.md)。
 - **请求取消、截止时间传播与跨层资源回收（B3）**：补齐 `OpenAICompatStream.Recv` 与 `OllamaExecutor.GenerateStream` 在已缓存多帧、读取后取消窗口及上游提前干净 EOF 时的上下文优先错误收口（`B3-01`）；完成 `B3-T01`–`B3-T12` 专项离线、真实双进程 TCP（受控 Ollama/远程上游）及并发场景 A–D（执行器延迟退出保容、正常完成与取消竞争服务端终态唯一、连续取消恢复、共享连接隔离）验收，并留存真实 Ollama 首帧后取消与恢复复测记录（见 [docs/verification/B3.md](docs/verification/B3.md)）。
-- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Mock / Ollama / 远程兼容上游的 Unary 与 Streaming 文本及工具协议保真、池间隔离、Worker 离线时远程池可用、取消与超时回收及优雅停机端口释放。
+- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Mock / Ollama / 远程兼容上游的 Unary 与 Streaming 文本及工具协议保真、池间隔离、Worker 离线时远程池可用、队列背压与快速拒绝、取消与超时回收及优雅停机端口释放。
+- **Gateway 单层有界 FIFO 队列与容量原子预留（C1）**：新增仅依赖 Go 标准库的 `internal/scheduler` 包，实现每模型池单层有界 FIFO 队列、单临界区不可分割的 `local_reserved` 原子预留与锁内时间/取消复核（`C1-01`）、跨池共享实例无分配唤醒、排队取消/超时与停机唤醒；接入 `internal/gateway` 与 `cmd/gateway` 统一管理本地与远程池的 Unary/SSE 生命周期，且等待路径无阻塞日志回调（`C1-02`）。三层验收矩阵与证据归属见 [docs/verification/C1.md](docs/verification/C1.md)。
 
 ### 尚未实现（后续阶段）
 
-- `C1`–`C4`：Gateway 排队调度（单层有界队列、工作量预算、高低优先级老化与大规模并发压测）。
+- `C2`–`C4`：深度停机压力专项、工作量预算与高低优先级老化策略、并发负载回归。
 - `D1`–`D3`：GPU 显存保护（NVML）、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
 - `E1`–`F3`：对照实验与 Kubernetes 扩缩容（kind + Prometheus Adapter + Worker HPA）验收。
 
@@ -35,7 +36,7 @@ flowchart TD
     W --> O[Ollama]
 ```
 
-只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–B3（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 直连、并发保护与跨层取消回收，尚未启用 C 阶段排队调度），本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
+只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–C1（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 推理、单层有界 FIFO 队列与原子容量预留及跨层取消回收），本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
 
 ## 开发环境（WSL Debian + mise）
 
@@ -70,15 +71,16 @@ mise exec -- protoc-gen-go-grpc --version
 ├── docs/{ISSUES.md, InferGate-Handbook.md, ROADMAP.md, SPEC.md}
 ├── gen/inference/v1/{inference.pb.go, inference_grpc.pb.go}
 ├── internal/
-│   ├── backend/{mock.go, mock_test.go}         # 可取消确定性回显 Mock 执行器
-│   ├── config/{gateway.go, gateway_test.go, validate.go, worker.go, worker_test.go}
-│   ├── gateway/{dto.go, dto_test.go, early_reject_test.go, errors.go, errors_test.go, limiter.go, limiter_test.go, router.go, router_test.go, slow_body_test.go}
-│   ├── grpcserver/{server.go, server_test.go}  # Generate / GetStatus RPC 与结构化错误映射
-│   ├── httpserver/{server.go, server_test.go}  # 公共 HTTP /healthz 与优雅停机
-│   ├── worker/{admission.go, admission_test.go, executor.go} # 非阻塞并发准入与 Unary 接口
-│   └── workerclient/{client.go, client_test.go}# 可复用单实例 Worker gRPC Unary 客户端
+│   ├── backend/                                # Mock、Ollama HTTP 与远程 OpenAI 兼容 HTTP 执行器
+│   ├── config/                                 # Gateway 与 Worker 环境变量解析与启动校验
+│   ├── gateway/                                # Gin 路由、鉴权、入口限流、DTO、错误映射与串行 SSE 状态机
+│   ├── grpcserver/                             # Generate / GenerateStream / GetStatus RPC 与结构化错误映射
+│   ├── httpserver/                             # 公共 HTTP /healthz 与优雅停机
+│   ├── scheduler/                              # 每池单层有界 FIFO 队列、local_reserved 原子预留与跨池唤醒（C1）
+│   ├── worker/                                 # 非阻塞硬并发准入与执行器小接口
+│   └── workerclient/                           # 可复用单实例 Worker gRPC Unary/Stream 客户端
 ├── tests/
-│   ├── integration/{gateway_worker_test.go, race_disabled.go, race_enabled.go, startup_test.go, worker_grpc_test.go}
+│   ├── integration/                            # 真实双进程 TCP 集成测试（A1–C1）
 │   └── proto/inference_test.go
 ├── AGENTS.md
 ├── GEMINI.md
@@ -90,7 +92,7 @@ mise exec -- protoc-gen-go-grpc --version
 └── mise.toml
 ```
 
-## 环境变量配置（A1–A4）
+## 环境变量配置（A1–C1）
 
 仅支持通过环境变量覆盖内置默认值，不读取 `.env` 或 YAML，不支持热更新。显式空值、非法地址/端口、越界容量或非法时长均会在启动期直接报错并非零退出（仅报告出错字段，不打印完整配置或密钥）。详细校验规则以 [docs/SPEC.md](docs/SPEC.md) 第 1 节为准。
 
@@ -102,6 +104,10 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC） |
 | Gateway | `INFERGATE_GATEWAY_MODEL_ALIAS` | `mock-chat` | 对外暴露的静态模型别名 |
 | Gateway | `INFERGATE_GATEWAY_UPSTREAM_MODEL` | `mock` | 转发给 Worker 的实际模型名 |
+| Gateway | `INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY` | `4` | 本地池运行并发上限（范围 `[1, 2147483647]`，C1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_WORKER_CAPACITY` | `4` | Gateway 侧静态 Worker 实例容量上限（维护本地 `local_reserved`，不读取 Worker 环境变量，C1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_LOCAL_QUEUE_CAPACITY` | `16` | 本地池单层 FIFO 等待队列上限（范围 `[0, 65536]`；`0` 显式禁用排队，C1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_LOCAL_MAX_QUEUE_WAIT` | `2s` | 本地池最长排队时间（须 `> 0`，同时受总超时约束，C1 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_DEFAULT_MAX_TOKENS` | `512` | 省略 `max_tokens` 时的池默认输出上限（A4 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_MAX_OUTPUT_TOKENS` | `4096` | 显式 `max_tokens` 允许上限（`<= 2147483647`） |
 | Gateway | `INFERGATE_GATEWAY_REQUEST_TIMEOUT` | `10s` | 从 HTTP 入口计算的端到端请求总超时预算（须 `> 0`） |
@@ -111,7 +117,9 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway | `INFERGATE_GATEWAY_REMOTE_API_KEY` | 启用时必填 | 远程上游独立 Bearer 密钥（严禁复用或透传 Gateway 对外密钥） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_MODEL_ALIAS` | `remote-chat` | 远程池对外模型别名（严禁与本地池别名重复） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_UPSTREAM_MODEL` | 启用时必填 | 发往远程兼容 API 的实际模型名 |
-| Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_CONCURRENCY` | `8` | 远程池独立非阻塞有界并发上限（B2 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_CONCURRENCY` | `8` | 远程池运行并发上限（范围 `[1, 2147483647]`，B2/C1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_QUEUE_CAPACITY` | `16` | 远程池单层 FIFO 等待队列上限（范围 `[0, 65536]`；`0` 显式禁用排队，C1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_QUEUE_WAIT` | `2s` | 远程池最长排队时间（须 `> 0`，SPEC 初值 `2s`） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS` | `2048` | 远程池省略 `max_tokens` 时的默认输出上限（SPEC 初值） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_OUTPUT_TOKENS` | `4096` | 远程池显式 `max_tokens` 允许上限（B2 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT` | `14s` | 远程池端到端请求总超时预算（SPEC 初值） |
@@ -223,7 +231,7 @@ curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
 }
 ```
 
-常见状态码：`400`（参数/JSON 非法或非流式携带 `stream_options`）、`401`（鉴权失败）、`404`（未知模型别名）、`413`（请求体超过 `1 MiB`）、`429`（Gateway 入口 Handler 满载 `max_handlers_reached` 或 Worker 并发满载 `capacity_full`）、`500`（内部错误）、`502`（上游响应/流式协议畸形或异常中断）、`503`（Worker 离线或资源保护）、`504`（请求总超时）。流式响应提交 `HTTP 200` 后若上游出错，则输出 `data: {"error":{...}}` 并立即终止（不补发 `[DONE]`）。
+常见状态码：`400`（参数/JSON 非法或非流式携带 `stream_options`）、`401`（鉴权失败）、`404`（未知模型别名）、`413`（请求体超过 `1 MiB`）、`429`（入口 Handler 满载 `max_handlers_reached`、等待队列满 `queue_full`、禁用排队或 Worker 硬并发满载 `capacity_full`/`remote_capacity_full`）、`500`（内部错误）、`502`（上游响应/流式协议畸形或异常中断）、`503`（Worker 离线/无可用实例 `worker_unavailable`、资源保护或停机拒绝 `service_shutting_down`）、`504`（排队超时 `queue_timeout` 或请求总超时 `request_timeout`）。流式响应提交 `HTTP 200` 后若上游出错，则输出 `data: {"error":{...}}` 并立即终止（不补发 `[DONE]`）。
 
 ## Makefile 与测试命令
 
@@ -257,6 +265,7 @@ mise exec -- go test -count=10 ./tests/integration/...
 - [开发问题记录](docs/ISSUES.md)：收录待处理问题、根因分析与回归用例。
 - [B2 真实模型验收记录](docs/verification/B2.md)：记录真实本地 Ollama、远程 DeepSeek 与 Worker 离线故障隔离的脱敏单次验收样本。
 - [B3 取消传播专项验收记录](docs/verification/B3.md)：记录本地与远程请求取消、截止时间传播、跨层资源回收矩阵及真实 Ollama 首帧后取消复测样本。
+- [C1 调度器与队列验收记录](docs/verification/C1.md)：记录 Gateway 单层有界 FIFO 队列、原子 `local_reserved` 预留、跨池共享实例唤醒与三层背压恢复验收矩阵。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
 - [开发路线](docs/ROADMAP.md)：Phase 1–6 任务顺序与实时验收进度。

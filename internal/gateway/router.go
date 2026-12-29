@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"google.golang.org/grpc/status"
 )
 
@@ -61,12 +62,14 @@ type RouterConfig struct {
 	WorkerClient       UnaryWorkerClient
 	// StreamClient 可选；未单独注入时若 WorkerClient 同时实现了 StreamWorkerClient 则自动复用。
 	StreamClient StreamWorkerClient
-	// RemotePool 可选远程 OpenAI 兼容池配置；非 nil 时必须同时提供 RemoteClient 与 RemoteLimiter，
-	// 且 RemotePool.ModelAlias 不得与本地 Pool.ModelAlias 冲突。
+	// Scheduler 负责所有已注册模型池的单层有界 FIFO 排队、池并发上限与实例 local_reserved 原子预留。
+	// 由调用方（cmd/gateway）持有其完整生命周期并在停机时关闭；取代旧 B2 独立的 RemoteLimiter，杜绝双重容量控制。
+	Scheduler *scheduler.Scheduler
+	// RemotePool 可选远程 OpenAI 兼容池配置；非 nil 时必须同时提供 RemoteClient，
+	// 且 RemotePool.ModelAlias 必须在 Scheduler 中注册并不得与本地 Pool.ModelAlias 冲突。
 	RemotePool           *StaticPoolConfig
 	RemoteRequestTimeout time.Duration
 	RemoteClient         RemotePoolClient
-	RemoteLimiter        *HandlerLimiter
 	// Now 可选时钟注入（默认 time.Now），供单元测试以可控时钟确定性验证截止时间边界。
 	Now    func() time.Time
 	Logger *slog.Logger
@@ -106,6 +109,12 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	}
 	if cfg.WorkerClient == nil {
 		return nil, errors.New("gateway: worker client is required")
+	}
+	if cfg.Scheduler == nil {
+		return nil, errors.New("gateway: scheduler is required")
+	}
+	if _, ok := cfg.Scheduler.PoolSnapshot(cfg.Pool.ModelAlias); !ok {
+		return nil, fmt.Errorf("gateway: local pool %q is not registered in scheduler", cfg.Pool.ModelAlias)
 	}
 	if cfg.StreamClient == nil {
 		if sc, ok := cfg.WorkerClient.(StreamWorkerClient); ok {
@@ -147,8 +156,8 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		if cfg.RemoteClient == nil {
 			return nil, errors.New("gateway: remote client is required when remote pool is configured")
 		}
-		if cfg.RemoteLimiter == nil {
-			return nil, errors.New("gateway: remote limiter is required when remote pool is configured")
+		if _, ok := cfg.Scheduler.PoolSnapshot(cfg.RemotePool.ModelAlias); !ok {
+			return nil, fmt.Errorf("gateway: remote pool %q is not registered in scheduler", cfg.RemotePool.ModelAlias)
 		}
 		remoteTimeout := cfg.RemoteRequestTimeout
 		if remoteTimeout <= 0 {
@@ -202,7 +211,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	})
 
 	// /healthz 仅表示进程存活（与 A1 契约一致），不校验 Bearer，也不消耗业务入口 Handler 名额。
-	// B2 暂不提供 /readyz，避免在调度器尚未实现时伪造业务就绪状态。
+	// C1 暂不提供 /readyz（D1 实现动态实例健康就绪检查后再接入）。
 	engine.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "ok",
@@ -438,21 +447,37 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 			return
 		}
 
-		// 阶段 4（远程池直连 HTTP 分支）：完全独立于 Worker 健康状态与 Worker Admission，
-		// 由远程池自有 RemoteLimiter 实施非阻塞有界并发保护，流式与非流式复用统一转换与 SSE 状态机。
-		if parsed.Pool.Kind == PoolKindRemote {
-			releaseRemote, ok := cfg.RemoteLimiter.TryAcquire()
-			if !ok {
-				cfg.Logger.Warn("gateway remote pool concurrency limit reached",
+		// 阶段 3.5：向对应模型池调度器提交单层有界 FIFO 排队与原子容量预留申请。
+		// 仅在取得 Lease 后才允许执行后端 RPC 或远程 HTTP；排队期间绝不提交 HTTP 200，
+		// 且端到端总截止时间 effectiveDeadline 始终从入口锚定，不在出队派发时重置。
+		// 排队等待路径不执行同步入队日志回调，避免慢日志阻塞 Lease 接收或取消归还。
+		lease, schedErr := cfg.Scheduler.Submit(rpcCtx, parsed.Pool.ModelAlias, effectiveDeadline)
+		if schedErr != nil {
+			mappedErr, clientCanceled := MapSchedulerError(parsed.Pool.Kind, reqCtx, rpcCtx, schedErr)
+			if clientCanceled {
+				cfg.Logger.Info("gateway request cancelled while queued",
 					"request_id", reqID,
 					"model_alias", parsed.Pool.ModelAlias,
+					"outcome", "cancelled",
 				)
-				writeAPIError(c, *newRemoteCapacityFullError())
 				return
 			}
-			// 唯一释放路径：覆盖整个远程 Unary 或 SSE 流式生命周期直到函数返回。
-			defer releaseRemote()
+			cfg.Logger.Warn("gateway scheduler rejected request",
+				"request_id", reqID,
+				"model_alias", parsed.Pool.ModelAlias,
+				"http_status", mappedErr.Status,
+				"error_code", mappedErr.Code,
+			)
+			writeAPIError(c, mappedErr)
+			return
+		}
+		// 唯一预留释放路径：覆盖整个本地 Unary/SSE 或远程 Unary/SSE 执行生命周期，
+		// 绝不在建流成功或收到首帧时提前释放，确保执行结束后立即归还池与实例 local_reserved 并唤醒队首。
+		defer lease.Release()
 
+		// 阶段 4（远程池直连 HTTP 分支）：完全独立于 Worker 健康状态与 Worker Admission，
+		// 流式与非流式复用统一调度预留、DTO 转换与 SSE 状态机。
+		if parsed.Pool.Kind == PoolKindRemote {
 			if parsed.Stream {
 				openRemote := func(ctx context.Context) (GenerateChunkStream, error) {
 					return cfg.RemoteClient.GenerateStream(ctx, parsed.Generate, parsed.IncludeUsage)
