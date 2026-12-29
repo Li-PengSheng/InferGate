@@ -20,6 +20,7 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/backend"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -124,12 +125,12 @@ func startRealTCPDualPoolGateway(
 	remoteTimeout time.Duration,
 	workerStub *stubStreamWorkerClient,
 	remoteClient RemotePoolClient,
-) (addr string, entryLim *HandlerLimiter, remoteLim *HandlerLimiter) {
+) (addr string, entryLim *HandlerLimiter, sched *scheduler.Scheduler) {
 	t.Helper()
-	addr, entryLim, remoteLim, _, _ = startObservedRealTCPDualPoolGateway(
+	addr, entryLim, sched, _, _ = startObservedRealTCPDualPoolGateway(
 		t, maxHandlers, remoteMaxConcurrency, localTimeout, remoteTimeout, workerStub, remoteClient,
 	)
-	return addr, entryLim, remoteLim
+	return addr, entryLim, sched
 }
 
 func startObservedRealTCPDualPoolGateway(
@@ -140,17 +141,14 @@ func startObservedRealTCPDualPoolGateway(
 	remoteTimeout time.Duration,
 	workerStub *stubStreamWorkerClient,
 	remoteClient RemotePoolClient,
-) (addr string, entryLim *HandlerLimiter, remoteLim *HandlerLimiter, logCap *capturingSlogHandler, setCapture func(*serverWriteCapture)) {
+) (addr string, entryLim *HandlerLimiter, sched *scheduler.Scheduler, logCap *capturingSlogHandler, setCapture func(*serverWriteCapture)) {
 	t.Helper()
 	var err error
 	entryLim, err = NewHandlerLimiter(maxHandlers)
 	if err != nil {
 		t.Fatalf("NewHandlerLimiter(entry): %v", err)
 	}
-	remoteLim, err = NewHandlerLimiter(remoteMaxConcurrency)
-	if err != nil {
-		t.Fatalf("NewHandlerLimiter(remote): %v", err)
-	}
+	sched = newTestDualPoolScheduler(t, maxHandlers, remoteMaxConcurrency, 0)
 	logCap = &capturingSlogHandler{}
 	router, err := NewRouter(RouterConfig{
 		ServiceName:        "gateway",
@@ -160,6 +158,7 @@ func startObservedRealTCPDualPoolGateway(
 		StreamWriteTimeout: 2 * time.Second,
 		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
 		Limiter:            entryLim,
+		Scheduler:          sched,
 		WorkerClient:       workerStub,
 		StreamClient:       workerStub,
 		RemotePool: &StaticPoolConfig{
@@ -170,7 +169,6 @@ func startObservedRealTCPDualPoolGateway(
 		},
 		RemoteRequestTimeout: remoteTimeout,
 		RemoteClient:         remoteClient,
-		RemoteLimiter:        remoteLim,
 		Logger:               slog.New(logCap),
 	})
 	if err != nil {
@@ -222,7 +220,7 @@ func startObservedRealTCPDualPoolGateway(
 			t.Errorf("httpserver.Serve did not exit during cleanup")
 		}
 	})
-	return addr, entryLim, remoteLim, logCap, setCapture
+	return addr, entryLim, sched, logCap, setCapture
 }
 
 func offlineWorkerStub() *stubStreamWorkerClient {
@@ -322,7 +320,7 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 				}
 				defer rc.Close()
 
-				addr, entryLim, remoteLim := startRealTCPDualPoolGateway(
+				addr, entryLim, sched := startRealTCPDualPoolGateway(
 					t, 1, 1, 10*time.Second, 10*time.Second,
 					offlineWorkerStub(),
 					gatewayRemoteClientAdapter{OpenAICompatClient: rc},
@@ -360,8 +358,9 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 						t.Fatalf("first SSE line = (%q, %v), want first-remote", line, err)
 					}
 					waitGatewayChan(t, "remote-stream-post-entered", entered, 3*time.Second)
-					if entryLim.Active() != 1 || remoteLim.Active() != 1 {
-						t.Fatalf("limiters while streaming = (entry=%d, remote=%d), want (1, 1)", entryLim.Active(), remoteLim.Active())
+					snap, _ := sched.PoolSnapshot("remote-chat")
+					if entryLim.Active() != 1 || snap.Running != 1 {
+						t.Fatalf("capacity while streaming = (entry=%d, remote=%d), want (1, 1)", entryLim.Active(), snap.Running)
 					}
 					cancelReq()
 					_ = resp.Body.Close()
@@ -379,8 +378,9 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 					}()
 
 					waitGatewaySignalOrResult(t, "remote-blocked-entered", entered, errCh, 3*time.Second)
-					if entryLim.Active() != 1 || remoteLim.Active() != 1 {
-						t.Fatalf("limiters while blocked = (entry=%d, remote=%d), want (1, 1)", entryLim.Active(), remoteLim.Active())
+					snap, _ := sched.PoolSnapshot("remote-chat")
+					if entryLim.Active() != 1 || snap.Running != 1 {
+						t.Fatalf("capacity while blocked = (entry=%d, remote=%d), want (1, 1)", entryLim.Active(), snap.Running)
 					}
 
 					cancelReq()
@@ -392,7 +392,7 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 				waitGatewayChan(t, "remote-upstream-canceled", canceled, 3*time.Second)
 				waitGatewayChan(t, "remote-upstream-exited", exited, 3*time.Second)
 				waitForLimiterActive(t, entryLim, 0, 3*time.Second)
-				waitForLimiterActive(t, remoteLim, 0, 3*time.Second)
+				waitPoolZero(t, sched, "remote-chat", 3*time.Second)
 			})
 		}
 	})
@@ -446,7 +446,7 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 				}
 				defer rc.Close()
 
-				addr, entryLim, remoteLim := startRealTCPDualPoolGateway(
+				addr, entryLim, sched := startRealTCPDualPoolGateway(
 					t, 1, 1, 10*time.Second, 200*time.Millisecond,
 					offlineWorkerStub(),
 					gatewayRemoteClientAdapter{OpenAICompatClient: rc},
@@ -506,7 +506,7 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 				waitGatewayChan(t, "remote-timeout-upstream-canceled", canceled, 3*time.Second)
 				waitGatewayChan(t, "remote-timeout-upstream-exited", exited, 3*time.Second)
 				waitForLimiterActive(t, entryLim, 0, 3*time.Second)
-				waitForLimiterActive(t, remoteLim, 0, 3*time.Second)
+				waitPoolZero(t, sched, "remote-chat", 3*time.Second)
 			})
 		}
 	})
@@ -590,7 +590,7 @@ func TestB3GatewayCancelVsNormalCompletionRace(t *testing.T) {
 	}
 	defer rc.Close()
 
-	addr, entryLim, remoteLim, logCap, setCapture := startObservedRealTCPDualPoolGateway(
+	addr, entryLim, sched, logCap, setCapture := startObservedRealTCPDualPoolGateway(
 		t, 1, 1, 5*time.Second, 5*time.Second,
 		workerStub,
 		gatewayRemoteClientAdapter{OpenAICompatClient: rc},
@@ -675,7 +675,7 @@ func TestB3GatewayCancelVsNormalCompletionRace(t *testing.T) {
 				// 必须等待服务端 Handler 实际返回后再读取服务端写出字节与日志，消除观测竞态。
 				waitGatewayChan(t, model+"-"+mode+"-server-done", srvCap.done, 3*time.Second)
 				waitForLimiterActive(t, entryLim, 0, 3*time.Second)
-				waitForLimiterActive(t, remoteLim, 0, 3*time.Second)
+				waitPoolZero(t, sched, model, 3*time.Second)
 				attemptedBody, flushedBody = srvCap.snapshot()
 				return clientBody, attemptedBody, flushedBody, logCap.snapshot()
 			}
@@ -872,7 +872,7 @@ func TestB3GatewayRepeatedCancelAndSharedConnectionIsolation(t *testing.T) {
 	}
 	defer rc.Close()
 
-	addr, entryLim, remoteLim := startRealTCPDualPoolGateway(
+	addr, entryLim, sched := startRealTCPDualPoolGateway(
 		t, 2, 2, 10*time.Second, 10*time.Second,
 		workerStub,
 		gatewayRemoteClientAdapter{OpenAICompatClient: rc},
@@ -917,8 +917,9 @@ func TestB3GatewayRepeatedCancelAndSharedConnectionIsolation(t *testing.T) {
 
 		waitGatewaySignalOrResult(t, "iso-a-entered", a.entered, errACh, 3*time.Second)
 		waitGatewaySignalOrResult(t, "iso-b-entered", b.entered, statusBCh, 3*time.Second)
-		if entryLim.Active() != 2 || remoteLim.Active() != 2 {
-			t.Fatalf("active during sibling run = (entry=%d, remote=%d), want (2, 2)", entryLim.Active(), remoteLim.Active())
+		snap, _ := sched.PoolSnapshot("remote-chat")
+		if entryLim.Active() != 2 || snap.Running != 2 {
+			t.Fatalf("active during sibling run = (entry=%d, remote=%d), want (2, 2)", entryLim.Active(), snap.Running)
 		}
 
 		cancelA()
@@ -927,14 +928,14 @@ func TestB3GatewayRepeatedCancelAndSharedConnectionIsolation(t *testing.T) {
 		}
 		waitGatewayChan(t, "iso-a-upstream-canceled", a.canceled, 3*time.Second)
 		waitForLimiterActive(t, entryLim, 1, 3*time.Second)
-		waitForLimiterActive(t, remoteLim, 1, 3*time.Second)
+		waitPoolRunning(t, sched, "remote-chat", 1, 3*time.Second)
 
 		b.relOnce.Do(func() { close(b.release) })
 		if code := waitGatewayChan(t, "iso-b-status", statusBCh, 3*time.Second); code != http.StatusOK {
 			t.Fatalf("sibling req B status = %d, want 200", code)
 		}
 		waitForLimiterActive(t, entryLim, 0, 3*time.Second)
-		waitForLimiterActive(t, remoteLim, 0, 3*time.Second)
+		waitPoolZero(t, sched, "remote-chat", 3*time.Second)
 	})
 
 	// 场景 C（B3-T12）：连续 8 轮交替取消本地/远程 Unary 与 Stream，每轮归零后恢复正常请求。
@@ -985,7 +986,8 @@ func TestB3GatewayRepeatedCancelAndSharedConnectionIsolation(t *testing.T) {
 				e.relOnce.Do(func() { close(e.release) })
 
 				waitForLimiterActive(t, entryLim, 0, 3*time.Second)
-				waitForLimiterActive(t, remoteLim, 0, 3*time.Second)
+				waitPoolZero(t, sched, "mock-chat", 3*time.Second)
+				waitPoolZero(t, sched, "remote-chat", 3*time.Second)
 			}()
 		}
 
@@ -1012,6 +1014,7 @@ func TestB3GatewayRepeatedCancelAndSharedConnectionIsolation(t *testing.T) {
 			}
 		}
 		waitForLimiterActive(t, entryLim, 0, 3*time.Second)
-		waitForLimiterActive(t, remoteLim, 0, 3*time.Second)
+		waitPoolZero(t, sched, "mock-chat", 3*time.Second)
+		waitPoolZero(t, sched, "remote-chat", 3*time.Second)
 	})
 }

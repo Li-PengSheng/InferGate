@@ -29,6 +29,7 @@ func startRealHTTPGateway(t *testing.T, maxHandlers int, timeout time.Duration, 
 		RequestTimeout: timeout,
 		Limiter:        limiter,
 		WorkerClient:   client,
+		Scheduler:      newTestLocalScheduler(t, maxHandlers),
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {

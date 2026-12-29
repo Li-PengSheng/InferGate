@@ -91,6 +91,7 @@ func newStreamTestRouter(
 		Limiter:            limiter,
 		WorkerClient:       client,
 		StreamClient:       client,
+		Scheduler:          newTestLocalScheduler(t, maxHandlers),
 		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -762,6 +763,7 @@ func TestStreamFlushErrorPropagatesThroughGinWrapper(t *testing.T) {
 				Limiter:            limiter,
 				WorkerClient:       client,
 				StreamClient:       client,
+				Scheduler:          newTestLocalScheduler(t, 2),
 				Logger:             slog.New(slog.NewJSONHandler(&logBuf, nil)),
 			})
 			if err != nil {
@@ -909,6 +911,7 @@ func TestStreamPreWriteDeadlineExhaustionErrorBoundaries(t *testing.T) {
 			Limiter:            lim,
 			WorkerClient:       client,
 			StreamClient:       client,
+			Scheduler:          newTestLocalScheduler(t, 2),
 			Now:                clock.Now,
 			Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 		})

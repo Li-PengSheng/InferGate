@@ -15,6 +15,7 @@ import (
 	"time"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -46,6 +47,94 @@ func (s *stubWorkerClient) Generate(ctx context.Context, req *inferencev1.Genera
 	}, nil
 }
 
+func newTestLocalScheduler(t *testing.T, capacity int) *scheduler.Scheduler {
+	t.Helper()
+	if capacity <= 0 {
+		capacity = 64
+	}
+	sched, err := scheduler.New(scheduler.Config{
+		Instances: []scheduler.InstanceConfig{{ID: "test-worker-1", Capacity: capacity}},
+		Pools: []scheduler.PoolConfig{{
+			Name:          "mock-chat",
+			Capacity:      capacity,
+			QueueCapacity: 0,
+			InstanceIDs:   []string{"test-worker-1"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("scheduler.New: %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+	return sched
+}
+
+func newTestDualPoolScheduler(t *testing.T, localCap, remoteCap, remoteQueueCap int) *scheduler.Scheduler {
+	t.Helper()
+	if localCap <= 0 {
+		localCap = 64
+	}
+	if remoteCap <= 0 {
+		remoteCap = 64
+	}
+	remoteWait := time.Duration(0)
+	if remoteQueueCap > 0 {
+		remoteWait = 2 * time.Second
+	}
+	sched, err := scheduler.New(scheduler.Config{
+		Instances: []scheduler.InstanceConfig{{ID: "test-worker-1", Capacity: localCap}},
+		Pools: []scheduler.PoolConfig{
+			{
+				Name:          "mock-chat",
+				Capacity:      localCap,
+				QueueCapacity: 0,
+				InstanceIDs:   []string{"test-worker-1"},
+			},
+			{
+				Name:          "remote-chat",
+				Capacity:      remoteCap,
+				QueueCapacity: remoteQueueCap,
+				MaxQueueWait:  remoteWait,
+				Direct:        true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("scheduler.New(dual): %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+	return sched
+}
+
+func waitPoolZero(t *testing.T, sched *scheduler.Scheduler, pool string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		snap, ok := sched.PoolSnapshot(pool)
+		if ok && snap.Running == 0 && snap.Queued == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scheduler pool %q did not drain to 0 within %v: %+v", pool, timeout, snap)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitPoolRunning(t *testing.T, sched *scheduler.Scheduler, pool string, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		snap, ok := sched.PoolSnapshot(pool)
+		if ok && snap.Running == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scheduler pool %q Running = %d, want %d within %v", pool, snap.Running, want, timeout)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func newTestRouter(t *testing.T, maxHandlers int, timeout time.Duration, client UnaryWorkerClient) (http.Handler, *HandlerLimiter, *bytes.Buffer) {
 	t.Helper()
 	var logBuf bytes.Buffer
@@ -54,6 +143,7 @@ func newTestRouter(t *testing.T, maxHandlers int, timeout time.Duration, client 
 	if err != nil {
 		t.Fatalf("NewHandlerLimiter: %v", err)
 	}
+	sched := newTestLocalScheduler(t, maxHandlers)
 	router, err := NewRouter(RouterConfig{
 		ServiceName:    "gateway",
 		APIKey:         testRouterAPIKey,
@@ -61,6 +151,7 @@ func newTestRouter(t *testing.T, maxHandlers int, timeout time.Duration, client 
 		RequestTimeout: timeout,
 		Limiter:        limiter,
 		WorkerClient:   client,
+		Scheduler:      sched,
 		Logger:         logger,
 	})
 	if err != nil {

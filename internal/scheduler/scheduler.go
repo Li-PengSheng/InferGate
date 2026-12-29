@@ -75,6 +75,9 @@ type Config struct {
 	Pools     []PoolConfig
 	// Now 为可选时钟注入（默认 time.Now），便于测试可控时间边界。
 	Now func() time.Time
+	// OnEnqueue 为可选脱敏观测回调：任务实际进入等待队列时在锁外触发，参数为池名与当前排队深度。
+	// 回调必须轻量且不可阻塞调度循环（如仅记录结构化日志或原子计数）。
+	OnEnqueue func(pool string, queueDepth int)
 }
 
 // PoolSnapshot 描述单个模型池某一时刻的一致容量快照（仅供包级测试与观测使用）。
@@ -200,6 +203,7 @@ type Scheduler struct {
 	instances map[string]*instanceAccount
 	pools     map[string]*poolState
 	now       func() time.Time
+	onEnqueue func(pool string, queueDepth int)
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -220,6 +224,7 @@ func New(cfg Config) (*Scheduler, error) {
 		instances: make(map[string]*instanceAccount, len(cfg.Instances)),
 		pools:     make(map[string]*poolState, len(cfg.Pools)),
 		now:       nowFn,
+		onEnqueue: cfg.OnEnqueue,
 	}
 
 	for _, ic := range cfg.Instances {
@@ -677,6 +682,9 @@ func (p *poolState) handleSubmit(cmd *waiter, now time.Time) {
 
 	p.waiters = append(p.waiters, cmd)
 	p.setQueued(len(p.waiters))
+	if p.sched.onEnqueue != nil {
+		p.sched.onEnqueue(p.name, len(p.waiters))
+	}
 }
 
 // evictInactive 清理队列中所有已取消、已放弃或已超过等待截止时间的任务，及时归还队列容量。
