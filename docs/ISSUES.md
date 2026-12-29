@@ -8,6 +8,16 @@
 
 ## B1 · 流式推理与 SSE 背压
 
+### B1-06 · P1 · 首帧前 SetWriteDeadline 返回普通错误导致 Gin 默认提交空 HTTP 200
+
+**状态**　已在真实 Gin Engine 包装单测中实际复现并修复（`7e0e3c6`），待 GPT 复审。
+
+**触发与复现**　在 `8feae8f` 上不修改生产代码，运行 `TestStreamSetWriteDeadlineFailureFailsClosed`（补充状态码断言后）及 `TestStreamPreCommitSetWriteDeadlineErrorNeverReturns200`（覆盖 HTTP/1.1 首帧 delta、零 delta 仅 `final+EOF` 与 HTTP/2 三种场景，底层 Writer 可记录 `WriteHeader` 且 `SetWriteDeadline` 返回非 `http.ErrNotSupported` 普通错误）：4 组首帧前用例均实测提交 `status = 200` 空正文响应。
+
+**根因**　Gin v1.13.0 `handleHTTPRequest`（`gin.go:825`）在业务 Handler 返回后会执行 `c.writermem.WriteHeaderNow()`，而 `responseWriter.reset` 将默认状态初始化为 `http.StatusOK`（200）。旧实现 [writeFrameWithDeadline](../internal/gateway/stream.go) 与 `handleWriteError` 仅对 `http.ErrNotSupported` 走 `failStream` 返回 500，对 `SetWriteDeadline` 返回的普通错误仅取消 RPC 并直接返回，未在首帧前设置非成功状态码，导致 Gin 补交空 HTTP 200。
+
+**修复与回归**　`7e0e3c6` 在 [stream.go](../internal/gateway/stream.go) 引入 `writeDeadlineError` 区分 `SetWriteDeadline` 普通错误与能力不支持、预算耗尽、客户端取消及实际 `Write/Flush` 失败：首帧前发生时取消上游 RPC、对 HTTP/1.x 设置 `Connection: close`（HTTP/2 遵守 RFC 9113 不设 `Connection` 头）并调用 `c.AbortWithStatus(http.StatusInternalServerError)` 仅提交明确 `500` 状态头而不写正文（既杜绝空 200，又避免在失去写截止时间保护时为补写 JSON 正文产生无界阻塞写）；首帧已提交后仍保持既有中止逻辑（不改状态、不补错误帧、不发 `[DONE]`）。回归用例见 [stream_test.go](../internal/gateway/stream_test.go) 的 `TestStreamPreCommitSetWriteDeadlineErrorNeverReturns200` 与 `TestStreamSetWriteDeadlineFailureFailsClosed`。
+
 ### B1-05 · P2 · Worker GenerateStream emit 缺少载荷完整性防线且未防御执行器吞错
 
 **状态**　已在单测中实际复现并修复（`a26ad02`），待 GPT 复审。
