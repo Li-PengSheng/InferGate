@@ -217,24 +217,33 @@ func (s *InferenceServer) GenerateStream(req *inferencev1.GenerateRequest, strea
 
 	var (
 		sendErr   error
+		emitErr   error
 		finalSent bool
 	)
 	emit := func(chunk *inferencev1.GenerateChunk) error {
+		// 一旦前面已出现取消、协议非法或 Send 失败，后续误调用 emit 立即复用首个错误并拒绝继续 Send，
+		// 防止不合作执行器忽略错误后继续向已失效流塞入帧。
+		if emitErr != nil {
+			return emitErr
+		}
 		if err := execCtx.Err(); err != nil {
+			emitErr = err
 			return err
 		}
-		if chunk == nil {
-			return errors.New("stream executor emitted nil chunk")
-		}
-		if finalSent {
-			return errors.New("stream executor emitted chunk after final")
-		}
-		if _, isFinal := chunk.Payload.(*inferencev1.GenerateChunk_Final); isFinal {
-			finalSent = true
+		isFinal, valErr := validateWorkerStreamChunk(chunk, finalSent)
+		if valErr != nil {
+			emitErr = valErr
+			return valErr
 		}
 		if err := stream.Send(chunk); err != nil {
 			sendErr = err
+			emitErr = err
 			return err
+		}
+		// 仅在 stream.Send 实际成功后才标记 finalSent：
+		// 若 final 帧发送失败且执行器吞掉 emit 错误返回 nil，仍能通过 emitErr / !finalSent 拒绝伪成功。
+		if isFinal {
+			finalSent = true
 		}
 		return nil
 	}
@@ -242,10 +251,48 @@ func (s *InferenceServer) GenerateStream(req *inferencev1.GenerateRequest, strea
 	if err := streamExec.GenerateStream(execCtx, req, emit); err != nil {
 		return s.mapStreamError(ctx, sendErr, err)
 	}
+	// 防御执行器吞掉 emit 返回的校验/取消/Send 错误而返回 nil，避免向 Gateway 发出正常 EOF 掩盖故障。
+	if emitErr != nil {
+		return s.mapStreamError(ctx, sendErr, emitErr)
+	}
 	if !finalSent {
 		return status.Error(codes.Internal, "stream executor completed without final chunk")
 	}
 	return nil
+}
+
+// validateWorkerStreamChunk 对执行器经 emit 输出的单个 GenerateChunk 做最小必要协议防线校验。
+//
+// 职责边界：
+//   - 在调用 stream.Send 前拦截 nil 载荷、nil delta/final、空白 finish_reason 及 final 后的多余帧；
+//   - 与 Gateway 侧独立的 SSE 状态机校验互为纵深防御，不替代 Gateway 的协议校验。
+func validateWorkerStreamChunk(chunk *inferencev1.GenerateChunk, finalSent bool) (bool, error) {
+	if chunk == nil {
+		return false, errors.New("stream executor emitted nil chunk")
+	}
+	if finalSent {
+		return false, errors.New("stream executor emitted chunk after final")
+	}
+	if chunk.Payload == nil {
+		return false, errors.New("stream executor emitted chunk with nil payload")
+	}
+	switch p := chunk.Payload.(type) {
+	case *inferencev1.GenerateChunk_Delta:
+		if p.Delta == nil {
+			return false, errors.New("stream executor emitted nil delta chunk")
+		}
+		return false, nil
+	case *inferencev1.GenerateChunk_Final:
+		if p.Final == nil {
+			return false, errors.New("stream executor emitted nil final chunk")
+		}
+		if strings.TrimSpace(p.Final.GetFinishReason()) == "" {
+			return false, errors.New("stream executor emitted final chunk with empty finish_reason")
+		}
+		return true, nil
+	default:
+		return false, errors.New("stream executor emitted unknown chunk payload")
+	}
 }
 
 // mapStreamError 将流式执行或 Send 错误映射为脱敏的结构化 gRPC Status。

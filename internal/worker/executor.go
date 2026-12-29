@@ -30,8 +30,10 @@ type UnaryExecutor interface {
 // StreamEmitter 是流式执行器向传输层同步推送单个 GenerateChunk 的回调。
 //
 // 串行与失败约定：
-//   - gRPC 服务端在回调内同步执行 stream.Send，不在执行器与网络发送之间引入无界缓冲或额外 goroutine；
-//   - 若回调返回非 nil 错误（如客户端断开导致 Send 失败或上下文取消），执行器必须立即停止后续生成并返回错误。
+//   - gRPC 服务端在回调内同步校验基本帧契约（非 nil 载荷、非空白 finish_reason、final 后不再发帧）并执行 stream.Send，
+//     不在执行器与网络发送之间引入无界缓冲或额外 goroutine；
+//   - 若回调返回非 nil 错误（如协议违规、客户端断开导致 Send 失败或上下文取消），执行器必须立即停止后续生成并返回错误；
+//   - 作为防御底线，即便执行器错误地忽略 emit 返回的错误仍返回 nil，gRPC 服务端也会保留首个 emit 错误并拒绝以正常 EOF 结束流。
 type StreamEmitter func(chunk *inferencev1.GenerateChunk) error
 
 // StreamExecutor 定义 Worker 侧最小流式推理执行器接口，与 UnaryExecutor 解耦。

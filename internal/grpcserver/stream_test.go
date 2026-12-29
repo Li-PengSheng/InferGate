@@ -561,3 +561,120 @@ func TestGenerateStreamExecutorMissingFinalReturnsInternal(t *testing.T) {
 		t.Fatalf("GetStatus = (%+v, %v), want active=0", statusResp, err)
 	}
 }
+
+func TestGenerateStreamEmitProtocolGuardsAndSwallowedError(t *testing.T) {
+	// 触发条件：执行器发送非法结构帧（nil payload/nil delta/nil final/空 finish_reason/final 后继续发帧），
+	// 或在 emit 返回协议/Send 错误后故意忽略错误并返回 nil。
+	// 可观察结果：Worker 端 emit 立即拒绝并阻断发送，即使执行器吞错返回 nil，GenerateStream 仍返回错误且名额归零。
+	invalidChunks := []struct {
+		name  string
+		chunk *inferencev1.GenerateChunk
+	}{
+		{name: "nil payload", chunk: &inferencev1.GenerateChunk{}},
+		{name: "nil delta", chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: nil}}},
+		{name: "nil final", chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: nil}}},
+		{name: "空白 finish_reason", chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "  "}}}},
+	}
+
+	for _, tc := range invalidChunks {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &controllableDualExecutor{
+				streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+					if err := emit(tc.chunk); err != nil {
+						return err
+					}
+					return nil
+				},
+			}
+			env := startTestGRPCServer(t, 1, "worker-emit-guard", exec)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			st, err := env.client.GenerateStream(ctx, validGenerateRequest("guard"))
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			_, err = st.Recv()
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("Recv code = %v (err=%v), want Internal", status.Code(err), err)
+			}
+			statusResp, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+			if err != nil || statusResp.ActiveRequests != 0 {
+				t.Fatalf("GetStatus = (%+v, %v), want active=0", statusResp, err)
+			}
+		})
+	}
+
+	t.Run("final 后继续发帧且执行器吞掉 emit 错误返回 nil -> 仍报 Internal", func(t *testing.T) {
+		var secondEmitErr error
+		exec := &controllableDualExecutor{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+				if err := emit(&inferencev1.GenerateChunk{
+					Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+				}); err != nil {
+					return err
+				}
+				// 故意忽略 emit 返回的协议错误，模拟有缺陷的执行器吞错返回 nil。
+				secondEmitErr = emit(&inferencev1.GenerateChunk{
+					Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("illegal-after-final")}},
+				})
+				return nil
+			},
+		}
+		env := startTestGRPCServer(t, 1, "worker-swallow-proto", exec)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		st, err := env.client.GenerateStream(ctx, validGenerateRequest("swallow-proto"))
+		if err != nil {
+			t.Fatalf("GenerateStream: %v", err)
+		}
+		// 首帧 final 被发出后，后续 Recv 必须观察到 Internal 而非 io.EOF。
+		if _, err := st.Recv(); err != nil {
+			t.Fatalf("first Recv: %v", err)
+		}
+		_, err = st.Recv()
+		if secondEmitErr == nil {
+			t.Fatal("second emit after final should have returned error")
+		}
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("Recv after swallowed emit error code = %v (err=%v), want Internal", status.Code(err), err)
+		}
+		statusResp, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+		if err != nil || statusResp.ActiveRequests != 0 {
+			t.Fatalf("GetStatus = (%+v, %v), want active=0", statusResp, err)
+		}
+	})
+
+	t.Run("Send 在 final 失败且执行器吞错返回 nil -> GenerateStream 仍返回错误且释放名额", func(t *testing.T) {
+		adm, err := worker.NewAdmission(1)
+		if err != nil {
+			t.Fatalf("NewAdmission: %v", err)
+		}
+		exec := &controllableDualExecutor{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+				_ = emit(&inferencev1.GenerateChunk{
+					Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+				})
+				return nil // 故意吞掉 Send 错误
+			},
+		}
+		srv, err := NewInferenceServer("worker-swallow-send", adm, exec)
+		if err != nil {
+			t.Fatalf("NewInferenceServer: %v", err)
+		}
+
+		fakeStream := &failingSendServerStream{
+			ctx:       context.Background(),
+			failAfter: 1,
+			failErr:   errors.New("broken pipe on final"),
+		}
+		err = srv.GenerateStream(validGenerateRequest("swallow-send"), fakeStream)
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("GenerateStream err code = %v (err=%v), want Unavailable", status.Code(err), err)
+		}
+		if snap := adm.Snapshot(); snap.ActiveRequests != 0 {
+			t.Fatalf("ActiveRequests = %d, want 0", snap.ActiveRequests)
+		}
+	})
+}
