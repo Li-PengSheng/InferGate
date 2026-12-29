@@ -45,6 +45,24 @@ var (
 	errWriteDeadlineUnsupported = errors.New("streaming response writer does not support write deadline")
 )
 
+// writeDeadlineError 包装 SetWriteDeadline 返回的非 http.ErrNotSupported 错误（如底层连接异常或中间层拒绝设置）。
+// 与能力不支持（errWriteDeadlineUnsupported）及实际 Write/Flush 失败区分：
+//   - 首帧前发生时不能直接返回（否则 Gin handleHTTPRequest 会执行默认 WriteHeaderNow() 提交空 HTTP 200），
+//     也不能在失去写截止时间保护时强行写 JSON 正文引发无界阻塞；
+//     应仅提交明确 500 状态头（HTTP/1.x 附 Connection: close）且不写正文。
+//   - 首帧已提交后发生时立即取消上游 RPC 并中止流，不补写错误帧，不发 [DONE]。
+type writeDeadlineError struct {
+	err error
+}
+
+func (e *writeDeadlineError) Error() string {
+	return fmt.Sprintf("set sse write deadline: %v", e.err)
+}
+
+func (e *writeDeadlineError) Unwrap() error {
+	return e.err
+}
+
 // GenerateChunkStream 抽象单次 Worker GenerateStream 服务端流的顺序读取句柄。
 // 与具体 grpc.ServerStreamingClient 解耦，使单元测试可构造任意协议异常帧序列；
 // 流的取消与底层 HTTP/2 资源释放由创建该流时传入的 rpcCtx cancel 函数负责。
@@ -197,7 +215,7 @@ func (w *sseStreamWriter) writeFrameWithDeadline(frame []byte, writeDeadline tim
 		if errors.Is(err, http.ErrNotSupported) {
 			return errWriteDeadlineUnsupported
 		}
-		return err
+		return &writeDeadlineError{err: err}
 	}
 	w.writeDeadlineSet = true
 
@@ -365,11 +383,13 @@ func serveStreamCompletion(
 		}
 	}
 
-	// handleWriteError 统一区分四类写路径失败：
+	// handleWriteError 统一区分五类写路径失败：
 	//  1. 写入前总预算耗尽（errStreamBudgetExhausted）-> 走 failStream 返回 504 JSON 或有界 SSE timeout error；
 	//  2. 底层 Writer 不支持 SetWriteDeadline（errWriteDeadlineUnsupported）-> 未提交首帧返回 500 JSON，已提交则立即中止；
 	//  3. HTTP 客户端主动取消（reqCtx Canceled）-> 立即取消 RPC 并静默记录取消，不向已断开客户端写错误；
-	//  4. 真实下游 SetWriteDeadline/Write/Flush 失败（writer.writeFailed==true）-> 立即取消 RPC 并记录失败，不再向损坏连接写错误帧。
+	//  4. SetWriteDeadline 返回普通错误（*writeDeadlineError）-> 立即取消 RPC；首帧前仅提交明确 500 状态头
+	//     （HTTP/1.x 附 Connection: close，禁止写正文以免无界阻塞，同时防止 Gin 默认提交空 HTTP 200）；首帧后直接中止；
+	//  5. 真实下游 Write/Flush 失败（此时首帧必然已提交且 writer.writeFailed==true）-> 立即取消 RPC 并记录失败，不再向损坏连接写错误帧。
 	handleWriteError := func(wErr error, stage string) {
 		if errors.Is(wErr, errStreamBudgetExhausted) {
 			failStream(*newRequestTimeoutError("inference request timed out"), stage+"_budget_exhausted", "DeadlineExceeded")
@@ -387,6 +407,23 @@ func serveStreamCompletion(
 				"committed", writer.committed,
 				"outcome", "cancelled",
 			)
+			return
+		}
+		var wdErr *writeDeadlineError
+		if errors.As(wErr, &wdErr) {
+			cfg.Logger.Warn("gateway failed to set sse write deadline",
+				"request_id", reqID,
+				"stage", stage,
+				"committed", writer.committed,
+				"outcome", "failed",
+				"err", wdErr.err,
+			)
+			if !writer.committed && !c.Writer.Written() {
+				if c.Request != nil && c.Request.ProtoMajor < 2 {
+					c.Header("Connection", "close")
+				}
+				c.AbortWithStatus(http.StatusInternalServerError)
+			}
 			return
 		}
 		cfg.Logger.Warn("gateway sse downstream write failed",
