@@ -23,6 +23,11 @@ const (
 
 	// DefaultMaxSSEEventBytes 是单个 SSE 事件（含 "data: " 前缀与 "\n\n" 分隔符）的默认最大字节数（64 KiB，B1 工程初值）。
 	DefaultMaxSSEEventBytes = 64 << 10
+
+	// sseErrorWriteGrace 是已提交 SSE 流在请求总超时后写回最后一条 error 事件的短有界宽限时长。
+	// 若复用已过期的 effectiveDeadline，超时错误事件本身永远无法刷出，还会导致 net/http 无法写出
+	// HTTP/1.1 chunked 终止块（0\r\n\r\n），使客户端看到 unexpected EOF 而非结构化 SSE error。
+	sseErrorWriteGrace = 500 * time.Millisecond
 )
 
 var sseDoneFrame = []byte("data: [DONE]\n\n")
@@ -140,6 +145,21 @@ func (w *sseStreamWriter) writeFrame(frame []byte) error {
 		return context.DeadlineExceeded
 	}
 
+	return w.writeFrameWithDeadline(frame, writeDeadline)
+}
+
+// writeErrorFrame 在已提交 SSE 且下游尚未发生写失败时，用严格有界的短宽限写出最后一条错误事件。
+// 这样即使触发失败的原因正是 effectiveDeadline 到期，正常在线的客户端仍能收到结构化 error 帧与合法 chunked 结尾，
+// 而慢客户端或已断连套接字仍会在 min(writeTimeout, sseErrorWriteGrace) 内有界退出。
+func (w *sseStreamWriter) writeErrorFrame(frame []byte) error {
+	grace := w.writeTimeout
+	if grace <= 0 || grace > sseErrorWriteGrace {
+		grace = sseErrorWriteGrace
+	}
+	return w.writeFrameWithDeadline(frame, time.Now().Add(grace))
+}
+
+func (w *sseStreamWriter) writeFrameWithDeadline(frame []byte, writeDeadline time.Time) error {
 	// 在提交响应头与写入帧之前即施加写截止时间，确保响应头刷出与数据块写满发送缓冲时均严格有界。
 	if err := w.rc.SetWriteDeadline(writeDeadline); err == nil {
 		w.writeDeadlineSet = true
@@ -271,7 +291,7 @@ func serveStreamCompletion(
 		if encErr != nil {
 			return
 		}
-		if wErr := writer.writeFrame(errFrame); wErr != nil {
+		if wErr := writer.writeErrorFrame(errFrame); wErr != nil {
 			cfg.Logger.Warn("gateway failed to write sse error event",
 				"request_id", reqID,
 				"err", wErr,
