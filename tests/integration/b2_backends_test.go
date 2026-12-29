@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -506,5 +507,156 @@ func TestGatewayWorkerOllamaAndRemoteBackendsEndToEnd(t *testing.T) {
 		if err != nil || !strings.Contains(string(raw), "data: [DONE]") {
 			t.Fatalf("remote stream body = (%q, %v), want [DONE]", string(raw), err)
 		}
+	})
+}
+
+func TestGatewayWorkerOllamaStreamInvalidFinalUsageBoundaries(t *testing.T) {
+	// P1-01 (B2-07) 真实双进程 TCP 端到端回归（Gateway -> gRPC Worker -> 受控 Ollama HTTP）：
+	//   1. 首帧前：Ollama 单帧 done=true 同时携带合法文本与非法 usage（负数 / MaxInt64+1 溢出），
+	//      Worker 在 emit 前即拒绝，Gateway 必须返回 HTTP 502 JSON（绝不提交空或部分 HTTP 200）；
+	//   2. 首帧后：Ollama 先发合法增量，再在 done=true 携带尾文本与非法 usage，
+	//      Gateway 仅输出首帧与 SSE error，绝不输出非法终帧的尾文本，绝不补发 [DONE]；
+	//   3. 失败后两端容量立即归零，后续正常流式请求返回 200 并正常 [DONE]。
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		prompt := req.Messages[len(req.Messages)-1].Content
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		flusher := w.(http.Flusher)
+
+		switch prompt {
+		case "pre-neg":
+			_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"不应提前发出"},"done":true,"done_reason":"stop","prompt_eval_count":-1,"eval_count":2}`)
+		case "pre-overflow":
+			_, _ = fmt.Fprintf(w, "{\"model\":\"qwen2.5:3b\",\"message\":{\"role\":\"assistant\",\"content\":\"不应提前发出\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":%d,\"eval_count\":1}\n", int64(math.MaxInt64))
+		case "post-neg":
+			_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"合法首片"},"done":false}`)
+			flusher.Flush()
+			_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"非法尾文本"},"done":true,"done_reason":"stop","prompt_eval_count":4,"eval_count":-1}`)
+		case "post-overflow":
+			_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"合法首片"},"done":false}`)
+			flusher.Flush()
+			_, _ = fmt.Fprintf(w, "{\"model\":\"qwen2.5:3b\",\"message\":{\"role\":\"assistant\",\"content\":\"非法尾文本\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":%d,\"eval_count\":1}\n", int64(math.MaxInt64))
+		default:
+			_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"恢复正常"},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":2}`)
+		}
+		flusher.Flush()
+	}))
+	defer ollamaSrv.Close()
+
+	c := startDualProcessCluster(
+		t,
+		map[string]string{
+			config.EnvGatewayModelAlias:       "local-ollama",
+			config.EnvGatewayUpstreamModel:    "qwen2.5:3b",
+			config.EnvGatewayDefaultMaxTokens: "128",
+			config.EnvGatewayMaxOutputTokens:  "512",
+			config.EnvGatewayRequestTimeout:   "10s",
+			config.EnvGatewayMaxHandlers:      "2",
+		},
+		map[string]string{
+			config.EnvWorkerBackend:        config.WorkerBackendOllama,
+			config.EnvWorkerOllamaBaseURL:  ollamaSrv.URL,
+			config.EnvWorkerMaxConcurrency: "1",
+		},
+	)
+
+	waitWorkerActiveZero := func(t *testing.T) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			st, err := c.workerRPC.GetStatus(context.Background(), &inferencev1.StatusRequest{})
+			if err == nil && st.ActiveRequests == 0 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("worker active_requests did not return to 0")
+	}
+
+	for _, prompt := range []string{"pre-neg", "pre-overflow"} {
+		t.Run("首帧前非法终帧返回 502 JSON/"+prompt, func(t *testing.T) {
+			resp, err := doOpenStreamRequest(t, context.Background(), c.httpClient, c.gwAddr,
+				fmt.Sprintf(`{"model":"local-ollama","messages":[{"role":"user","content":%q}],"stream":true}`, prompt))
+			if err != nil {
+				t.Fatalf("open stream: %v", err)
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502 JSON (body=%s)", resp.StatusCode, string(raw))
+			}
+			if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json", resp.Header.Get("Content-Type"))
+			}
+			if strings.Contains(string(raw), "不应提前发出") || strings.Contains(string(raw), "[DONE]") {
+				t.Fatalf("pre-first-frame 502 response leaked delta or DONE: %s", string(raw))
+			}
+			assertErrorEnvelope(t, raw, "upstream_data_loss")
+			waitWorkerActiveZero(t)
+		})
+	}
+
+	for _, prompt := range []string{"post-neg", "post-overflow"} {
+		t.Run("首帧后非法终帧返回 SSE error 且无尾文本无 DONE/"+prompt, func(t *testing.T) {
+			resp, err := doOpenStreamRequest(t, context.Background(), c.httpClient, c.gwAddr,
+				fmt.Sprintf(`{"model":"local-ollama","messages":[{"role":"user","content":%q}],"stream":true}`, prompt))
+			if err != nil {
+				t.Fatalf("open stream: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, want 200 after first delta committed (body=%s)", resp.StatusCode, string(raw))
+			}
+			reader := bufio.NewReader(resp.Body)
+			var events []string
+			for {
+				ev, err := readNextSSEEvent(reader)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatalf("readNextSSEEvent: %v", err)
+				}
+				events = append(events, ev)
+			}
+			joined := strings.Join(events, "\n")
+			if len(events) != 2 {
+				t.Fatalf("events = %v, want [first_delta, sse_error]", events)
+			}
+			if !strings.Contains(events[0], "合法首片") {
+				t.Fatalf("first event = %s, want 合法首片", events[0])
+			}
+			if strings.Contains(joined, "非法尾文本") || strings.Contains(joined, "[DONE]") {
+				t.Fatalf("post-first-frame stream leaked tail text or [DONE]: %s", joined)
+			}
+			assertErrorEnvelope(t, []byte(events[1]), "upstream_data_loss")
+			waitWorkerActiveZero(t)
+		})
+	}
+
+	t.Run("连续非法终帧失败后容量完全回收，后续正常流成功完成", func(t *testing.T) {
+		resp, err := doOpenStreamRequest(t, context.Background(), c.httpClient, c.gwAddr,
+			`{"model":"local-ollama","messages":[{"role":"user","content":"ok"}],"stream":true,"stream_options":{"include_usage":true}}`)
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "恢复正常") || !strings.Contains(string(raw), "data: [DONE]") {
+			t.Fatalf("recovery stream = (%d, %q, %v), want 200 with 恢复正常 and [DONE]", resp.StatusCode, string(raw), err)
+		}
+		waitWorkerActiveZero(t)
 	})
 }

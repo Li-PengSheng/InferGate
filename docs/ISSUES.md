@@ -8,6 +8,16 @@
 
 ## B2 · 模型后端接入（Ollama 与远程兼容 HTTP）
 
+### B2-07 · P1 · Ollama 流式终帧在 usage 校验前提前发送文本增量
+
+**状态**　已在单测中实际复现并修复（`53131e2`），待 GPT 复审。
+
+**触发与复现**　在 `3d052d4` 上不修改生产代码运行 `TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta`：1）单帧 `done=true` 同时携带合法 `assistant` 文本与负数 token（`-1`）或 `MaxInt64+1` 溢出时，旧逻辑在报错前提前发射 `emitted = 1` 条 delta（会导致 Gateway 提前提交 HTTP 200，将首帧前 502 JSON 退化为首帧后错误）；2）已有合法首帧后，非法终帧携带的尾文本仍被提前发出（`deltas=2 text="合法首片非法尾文本"`）。
+
+**根因**　[OllamaExecutor.GenerateStream](../internal/backend/ollama.go) 在 `done=true` 分支先调用 `emit` 发送 `chunk.Message.Content`，之后才调用 `buildOllamaUsage` 校验负数与 `int64` 求和溢出。
+
+**修复与回归**　`53131e2` 将 `done=true` 分支调整为先完整校验 `message.role`、单帧内容存在性与 `buildOllamaUsage`，全部通过后再按需 `emit` 文本增量并暂存 `FinalChunk` 等待正常 EOF；保留单帧正常文本、单帧显式空串、已有增量后的合法尾文本、`usage` 缺失与 `MaxInt64+0` 等全部合法行为。回归用例见 [ollama_test.go](../internal/backend/ollama_test.go) 的 `TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta` 及真实双进程集成测试 [b2_backends_test.go](../tests/integration/b2_backends_test.go) 的 `TestGatewayWorkerOllamaStreamInvalidFinalUsageBoundaries`。
+
 ### B2-06 · P1 · 远程单候选 choice.index 非零、非法 SSE 媒体类型与空 choice 未被严格拦截
 
 **状态**　已在单测中实际复现并修复（`852d95a`），待 GPT 复审。
