@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,6 +52,8 @@ func (tr *c1OllamaTracker) snapshotOrder() []string {
 }
 
 type c1ChatOutcome struct {
+	token  string
+	stream bool
 	status int
 	hdr    http.Header
 	body   []byte
@@ -153,47 +154,9 @@ func sendC1ChatAsync(t *testing.T, ctx context.Context, c *dualProcessCluster, a
 	go func() {
 		payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"stream":%t}`, alias, token, stream)
 		code, hdr, raw, err := doChatRequest(t, ctx, c.httpClient, c.gwAddr, "Bearer "+testGatewayAPIKey, strings.NewReader(payload), false)
-		ch <- c1ChatOutcome{status: code, hdr: hdr, body: raw, err: err}
+		ch <- c1ChatOutcome{token: token, stream: stream, status: code, hdr: hdr, body: raw, err: err}
 	}()
 	return ch
-}
-
-// countGatewayEnqueueLogs 解析 Gateway 结构化 stderr 日志，统计指定池上 "gateway request queued" 的次数与最新 queue_depth。
-func countGatewayEnqueueLogs(rawLogs, pool string) (count int, lastDepth int) {
-	sc := bufio.NewScanner(strings.NewReader(rawLogs))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var rec struct {
-			Msg        string `json:"msg"`
-			Pool       string `json:"pool"`
-			QueueDepth int    `json:"queue_depth"`
-		}
-		if json.Unmarshal([]byte(line), &rec) == nil && rec.Msg == "gateway request queued" && rec.Pool == pool {
-			count++
-			lastDepth = rec.QueueDepth
-		}
-	}
-	return count, lastDepth
-}
-
-func waitGatewayEnqueueEvent(t *testing.T, gwProc *managedProcess, pool string, wantCount, wantDepth int, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		cnt, depth := countGatewayEnqueueLogs(gwProc.output.String(), pool)
-		if cnt >= wantCount && (wantDepth < 0 || depth == wantDepth) {
-			return
-		}
-		if gwProc.exited() {
-			t.Fatalf("gateway exited while waiting for enqueue event (want count=%d depth=%d)", wantCount, wantDepth)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	cnt, depth := countGatewayEnqueueLogs(gwProc.output.String(), pool)
-	t.Fatalf("timed out waiting for gateway enqueue log on %q: got (%d, %d), want (>=%d, %d)", pool, cnt, depth, wantCount, wantDepth)
 }
 
 func waitGatewayLogMessage(t *testing.T, gwProc *managedProcess, msg string, timeout time.Duration) {
@@ -212,15 +175,23 @@ func waitGatewayLogMessage(t *testing.T, gwProc *managedProcess, msg string, tim
 	t.Fatalf("timed out waiting for gateway log %q within %v", msg, timeout)
 }
 
-func TestC1DualProcessQueueBackpressureFIFOAndRecovery(t *testing.T) {
-	// C1 核心双进程端到端验收：容量 1 + 队列 2 下验证 A 占位、B/C 严格 FIFO 入队、
-	// D（Unary+Stream）429 queue_full、满载 /healthz=200、放行后顺序 [A,B,C] 且峰值=1、归零恢复。
+func TestC1DualProcessQueueBackpressureAndRecovery(t *testing.T) {
+	// C1 双进程端到端队列背压与容量恢复验收（真实 Gateway + 真实 Worker(ollama) + 受控 Ollama 上游）：
+	//   - 容量 1、队列 2：A 确定性占满运行槽（Worker active_requests == 1）；
+	//   - 并发提交 B(Unary)、C(Stream)、D(Unary) 共 3 条请求（不假设并发发起顺序等于入队顺序）：
+	//     放行 A 前必有恰好 1 条快速返回 429 queue_full，确定性证明队列已满（Queued=2）；
+	//   - 队满时追加 Stream 探测也立即返回 429 queue_full 且不提交 HTTP 200，两侧 /healthz=200，Ollama hits=1；
+	//   - 放行 A 后，剩余 2 条排队请求逐一串行执行完成 200（峰值并发=1，总上游命中=3），Worker 归零并恢复请求 E。
+	//   - 严格 FIFO 顺序证据由 internal/scheduler 与 internal/gateway 真实 TCP 包级测试提供。
 	const alias = "local-c1"
 	c, reg, tracker := startC1OllamaCluster(t, alias, "c1-ollama-model", []string{"c1-req-A", "c1-req-B", "c1-req-C", "c1-req-D", "c1-req-E"}, nil)
 
 	hookA := reg.register(t, "c1-req-A", modeBlockBeforeHeader)
-	hookB := reg.register(t, "c1-req-B", modeBlockBeforeHeader)
-	hookC := reg.register(t, "c1-req-C", modeBlockBeforeHeader)
+	hooks := map[string]*upstreamHook{
+		"c1-req-B": reg.register(t, "c1-req-B", modeBlockBeforeHeader),
+		"c1-req-C": reg.register(t, "c1-req-C", modeBlockBeforeHeader),
+		"c1-req-D": reg.register(t, "c1-req-D", modeBlockBeforeHeader),
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -229,21 +200,36 @@ func TestC1DualProcessQueueBackpressureFIFOAndRecovery(t *testing.T) {
 	waitHookEnteredOrResult(t, "req-A-entered", hookA, resA, 5*time.Second)
 	waitForActiveRequests(t, c.workerRPC, 1, 3*time.Second)
 
-	resB := sendC1ChatAsync(t, ctx, c, alias, "c1-req-B", false)
-	waitGatewayEnqueueEvent(t, c.gwProc, alias, 1, 1, 3*time.Second)
-
-	resC := sendC1ChatAsync(t, ctx, c, alias, "c1-req-C", true)
-	waitGatewayEnqueueEvent(t, c.gwProc, alias, 2, 2, 3*time.Second)
-
-	for _, streamFlag := range []bool{false, true} {
-		payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"c1-req-D"}],"stream":%t}`, alias, streamFlag)
-		start := time.Now()
-		code, hdr, raw, err := doChatRequest(t, context.Background(), c.httpClient, c.gwAddr, "Bearer "+testGatewayAPIKey, strings.NewReader(payload), false)
-		if err != nil || code != http.StatusTooManyRequests || hdr.Get(gateway.HeaderRequestID) == "" || strings.Contains(hdr.Get("Content-Type"), "text/event-stream") || time.Since(start) > time.Second {
-			t.Fatalf("queue-full D (stream=%t) = (%d, %v, ct=%q, body=%s)", streamFlag, code, err, hdr.Get("Content-Type"), string(raw))
-		}
-		assertErrorEnvelope(t, raw, "queue_full")
+	// 并发发送 3 条请求（队列上限 2）：放行 A 前必有恰好 1 条快速返回 429 queue_full。
+	batchDone := make(chan c1ChatOutcome, 3)
+	specs := []struct {
+		tok    string
+		stream bool
+	}{
+		{"c1-req-B", false},
+		{"c1-req-C", true},
+		{"c1-req-D", false},
 	}
+	for _, sp := range specs {
+		ch := sendC1ChatAsync(t, ctx, c, alias, sp.tok, sp.stream)
+		go func() { batchDone <- <-ch }()
+	}
+
+	firstReject := waitIntChan(t, "first-queue-full-from-batch", batchDone, 3*time.Second)
+	if firstReject.err != nil || firstReject.status != http.StatusTooManyRequests || firstReject.hdr.Get(gateway.HeaderRequestID) == "" || strings.Contains(firstReject.hdr.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("first early outcome = (%s status=%d err=%v ct=%q body=%s), want 429 queue_full JSON",
+			firstReject.token, firstReject.status, firstReject.err, firstReject.hdr.Get("Content-Type"), string(firstReject.body))
+	}
+	assertErrorEnvelope(t, firstReject.body, "queue_full")
+
+	// 队列已确定性打满，额外发送一条 Stream 探测确认快速 429 且绝不提交 HTTP 200。
+	probeStart := time.Now()
+	pCode, pHdr, pRaw, pErr := doChatRequest(t, context.Background(), c.httpClient, c.gwAddr, "Bearer "+testGatewayAPIKey,
+		strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"c1-req-D"}],"stream":true}`, alias)), false)
+	if pErr != nil || pCode != http.StatusTooManyRequests || pHdr.Get(gateway.HeaderRequestID) == "" || strings.Contains(pHdr.Get("Content-Type"), "text/event-stream") || time.Since(probeStart) > time.Second {
+		t.Fatalf("extra stream probe = (%d, %v, ct=%q, body=%s), want fast 429 queue_full JSON", pCode, pErr, pHdr.Get("Content-Type"), string(pRaw))
+	}
+	assertErrorEnvelope(t, pRaw, "queue_full")
 
 	assertHealthzOK(t, c.gwAddr, "gateway")
 	assertHealthzOK(t, c.workerAdminAddr, "worker")
@@ -252,30 +238,61 @@ func TestC1DualProcessQueueBackpressureFIFOAndRecovery(t *testing.T) {
 		t.Fatalf("ollama hits while queue full = %d, want 1", hits)
 	}
 
+	// 放行 A -> A 完成 200，剩余 2 条排队请求依次串行进入上游并完成 200。
 	hookA.unblock()
 	if outA := waitIntChan(t, "req-A-done", resA, 5*time.Second); outA.err != nil || outA.status != http.StatusOK || !strings.Contains(string(outA.body), "unary-ok:c1-req-A") {
 		t.Fatalf("req A = %+v", outA)
 	}
-	waitHookEnteredOrResult(t, "req-B-entered", hookB, resB, 5*time.Second)
+
+	var survivors []string
+	for _, sp := range specs {
+		if sp.tok != firstReject.token {
+			survivors = append(survivors, sp.tok)
+		}
+	}
+	h1, h2 := hooks[survivors[0]], hooks[survivors[1]]
+
+	// 观测哪一条先进入上游，确认另一条尚未并发进入，再逐一放行。
+	var firstEntered, secondEntered *upstreamHook
 	select {
-	case <-hookC.entered:
-		t.Fatal("req C entered Ollama while req B was still running")
+	case <-h1.entered:
+		firstEntered, secondEntered = h1, h2
+	case <-h2.entered:
+		firstEntered, secondEntered = h2, h1
+	case <-time.After(5 * time.Second):
+		t.Fatal("neither surviving queued request entered Ollama after A released")
+	}
+	select {
+	case <-secondEntered.entered:
+		t.Fatal("both surviving queued requests entered Ollama concurrently (violated capacity=1)")
 	default:
 	}
+	firstEntered.unblock()
 
-	hookB.unblock()
-	if outB := waitIntChan(t, "req-B-done", resB, 5*time.Second); outB.err != nil || outB.status != http.StatusOK || !strings.Contains(string(outB.body), "unary-ok:c1-req-B") {
-		t.Fatalf("req B = %+v", outB)
+	select {
+	case <-secondEntered.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second surviving queued request did not enter Ollama after first released")
 	}
-	waitHookEnteredOrResult(t, "req-C-entered", hookC, resC, 5*time.Second)
+	secondEntered.unblock()
 
-	hookC.unblock()
-	if outC := waitIntChan(t, "req-C-done", resC, 5*time.Second); outC.err != nil || outC.status != http.StatusOK || !strings.Contains(string(outC.body), "stream-ok:c1-req-C") || strings.Count(string(outC.body), "data: [DONE]") != 1 {
-		t.Fatalf("req C = %+v", outC)
+	for i := 0; i < 2; i++ {
+		out := waitIntChan(t, fmt.Sprintf("survivor-%d-done", i+1), batchDone, 5*time.Second)
+		if out.err != nil || out.status != http.StatusOK {
+			t.Fatalf("surviving queued request %s = (%d, %v, %s), want 200", out.token, out.status, out.err, string(out.body))
+		}
+		if out.stream && strings.Count(string(out.body), "data: [DONE]") != 1 {
+			t.Fatalf("surviving stream %s missing single [DONE]: %s", out.token, string(out.body))
+		}
 	}
 
-	if got := tracker.snapshotOrder(); !reflect.DeepEqual(got, []string{"c1-req-A", "c1-req-B", "c1-req-C"}) || tracker.peak.Load() != 1 {
-		t.Fatalf("order=%v peak=%d, want [A B C] peak=1", got, tracker.peak.Load())
+	if tracker.peak.Load() != 1 || tracker.hits.Load() != 3 {
+		t.Fatalf("peak=%d hits=%d order=%v, want peak=1 hits=3", tracker.peak.Load(), tracker.hits.Load(), tracker.snapshotOrder())
+	}
+	for _, seen := range tracker.snapshotOrder() {
+		if seen == firstReject.token {
+			t.Fatalf("rejected 429 request %s unexpectedly reached Ollama: %v", firstReject.token, tracker.snapshotOrder())
+		}
 	}
 	waitForActiveRequests(t, c.workerRPC, 0, 3*time.Second)
 
@@ -293,36 +310,80 @@ func TestC1DualProcessQueuedCancelTimeoutOverloadAndShutdown(t *testing.T) {
 	const alias, upstream = "local-c1-edge", "c1-edge-model"
 
 	t.Run("C1-T07_排队中客户端取消释放队列容量且绝不触碰后端", func(t *testing.T) {
-		c, reg, tracker := startC1OllamaCluster(t, alias, upstream, []string{"hold-A", "cancel-B", "after-C"}, map[string]string{
+		c, reg, tracker := startC1OllamaCluster(t, alias, upstream, []string{"hold-A", "cancel-B1", "cancel-B2", "after-C1", "after-C2"}, map[string]string{
 			config.EnvGatewayLocalQueueCapacity: "1",
 		})
 		hookA := reg.register(t, "hold-A", modeBlockBeforeHeader)
 		resA := sendC1ChatAsync(t, context.Background(), c, alias, "hold-A", false)
 		waitHookEnteredOrResult(t, "hold-A-entered", hookA, resA, 5*time.Second)
 
-		ctxB, cancelB := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancelB()
-		resB := sendC1ChatAsync(t, ctxB, c, alias, "cancel-B", false)
-		waitGatewayEnqueueEvent(t, c.gwProc, alias, 1, 1, 3*time.Second)
+		// QueueCapacity=1：并发发出 B1/B2，率先返回 429 queue_full 者确定性证明另一条已占位在队列中。
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel1()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		ch1 := sendC1ChatAsync(t, ctx1, c, alias, "cancel-B1", false)
+		ch2 := sendC1ChatAsync(t, ctx2, c, alias, "cancel-B2", false)
 
-		cancelB()
-		if outB := waitIntChan(t, "cancel-B-exit", resB, 3*time.Second); !errors.Is(outB.err, context.Canceled) {
-			t.Fatalf("canceled queued B = %+v, want context.Canceled", outB)
+		var (
+			survCh     <-chan c1ChatOutcome
+			survCancel context.CancelFunc
+			survTok    string
+		)
+		select {
+		case r1 := <-ch1:
+			if r1.err != nil || r1.status != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 probe from B1, got %+v", r1)
+			}
+			assertErrorEnvelope(t, r1.body, "queue_full")
+			survCh, survCancel, survTok = ch2, cancel2, "cancel-B2"
+		case r2 := <-ch2:
+			if r2.err != nil || r2.status != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 probe from B2, got %+v", r2)
+			}
+			assertErrorEnvelope(t, r2.body, "queue_full")
+			survCh, survCancel, survTok = ch1, cancel1, "cancel-B1"
+		case <-time.After(3 * time.Second):
+			t.Fatal("neither B1 nor B2 returned 429 queue_full")
+		}
+
+		survCancel()
+		if outB := waitIntChan(t, "cancel-survivor-exit", survCh, 3*time.Second); !errors.Is(outB.err, context.Canceled) {
+			t.Fatalf("canceled queued %s = %+v, want context.Canceled", survTok, outB)
 		}
 		waitGatewayLogMessage(t, c.gwProc, "gateway request cancelled while queued", 3*time.Second)
 
-		resC := sendC1ChatAsync(t, context.Background(), c, alias, "after-C", false)
-		waitGatewayEnqueueEvent(t, c.gwProc, alias, 2, 1, 3*time.Second)
+		// 再次并发发 C1/C2：验证已释放的唯一队列槽位可重新接纳 1 条、拒绝 1 条（未泄漏队列名额）。
+		chC1 := sendC1ChatAsync(t, context.Background(), c, alias, "after-C1", false)
+		chC2 := sendC1ChatAsync(t, context.Background(), c, alias, "after-C2", false)
+		var survC <-chan c1ChatOutcome
+		var survCTok string
+		select {
+		case r1 := <-chC1:
+			if r1.err != nil || r1.status != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 probe from C1, got %+v", r1)
+			}
+			assertErrorEnvelope(t, r1.body, "queue_full")
+			survC, survCTok = chC2, "after-C2"
+		case r2 := <-chC2:
+			if r2.err != nil || r2.status != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 probe from C2, got %+v", r2)
+			}
+			assertErrorEnvelope(t, r2.body, "queue_full")
+			survC, survCTok = chC1, "after-C1"
+		case <-time.After(3 * time.Second):
+			t.Fatal("neither C1 nor C2 returned 429 queue_full after slot freed")
+		}
 
 		hookA.unblock()
 		if outA := waitIntChan(t, "hold-A-done", resA, 5*time.Second); outA.err != nil || outA.status != http.StatusOK {
 			t.Fatalf("hold-A = %+v, want 200", outA)
 		}
-		if outC := waitIntChan(t, "after-C-done", resC, 5*time.Second); outC.err != nil || outC.status != http.StatusOK {
-			t.Fatalf("after-C = %+v, want 200", outC)
+		if outC := waitIntChan(t, "after-C-done", survC, 5*time.Second); outC.err != nil || outC.status != http.StatusOK {
+			t.Fatalf("%s = %+v, want 200", survCTok, outC)
 		}
-		if got := tracker.snapshotOrder(); !reflect.DeepEqual(got, []string{"hold-A", "after-C"}) {
-			t.Fatalf("upstream order = %v, want [hold-A after-C]", got)
+		if got := tracker.snapshotOrder(); !reflect.DeepEqual(got, []string{"hold-A", survCTok}) {
+			t.Fatalf("upstream order = %v, want [hold-A %s] (canceled %s must never execute)", got, survCTok, survTok)
 		}
 		waitForActiveRequests(t, c.workerRPC, 0, 3*time.Second)
 	})
@@ -359,21 +420,40 @@ func TestC1DualProcessQueuedCancelTimeoutOverloadAndShutdown(t *testing.T) {
 	})
 
 	t.Run("C1-T10_Gateway停机立即以503唤醒排队等待者并优雅排空在途请求", func(t *testing.T) {
-		c, reg, tracker := startC1OllamaCluster(t, alias, upstream, []string{"sd-inflight", "sd-queued"}, map[string]string{
-			config.EnvGatewayLocalMaxQueueWait: "10s",
-			config.EnvGatewayRequestTimeout:    "15s",
+		c, reg, tracker := startC1OllamaCluster(t, alias, upstream, []string{"sd-inflight", "sd-q1", "sd-q2"}, map[string]string{
+			config.EnvGatewayLocalQueueCapacity: "1",
+			config.EnvGatewayLocalMaxQueueWait:  "10s",
+			config.EnvGatewayRequestTimeout:     "15s",
 		})
 		hookInflight := reg.register(t, "sd-inflight", modeBlockBeforeHeader)
 		resInflight := sendC1ChatAsync(t, context.Background(), c, alias, "sd-inflight", false)
 		waitHookEnteredOrResult(t, "sd-inflight-entered", hookInflight, resInflight, 5*time.Second)
 
-		resQueued := sendC1ChatAsync(t, context.Background(), c, alias, "sd-queued", false)
-		waitGatewayEnqueueEvent(t, c.gwProc, alias, 1, 1, 3*time.Second)
+		// QueueCapacity=1：并发发出 Q1/Q2，先返回 429 queue_full 者确定性证明另一条已在队列中等待。
+		chQ1 := sendC1ChatAsync(t, context.Background(), c, alias, "sd-q1", false)
+		chQ2 := sendC1ChatAsync(t, context.Background(), c, alias, "sd-q2", false)
+		var survQ <-chan c1ChatOutcome
+		select {
+		case r1 := <-chQ1:
+			if r1.err != nil || r1.status != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 probe from Q1, got %+v", r1)
+			}
+			assertErrorEnvelope(t, r1.body, "queue_full")
+			survQ = chQ2
+		case r2 := <-chQ2:
+			if r2.err != nil || r2.status != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 probe from Q2, got %+v", r2)
+			}
+			assertErrorEnvelope(t, r2.body, "queue_full")
+			survQ = chQ1
+		case <-time.After(3 * time.Second):
+			t.Fatal("neither Q1 nor Q2 returned 429 queue_full")
+		}
 
 		shutdownStart := time.Now()
 		c.gwProc.signalTerminate(t)
 
-		qRes := waitIntChan(t, "sd-queued-503", resQueued, 3*time.Second)
+		qRes := waitIntChan(t, "sd-queued-503", survQ, 3*time.Second)
 		if qRes.err != nil || qRes.status != http.StatusServiceUnavailable || time.Since(shutdownStart) > 2*time.Second {
 			t.Fatalf("queued on SIGTERM = (%d, %v, elapsed=%v, body=%s), want fast 503", qRes.status, qRes.err, time.Since(shutdownStart), string(qRes.body))
 		}

@@ -831,8 +831,8 @@ func TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification(t *test
 	})
 
 	t.Run("定时器重设按最新时间计算而非复用入队旧快照", func(t *testing.T) {
-		// 使用纯粹无重入时钟：仅在收到入队通知（EnqueueEvents）后把时钟推进至 10s，
-		// 验证 armTimer / 下一轮调度基于最新时间立即淘汰，绝不白等 10s。
+		// 使用纯粹无重入时钟：按步骤推进至 10s，
+		// 验证 armTimer 基于最新时间立即触发 0 延迟淘汰，绝不白等 10s。
 		var (
 			mu    sync.Mutex
 			cur   = base
@@ -877,150 +877,40 @@ func TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification(t *test
 	})
 }
 
-func TestSchedulerP1_02UnconsumedEnqueueEventsNeverBlockCoreOperations(t *testing.T) {
-	// C1-02 回归：即使观测端完全不消费 EnqueueEvents（无缓冲通道或已满缓冲通道），
-	// 调度核心仍可正常完成入队、容量释放、客户端取消与 Close() 退出。
-	cases := []struct {
-		name     string
-		makeChan func() chan EnqueueEvent
-	}{
-		{name: "无缓冲观测通道无人消费", makeChan: func() chan EnqueueEvent { return make(chan EnqueueEvent) }},
-		{name: "已满有界观测通道无人消费", makeChan: func() chan EnqueueEvent {
-			ch := make(chan EnqueueEvent, 1)
-			ch <- EnqueueEvent{Pool: "prefilled", QueueDepth: 99}
-			return ch
-		}},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, err := New(Config{
-				EnqueueEvents: tc.makeChan(),
-				Instances:     []InstanceConfig{{ID: "w1", Capacity: 1}},
-				Pools:         []PoolConfig{{Name: "nonblock-obs", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"w1"}}},
-			})
-			if err != nil {
-				t.Fatalf("New: %v", err)
-			}
-
-			dl := time.Now().Add(5 * time.Second)
-			holdA, err := s.Submit(context.Background(), "nonblock-obs", dl)
-			if err != nil {
-				t.Fatalf("submit A: %v", err)
-			}
-
-			ctxB, cancelB := context.WithCancel(context.Background())
-			chB := submitAsync(s, ctxB, "nonblock-obs", dl)
-			waitPoolQueued(t, s, "nonblock-obs", 1, 2*time.Second)
-			chC := submitAsync(s, context.Background(), "nonblock-obs", dl)
-			waitPoolQueued(t, s, "nonblock-obs", 2, 2*time.Second)
-
-			cancelB()
-			if rB := waitSubmitResult(t, "cancel-B", chB, 500*time.Millisecond); rB.lease != nil || !errors.Is(rB.err, context.Canceled) {
-				if rB.lease != nil {
-					rB.lease.Release()
-				}
-				t.Fatalf("canceled B = (%v, %v), want context.Canceled", rB.lease, rB.err)
-			}
-
-			holdA.Release()
-			rC := waitSubmitResult(t, "dispatch-C", chC, 500*time.Millisecond)
-			if rC.err != nil || rC.lease == nil {
-				t.Fatalf("dispatched C = (%v, %v), want valid lease", rC.lease, rC.err)
-			}
-
-			chD := submitAsync(s, context.Background(), "nonblock-obs", dl)
-			waitPoolQueued(t, s, "nonblock-obs", 1, 2*time.Second)
-
-			closeDone := make(chan error, 1)
-			go func() { closeDone <- s.Close() }()
-			select {
-			case err := <-closeDone:
-				if err != nil {
-					t.Fatalf("Close err: %v", err)
-				}
-			case <-time.After(500 * time.Millisecond):
-				t.Fatal("Scheduler.Close() blocked while EnqueueEvents was unconsumed")
-			}
-
-			if rD := waitSubmitResult(t, "closed-D", chD, 500*time.Millisecond); rD.lease != nil || !errors.Is(rD.err, ErrClosed) {
-				t.Fatalf("closed D = (%v, %v), want ErrClosed", rD.lease, rD.err)
-			}
-
-			rC.lease.Release()
-			if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
-				t.Fatalf("final LocalReserved = %d, want 0", is.LocalReserved)
-			}
-		})
-	}
-
-	t.Run("SubmitWithEnqueueNotify调用方回调阻塞不影响调度循环释放与Close", func(t *testing.T) {
-		s, err := New(Config{
-			Instances: []InstanceConfig{{ID: "w1", Capacity: 1}},
-			Pools:     []PoolConfig{{Name: "notify-block", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"w1"}}},
-		})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-
-		dl := time.Now().Add(5 * time.Second)
-		holdA, err := s.Submit(context.Background(), "notify-block", dl)
-		if err != nil {
-			t.Fatalf("submit A: %v", err)
-		}
-
-		onEnqEntered, onEnqRelease := make(chan struct{}), make(chan struct{})
-		var relOnce sync.Once
-		unblockEnq := func() { relOnce.Do(func() { close(onEnqRelease) }) }
-		defer unblockEnq()
-
-		chB := make(chan submitResult, 1)
-		go func() {
-			l, e := s.SubmitWithEnqueueNotify(context.Background(), "notify-block", dl, func(int) {
-				close(onEnqEntered)
-				<-onEnqRelease
-			})
-			chB <- submitResult{lease: l, err: e}
-		}()
-		select {
-		case <-onEnqEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("onEnqueued was not invoked on caller goroutine")
-		}
-
-		// B 的 onEnqueued 正阻塞在其调用方协程上，但调度循环完全不受阻塞：
-		// 1. 兄弟请求 C 仍能正常入队并在 A 释放时推进或取消；
-		// 2. Scheduler.Close() 在不放行 onEnqRelease 的情况下立即返回。
-		ctxC, cancelC := context.WithCancel(context.Background())
-		chC := submitAsync(s, ctxC, "notify-block", dl)
-		waitPoolQueued(t, s, "notify-block", 2, 2*time.Second)
-
-		cancelC()
-		if rC := waitSubmitResult(t, "cancel-sibling-C", chC, 500*time.Millisecond); !errors.Is(rC.err, context.Canceled) {
-			t.Fatalf("sibling C cancel = (%v, %v), want context.Canceled", rC.lease, rC.err)
-		}
-
-		closeDone := make(chan error, 1)
-		go func() { closeDone <- s.Close() }()
-		select {
-		case err := <-closeDone:
-			if err != nil {
-				t.Fatalf("Close err: %v", err)
-			}
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("Scheduler.Close() blocked while caller onEnqueued stalled")
-		}
-
-		holdA.Release()
-		if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
-			t.Fatalf("final LocalReserved = %d, want 0", is.LocalReserved)
-		}
-		// 放行调用方回调，确认 B 退出并返回 ErrClosed（不遗留测试协程）。
-		unblockEnq()
-		if rB := waitSubmitResult(t, "closed-B-after-unblock", chB, 500*time.Millisecond); rB.lease != nil || !errors.Is(rB.err, ErrClosed) {
-			t.Fatalf("B after unblock = (%v, %v), want ErrClosed", rB.lease, rB.err)
-		}
+func TestSchedulerC1_02CancelAfterQueuedLeaseDispatchImmediatelyFreesForNext(t *testing.T) {
+	// C1-02 回归：移除同步入队回调后，排队等待路径绝不被外部日志阻塞；
+	// 当 A 释放、B 获发 Lease 与 B 取消紧邻发生时，B 立即归还容量且后续 C 立刻取得槽位。
+	s := newTestScheduler(t, Config{
+		Pools: []PoolConfig{{Name: "c1-02-direct", Capacity: 1, QueueCapacity: 1, MaxQueueWait: time.Second, Direct: true}},
 	})
+
+	leaseA, err := s.Submit(context.Background(), "c1-02-direct", time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("submit A: %v", err)
+	}
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	chB := submitAsync(s, ctxB, "c1-02-direct", time.Now().Add(5*time.Second))
+	waitPoolQueued(t, s, "c1-02-direct", 1, 2*time.Second)
+
+	// 取消 B 并同时释放 A，确保 B 快速退出并归还可能刚颁发的 Lease，C 在 200ms 内立即取得容量。
+	cancelB()
+	leaseA.Release()
+
+	resB := waitSubmitResult(t, "c1-02-B", chB, 500*time.Millisecond)
+	if resB.lease != nil {
+		resB.lease.Release()
+	}
+
+	ctxC, cancelC := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelC()
+	leaseC, errC := s.Submit(ctxC, "c1-02-direct", time.Now().Add(200*time.Millisecond))
+	if errC != nil || leaseC == nil {
+		snap, _ := s.PoolSnapshot("c1-02-direct")
+		t.Fatalf("C after B cancel = (%v, %v), snap=%+v, want valid lease", leaseC, errC, snap)
+	}
+	leaseC.Release()
+	waitPoolIdle(t, s, "c1-02-direct", 2*time.Second)
 }
 
 func TestSchedulerC1_01CriticalSectionRechecksDeadlineAndCancel(t *testing.T) {

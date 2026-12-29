@@ -6,7 +6,7 @@
 //   - Gateway 只根据本地 local_reserved 计量每个实例的已预留容量，绝不依赖 Worker 远端 active_requests 快照；
 //   - 每个模型池由单个调度循环 goroutine 串行维护等待队列、超时淘汰与队首派发，不为每个等待请求新建 goroutine，
 //     也不通过带缓冲的提交通道隐式扩大队列容量；
-//   - 调度循环绝不执行网络 I/O 或可能阻塞的外部日志回调；入队观测仅通过可选的非阻塞事件通道发出。
+//   - 调度循环与 Submit 等待路径均不执行网络 I/O 或日志回调，杜绝外部 I/O 阻塞容量释放、取消与停机退出。
 package scheduler
 
 import (
@@ -39,12 +39,6 @@ var (
 	// ErrClosed 表示调度器已进入关闭状态，拒绝新提交并立即唤醒未派发的等待任务。
 	ErrClosed = errors.New("scheduler: closed")
 )
-
-// EnqueueEvent 描述一次任务实际进入等待队列的脱敏观测事件（不含请求正文或凭据）。
-type EnqueueEvent struct {
-	Pool       string
-	QueueDepth int
-}
 
 // InstanceConfig 描述一个物理/逻辑推理实例在 Gateway 侧登记的静态容量账目。
 // 多个逻辑模型池可通过引用同一 ID 共享该实例的唯一 local_reserved 计数。
@@ -82,10 +76,6 @@ type Config struct {
 	// 约束：因为容量预留临界区（capMu）内会调用 Now 复核截止时间，Now 必须是纯粹、快速、
 	// 不可重入的时间读取操作，严禁在 Now 内回调 Scheduler 方法、执行网络 I/O 或阻塞等待。
 	Now func() time.Time
-	// EnqueueEvents 为可选的非阻塞入队观测通道（由调用方创建与管理，调度器绝不关闭该通道）。
-	// 调度循环仅执行非阻塞 select 投递；即使消费端慢、阻塞或完全不消费，事件会被静默丢弃，
-	// 绝不阻塞调度循环处理容量释放、请求取消、超时淘汰或 Close()。
-	EnqueueEvents chan<- EnqueueEvent
 }
 
 // PoolSnapshot 描述单个模型池某一时刻的一致容量快照。
@@ -159,9 +149,6 @@ type waiter struct {
 	// resultCh 容量为 1，由所属 pool.runLoop 写入恰好一次，绝不阻塞调度循环；
 	// Submit 在正常返回或 ctx.Done() 取消分支均必须读出该唯一结果，防止已授予 Lease 泄漏。
 	resultCh chan acquireResult
-	// enqueuedCh 为可选容量 1 通知通道（仅调用方传入 onEnqueued 时创建），
-	// 由 runLoop 在任务实际入队时非阻塞写入一次当前队列深度，使日志等观测操作留在调用方 goroutine 执行。
-	enqueuedCh chan int
 }
 
 // preDispatchErr 检查提交前或已出队派发后（脱离排队阶段）的上下文取消与请求总截止时间。
@@ -236,11 +223,10 @@ type poolState struct {
 type Scheduler struct {
 	// capMu 仅保护内存中的运行计数（pool.running）、实例预留（inst.localReserved）与队列深度快照；
 	// 严禁在持有 capMu 期间执行网络 I/O、阻塞 channel 发送或调用外部回调。
-	capMu         sync.Mutex
-	instances     map[string]*instanceAccount
-	pools         map[string]*poolState
-	now           func() time.Time
-	enqueueEvents chan<- EnqueueEvent
+	capMu     sync.Mutex
+	instances map[string]*instanceAccount
+	pools     map[string]*poolState
+	now       func() time.Time
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -258,10 +244,9 @@ func New(cfg Config) (*Scheduler, error) {
 	}
 
 	s := &Scheduler{
-		instances:     make(map[string]*instanceAccount, len(cfg.Instances)),
-		pools:         make(map[string]*poolState, len(cfg.Pools)),
-		now:           nowFn,
-		enqueueEvents: cfg.EnqueueEvents,
+		instances: make(map[string]*instanceAccount, len(cfg.Instances)),
+		pools:     make(map[string]*poolState, len(cfg.Pools)),
+		now:       nowFn,
 	}
 
 	for _, ic := range cfg.Instances {
@@ -351,20 +336,10 @@ func New(cfg Config) (*Scheduler, error) {
 //   - 不为等待请求额外派生 goroutine，直接复用当前调用方 goroutine 等待调度结果；
 //   - reqDeadline 为从 HTTP 入口计算的端到端总截止时间，绝不在排队结束后重置；
 //   - waiter 一旦被 runLoop 接收，runLoop 承诺在派发、淘汰或停机排空时必定写入恰好一次 resultCh；
-//   - 因此 ctx.Done() 分支在唤醒 runLoop 后必须等待 res := <-w.resultCh，若 runLoop 恰好已授予 Lease
+//   - 等待路径不执行任何同步日志或外部回调，确保 ctx.Done() 与 resultCh 始终即时响应；
+//   - ctx.Done() 分支唤醒 runLoop 后必须等待 res := <-w.resultCh，若 runLoop 恰好已授予 Lease
 //     则在此立即调用 lease.Release() 归还容量，严禁非阻塞丢弃导致预留泄漏。
 func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline time.Time) (*Lease, error) {
-	return s.SubmitWithEnqueueNotify(ctx, poolName, reqDeadline, nil)
-}
-
-// SubmitWithEnqueueNotify 与 Submit 语义相同，并在任务实际进入等待队列时于调用方 goroutine
-// 触发一次可选的 onEnqueued(queueDepth) 通知（不阻塞调度循环，也不创建额外后台协程）。
-func (s *Scheduler) SubmitWithEnqueueNotify(
-	ctx context.Context,
-	poolName string,
-	reqDeadline time.Time,
-	onEnqueued func(queueDepth int),
-) (*Lease, error) {
 	if s == nil {
 		return nil, ErrClosed
 	}
@@ -384,9 +359,6 @@ func (s *Scheduler) SubmitWithEnqueueNotify(
 		reqDeadline: reqDeadline,
 		resultCh:    make(chan acquireResult, 1),
 	}
-	if onEnqueued != nil {
-		w.enqueuedCh = make(chan int, 1)
-	}
 	if err := w.preDispatchErr(s.now()); err != nil {
 		return nil, err
 	}
@@ -400,43 +372,34 @@ func (s *Scheduler) SubmitWithEnqueueNotify(
 		return nil, w.preDispatchErr(s.now())
 	}
 
-	// 阶段 2：在调用方 goroutine 上等待调度循环写入唯一结果、入队通知或请求取消。
-	enqCh := w.enqueuedCh
-	for {
-		select {
-		case depth := <-enqCh:
-			enqCh = nil
-			if ctx == nil || ctx.Err() == nil {
-				onEnqueued(depth)
-			}
-
-		case res := <-w.resultCh:
-			if res.lease != nil {
-				// 派发与取消/总超时边界复核：若调用方恰好已取消或总预算耗尽，立即归还名额，绝不进入后端。
-				if err := w.preDispatchErr(s.now()); err != nil {
-					res.lease.Release()
-					return nil, err
-				}
-				return res.lease, nil
-			}
-			return nil, res.err
-
-		case <-ctx.Done():
-			// 唤醒 runLoop 及时通过 ctx.Err() 将 w 移出队列，并回收唯一 resultCh 以防已授予的 Lease 泄漏。
-			p.signalWake()
-			res := <-w.resultCh
-			if res.lease != nil {
+	// 阶段 2：等待调度循环写入唯一结果，或响应请求取消。
+	select {
+	case res := <-w.resultCh:
+		if res.lease != nil {
+			// 派发与取消/总超时边界复核：若调用方恰好已取消或总预算耗尽，立即归还名额，绝不进入后端。
+			if err := w.preDispatchErr(s.now()); err != nil {
 				res.lease.Release()
-				return nil, w.preDispatchErr(s.now())
+				return nil, err
 			}
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil, context.Canceled
-			}
-			if res.err != nil {
-				return nil, res.err
-			}
+			return res.lease, nil
+		}
+		return nil, res.err
+
+	case <-ctx.Done():
+		// 唤醒 runLoop 及时通过 ctx.Err() 将 w 移出队列，并回收唯一 resultCh 以防已授予的 Lease 泄漏。
+		p.signalWake()
+		res := <-w.resultCh
+		if res.lease != nil {
+			res.lease.Release()
 			return nil, w.preDispatchErr(s.now())
 		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
+		if res.err != nil {
+			return nil, res.err
+		}
+		return nil, w.preDispatchErr(s.now())
 	}
 }
 
@@ -754,20 +717,7 @@ func (p *poolState) handleSubmit(cmd *waiter) {
 	}
 
 	p.waiters = append(p.waiters, cmd)
-	depth := len(p.waiters)
-	p.setQueued(depth)
-	if cmd.enqueuedCh != nil {
-		select {
-		case cmd.enqueuedCh <- depth:
-		default:
-		}
-	}
-	if p.sched.enqueueEvents != nil {
-		select {
-		case p.sched.enqueueEvents <- EnqueueEvent{Pool: p.name, QueueDepth: depth}:
-		default:
-		}
-	}
+	p.setQueued(len(p.waiters))
 }
 
 // evictInactive 在单次扫描中清理所有已取消或已超期的等待任务，并同时返回剩余任务的最早等待截止时间。

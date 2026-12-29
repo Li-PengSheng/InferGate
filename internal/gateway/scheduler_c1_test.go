@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,21 @@ func assertC1ErrorJSON(t *testing.T, w *deadlineResponseRecorder, wantStatus int
 	}
 }
 
+func waitPoolQueued(t *testing.T, sched *scheduler.Scheduler, pool string, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		snap, ok := sched.PoolSnapshot(pool)
+		if ok && snap.Queued == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scheduler pool %q Queued = %d (ok=%v), want %d within %v", pool, snap.Queued, ok, want, timeout)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func assertHealthz200(t *testing.T, router http.Handler) {
 	t.Helper()
 	hw := httptest.NewRecorder()
@@ -135,11 +151,9 @@ func TestC1GatewayDistinct429RejectionBoundariesAndHealthz(t *testing.T) {
 			},
 		}
 
-		enqCh := make(chan scheduler.EnqueueEvent, 8)
 		sched, err := scheduler.New(scheduler.Config{
-			Instances:     []scheduler.InstanceConfig{{ID: "worker-1", Capacity: 1}},
-			Pools:         []scheduler.PoolConfig{{Name: "mock-chat", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"worker-1"}}},
-			EnqueueEvents: enqCh,
+			Instances: []scheduler.InstanceConfig{{ID: "worker-1", Capacity: 1}},
+			Pools:     []scheduler.PoolConfig{{Name: "mock-chat", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"worker-1"}}},
 		})
 		if err != nil {
 			t.Fatalf("scheduler.New: %v", err)
@@ -165,18 +179,14 @@ func TestC1GatewayDistinct429RejectionBoundariesAndHealthz(t *testing.T) {
 		}
 		waitPoolZero(t, sched, "mock-chat", time.Second)
 
-		// 2. 占满运行槽 A 并填满 2 个队列槽 B、C。
+		// 2. 占满运行槽 A 并通过 PoolSnapshot 确定性确认 B、C 依次填满 2 个队列槽。
 		resA := postC1ChatAsync(router, `{"model":"mock-chat","messages":[{"role":"user","content":"A"}]}`)
 		waitGatewaySignalOrResult(t, "A-entered", enteredA, resA, 3*time.Second)
 
 		resB := postC1ChatAsync(router, `{"model":"mock-chat","messages":[{"role":"user","content":"B"}]}`)
-		if ev := waitGatewayChan(t, "B-enqueued", enqCh, 3*time.Second); ev.QueueDepth != 1 {
-			t.Fatalf("queue depth after B = %d, want 1", ev.QueueDepth)
-		}
+		waitPoolQueued(t, sched, "mock-chat", 1, 3*time.Second)
 		resC := postC1ChatAsync(router, `{"model":"mock-chat","messages":[{"role":"user","content":"C"}]}`)
-		if ev := waitGatewayChan(t, "C-enqueued", enqCh, 3*time.Second); ev.QueueDepth != 2 {
-			t.Fatalf("queue depth after C = %d, want 2", ev.QueueDepth)
-		}
+		waitPoolQueued(t, sched, "mock-chat", 2, 3*time.Second)
 
 		// 3. 队满时 Unary 与 Stream 均立即返回 429 queue_full（绝不提交 HTTP 200），且 /healthz=200。
 		for _, streamFlag := range []bool{false, true} {
@@ -311,11 +321,9 @@ func TestC1GatewayUnaryAndStreamSharePoolCapacityFullLifetime(t *testing.T) {
 		},
 	}
 
-	enqCh := make(chan scheduler.EnqueueEvent, 4)
 	sched, err := scheduler.New(scheduler.Config{
-		Instances:     []scheduler.InstanceConfig{{ID: "worker-1", Capacity: 1}},
-		Pools:         []scheduler.PoolConfig{{Name: "mock-chat", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"worker-1"}}},
-		EnqueueEvents: enqCh,
+		Instances: []scheduler.InstanceConfig{{ID: "worker-1", Capacity: 1}},
+		Pools:     []scheduler.PoolConfig{{Name: "mock-chat", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"worker-1"}}},
 	})
 	if err != nil {
 		t.Fatalf("scheduler.New: %v", err)
@@ -356,9 +364,7 @@ func TestC1GatewayUnaryAndStreamSharePoolCapacityFullLifetime(t *testing.T) {
 		unaryCh <- resp.StatusCode
 	}()
 
-	if ev := waitGatewayChan(t, "unary-queued-behind-stream", enqCh, 3*time.Second); ev.QueueDepth != 1 {
-		t.Fatalf("queue depth = %d, want 1", ev.QueueDepth)
-	}
+	waitPoolQueued(t, sched, "mock-chat", 1, 3*time.Second)
 	if unaryEntered.Load() {
 		t.Fatal("Unary entered Worker while SSE stream still held sole pool slot")
 	}
@@ -484,4 +490,118 @@ func TestC1GatewayLocalAndRemoteQueuesIsolatedAndUnavailableFastFail(t *testing.
 		}
 		waitPoolZero(t, sched, "mock-chat", time.Second)
 	})
+}
+
+func TestC1GatewayRealTCPPoolSnapshotFIFOAndQueueFull(t *testing.T) {
+	// 真实 TCP 环回下的 Gateway 包级严格 FIFO 与队列深度验证（直接由 Scheduler.PoolSnapshot 观测）：
+	//   - 容量 1、队列 2：A 进入 Worker（Running=1, Queued=0）；
+	//   - 依次发送 B（等待 Queued=1）与 C（等待 Queued=2）；
+	//   - D（Unary 与 Stream）立即返回 429 queue_full（不提交 HTTP 200，不触碰 Worker），/healthz=200；
+	//   - 放行 A 后 Worker 观察到的严格 FIFO 顺序为 [A, B, C]，两端与实例预留全部归零。
+	enteredA, releaseA := make(chan struct{}), make(chan struct{})
+	var relOnce sync.Once
+	unblockA := func() { relOnce.Do(func() { close(releaseA) }) }
+	defer unblockA()
+
+	var (
+		orderMu sync.Mutex
+		order   []string
+	)
+	workerStub := &stubStreamWorkerClient{
+		generateFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			tok := req.Messages[len(req.Messages)-1].GetContent()
+			orderMu.Lock()
+			order = append(order, tok)
+			orderMu.Unlock()
+			if tok == "A" {
+				close(enteredA)
+				select {
+				case <-releaseA:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &inferencev1.GenerateResponse{
+				Model:        req.Model,
+				Message:      &inferencev1.Message{Role: "assistant", Content: proto.String("ok:" + tok)},
+				FinishReason: "stop",
+			}, nil
+		},
+	}
+
+	sched, err := scheduler.New(scheduler.Config{
+		Instances: []scheduler.InstanceConfig{{ID: "worker-1", Capacity: 1}},
+		Pools:     []scheduler.PoolConfig{{Name: "mock-chat", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"worker-1"}}},
+	})
+	if err != nil {
+		t.Fatalf("scheduler.New: %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+	router, lim := newC1TestRouter(t, 16, 5*time.Second, sched, workerStub, nil)
+
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	sendTCP := func(tok string, stream bool) <-chan int {
+		ch := make(chan int, 1)
+		go func() {
+			body := fmt.Sprintf(`{"model":"mock-chat","messages":[{"role":"user","content":%q}],"stream":%t}`, tok, stream)
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				ch <- -1
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			ch <- resp.StatusCode
+		}()
+		return ch
+	}
+
+	resA := sendTCP("A", false)
+	waitGatewaySignalOrResult(t, "tcp-A-entered", enteredA, resA, 3*time.Second)
+	if snap, _ := sched.PoolSnapshot("mock-chat"); snap.Running != 1 || snap.Queued != 0 {
+		t.Fatalf("snapshot after A = %+v, want Running=1 Queued=0", snap)
+	}
+
+	resB := sendTCP("B", false)
+	waitPoolQueued(t, sched, "mock-chat", 1, 3*time.Second)
+	resC := sendTCP("C", false)
+	waitPoolQueued(t, sched, "mock-chat", 2, 3*time.Second)
+
+	for _, streamFlag := range []bool{false, true} {
+		body := fmt.Sprintf(`{"model":"mock-chat","messages":[{"role":"user","content":"D"}],"stream":%t}`, streamFlag)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("tcp D (stream=%t) Do: %v", streamFlag, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(raw), `"code":"queue_full"`) || strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+			t.Fatalf("tcp D (stream=%t) = (%d, ct=%q, body=%s), want 429 queue_full JSON", streamFlag, resp.StatusCode, resp.Header.Get("Content-Type"), string(raw))
+		}
+	}
+
+	unblockA()
+	for name, ch := range map[string]<-chan int{"A": resA, "B": resB, "C": resC} {
+		if code := waitGatewayChan(t, "tcp-"+name, ch, 3*time.Second); code != http.StatusOK {
+			t.Fatalf("tcp %s status = %d, want 200", name, code)
+		}
+	}
+
+	orderMu.Lock()
+	gotOrder := append([]string(nil), order...)
+	orderMu.Unlock()
+	if !reflect.DeepEqual(gotOrder, []string{"A", "B", "C"}) {
+		t.Fatalf("real TCP FIFO order = %v, want [A B C]", gotOrder)
+	}
+	waitForLimiterActive(t, lim, 0, 2*time.Second)
+	waitPoolZero(t, sched, "mock-chat", 2*time.Second)
+	if is, _ := sched.InstanceSnapshot("worker-1"); is.LocalReserved != 0 {
+		t.Fatalf("worker-1 LocalReserved = %d, want 0", is.LocalReserved)
+	}
 }

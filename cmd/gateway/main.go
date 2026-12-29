@@ -160,7 +160,7 @@ func runWithDeps(
 
 	// 阶段 2c：创建 Gateway 模型池单层有界 FIFO 调度器并登记停机清理。
 	// 本地静态 Worker 实例 ID 仅在 Gateway 侧独立维护 local_reserved，不读取 Worker 进程内部配置。
-	// 不再在 main 中额外启动独立日志消费协程或停机 WaitGroup，入队日志由 router 在请求协程上经非阻塞通知触发。
+	// 调度器内部与等待路径均无同步日志回调或独立后台日志协程，停机时由 sched.Close() 立即唤醒排队等待者。
 	localInstanceID := "static-worker:" + cfg.WorkerAddr
 	schedCfg := scheduler.Config{
 		Instances: []scheduler.InstanceConfig{
