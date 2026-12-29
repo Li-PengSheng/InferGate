@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Phase 1 · A1–A4 与 Phase 2 · B1–B2 已验收）
+## 当前状态（Phase 1 · A1–A4 与 Phase 2 · B1–B3 已验收）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8` 与 B2 已完成验收）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab` 与 B3 已完成验收）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -14,11 +14,11 @@
 - **请求上下文取消传播与连接生命周期（A4）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（`internal/workerclient`，延迟建连、关闭 `WaitForReady`、先排空 HTTP 后唯一关闭）；端到端总超时预算覆盖请求体读取（`http.ResponseController.SetReadDeadline`）与 Worker RPC 两个阶段；HTTP/1.x 提前拒绝携带未读正文时主动关闭连接并过期读截止时间，防止客户端与服务端连接协程阻塞；HTTP 客户端取消直达 Worker 并验证两端名额归零。
 - **流式推理与 SSE 背压（B1）**：Worker 新增与 Unary 共享 `Admission` 的 `GenerateStream` 与按 UTF-8 rune 切分的确定性 Mock 流式执行器；Gateway 复用同一 `grpc.ClientConn` 实现严格串行 SSE 状态机（`Init → Streaming → AwaitEOF`），支持 `stream=true`、`stream_options.include_usage`、工具调用分片、`optional usage` 保真、首帧前后错误分离、`SetWriteDeadline` fail-closed + 穿透 Gin 的 `FlushError` 传播与单事件大小硬限制。
 - **本地 Ollama 与远程 OpenAI 兼容后端接入（B2）**：Worker 支持经 `INFERGATE_WORKER_BACKEND=ollama` 切换为本地 Ollama HTTP 执行器（Unary JSON 与流式 NDJSON，支持可选 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`，不支持的工具能力准入前明确返回 400）；Gateway 支持静态配置可选远程 OpenAI 兼容模型池（独立有界并发、独立上游密钥、禁重定向、不依赖 Worker 在线），并与本地池共用同一套 B1 SSE 状态机与协议转换层。真实模型验收记录见 [docs/verification/B2.md](docs/verification/B2.md)。
+- **请求取消、截止时间传播与跨层资源回收（B3）**：补齐 `OpenAICompatStream.Recv` 与 `OllamaExecutor.GenerateStream` 在已缓存多帧、读取后取消窗口及上游提前干净 EOF 时的上下文优先错误收口（`B3-01`）；完成 `B3-T01`–`B3-T12` 专项离线、真实双进程 TCP（受控 Ollama/远程上游）及并发场景 A–D（执行器延迟退出保容、正常完成与取消竞争服务端终态唯一、连续取消恢复、共享连接隔离）验收，并留存真实 Ollama 首帧后取消与恢复复测记录（见 [docs/verification/B3.md](docs/verification/B3.md)）。
 - **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Mock / Ollama / 远程兼容上游的 Unary 与 Streaming 文本及工具协议保真、池间隔离、Worker 离线时远程池可用、取消与超时回收及优雅停机端口释放。
 
 ### 尚未实现（后续阶段）
 
-- `B3`：真实上游 HTTP 取消传播与两端容量归零专项验收。
 - `C1`–`C4`：Gateway 排队调度（单层有界队列、工作量预算、高低优先级老化与大规模并发压测）。
 - `D1`–`D3`：GPU 显存保护（NVML）、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
 - `E1`–`F3`：对照实验与 Kubernetes 扩缩容（kind + Prometheus Adapter + Worker HPA）验收。
@@ -35,7 +35,7 @@ flowchart TD
     W --> O[Ollama]
 ```
 
-只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–B2（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 直连与并发保护，尚未启用 C 阶段排队调度），本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
+只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–B3（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 直连、并发保护与跨层取消回收，尚未启用 C 阶段排队调度），本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
 
 ## 开发环境（WSL Debian + mise）
 
@@ -256,6 +256,7 @@ mise exec -- go test -count=10 ./tests/integration/...
 
 - [开发问题记录](docs/ISSUES.md)：收录待处理问题、根因分析与回归用例。
 - [B2 真实模型验收记录](docs/verification/B2.md)：记录真实本地 Ollama、远程 DeepSeek 与 Worker 离线故障隔离的脱敏单次验收样本。
+- [B3 取消传播专项验收记录](docs/verification/B3.md)：记录本地与远程请求取消、截止时间传播、跨层资源回收矩阵及真实 Ollama 首帧后取消复测样本。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
 - [开发路线](docs/ROADMAP.md)：Phase 1–6 任务顺序与实时验收进度。

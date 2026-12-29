@@ -6,6 +6,26 @@
 
 暂无。
 
+## B3 · 取消传播与跨层资源回收
+
+### B3-02 · P1 · 并发取消测试存在裸 channel 等待、清理逆序挂死风险与空转断言
+
+**状态**　已在第一轮复审后全面治理并验证（`13e66ef`、`3fea199`、`eb3af18`、`bebf907`），经 GPT 第二轮复审确认关闭。
+
+**问题与根因**　1）第一版 B3 测试在 [cancel_test.go](../internal/backend/cancel_test.go)、[cancel_b3_test.go](../internal/grpcserver/cancel_b3_test.go)、[cancel_b3_test.go](../internal/gateway/cancel_b3_test.go) 与 [b3_cancellation_test.go](../tests/integration/b3_cancellation_test.go) 中存在 `<-entered`、`<-eCh`、`<-resCh`、`<-outCh`、`<-bodyCh` 等无界裸等待及未设上界超时的 HTTP/gRPC Context；一旦测试在失败路径提前退出，未释放的屏障与 `t.Cleanup` LIFO 顺序可能导致 `httptest.Server.Close()` 或 `grpcSrv.Stop()` 挂起至全局超时。2）`grpcserver` 的 `if out.eof && out.err != nil` 因前序分支立即返回属于无法同时成立的逻辑空转断言，且 Gateway 仅靠客户端 `io.ReadAll` 无法独立证明服务端未尝试写出重复终态或冲突日志。
+
+**修复与验证**　1）为所有网络/协程/同步屏障等待增加最小有界辅助函数（同时监听早退结果通道与超时上界，绝不重复消费结果通道），为阻塞执行器与 `httptest.Server` 补齐先放行后关闭的异常清理路径，并新增 `TestB3BoundedWaitFailsFastOnEarlyExitAndTimeout` 自证提前失败/超时在数十毫秒内报错返回；2）`grpcserver` 改为标准拦截器直接观测服务端返回次数与错误并覆盖正常先完成、取消先发生、同步屏障竞争三种顺序；`gateway` 增加透传 `Unwrap()` 与 `FlushError()` 的 `observingResponseWriter` 及 `capturingSlogHandler`，在服务端直接区分“尝试写入”与“经 `FlushError()==nil` 成功刷出”，验证绝无重复 `[DONE]`、绝不同时输出 `[DONE]` 与 error、绝不同时记录冲突终态。
+
+### B3-01 · P1 · 流式读取器在已缓存多帧、读取后取消窗口或上游提前 EOF 时未优先返回上下文错误
+
+**状态**　已分两轮实际复现、隔离负向验证并修复（`82f1be1`、`13e66ef`），经 GPT 第二轮复审确认关闭。
+
+**触发与复现**　1）在 `a0e45ab` 上运行 `TestOpenAICompatStreamRecvContextEntryBufferedAndEOFRace` 与 `TestOllamaExecutorStreamStopsBufferedFramesAfterCancel`：`bufio.Reader` 预读后续帧时取消后仍继续吐出 `buffered-second` 与 Ollama 第 2 帧。2）第一轮复审指出初版 EOF 用例使用已过期 Context 仅命中了循环入口检查而未进入 `if eof` 分支；`13e66ef` 改用可控 `callbackReader` 构造“入口 ctx 有效 -> 进入 `Reader.Read()` -> `Read` 期间取消/到期 -> 返回干净 `io.EOF`”，并在隔离临时副本中仅移除 `if eof` 的 `s.ctx.Err()` 检查、保留入口检查后，两条 EOF 竞态用例均复现失败（返回 `upstream sse stream ended before [DONE]` 而非 `Canceled`/`DeadlineExceeded`）。3）P2-02 进一步使用 `callbackReader` 在 `c58348f` 未改代码前复现读取后取消窗口：`Read` 期间取消但仍返回完整 SSE/NDJSON 时，`OpenAICompatStream.Recv()` 吐出过期 `delta` 与 `[DONE]` `FinalChunk`，`OllamaExecutor.GenerateStream` 发射 1 条过期帧。
+
+**根因**　[OpenAICompatStream.Recv](../internal/backend/openai_http.go) 与 [OllamaExecutor.GenerateStream](../internal/backend/ollama.go) 原先未在循环入口、`if eof` 分支及 `Read` 完成后解析输出前检查上下文状态。
+
+**修复与回归**　`82f1be1` 补齐循环入口与 `if eof` 上下文优先检查；`13e66ef` 进一步在 `readNextSSEData()` / `readBoundedLine()` 返回后、解析/输出任何帧前检查 `ctx.Err()`，确保关闭响应体并返回上下文错误而不引入额外 goroutine 或轮询。回归见 [cancel_test.go](../internal/backend/cancel_test.go) 的 `TestOpenAICompatStreamRecvContextEntryBufferedAndEOFRace`（含入口取消、缓冲取消、Read 期间取消/到期 EOF 竞态与正常提前 EOF 对照组）与 `TestStreamPostReadCancellationWindowClosesStaleFrames`（已 30 轮 `-race` 通过）。
+
 ## B2 · 模型后端接入（Ollama 与远程兼容 HTTP）
 
 ### B2-10 · 已知限制 · 真实模型延迟高于本地与远程默认超时初值
