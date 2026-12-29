@@ -74,6 +74,18 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 - **请求处理顺序**：入口生成独立 `X-Request-ID` 并锚定超时截止时间 → 安全异常恢复 → `/healthz`（免鉴权、免入口限流）或业务链（唯一静态 Bearer 鉴权 401 → 非阻塞入口 Handler 限流 429 → `1 MiB` 请求体与 `ResponseController.SetReadDeadline` 读超时约束 413/504 → 原始 UTF-8 与孤立 JSON 代理项校验 400 → 严格单 JSON 解析与模型映射 400/404 → 一次性 `max_tokens` 解析 → Worker `Generate` RPC → HTTP JSON 响应）。`stream=true` 在 A4 明确返回 400（说明 B1 尚未支持），A4 暂不伪造 `/readyz`。
 - **停机顺序**：收到 `SIGINT`/`SIGTERM` 后，先停止接收新 HTTP 连接并在停机预算内排空在途请求（超时取消请求上下文并强制关闭），待 HTTP 服务退出后再关闭共享 `ClientConn`。
 
+### B1 流式推理与 SSE 安全上限约定
+
+在保持 A1–A4 契约与 `api/proto/inference/v1/inference.proto` 冻结不变的基础上，B1 正式启用 `POST /v1/chat/completions` 的 `stream=true`（及 `stream_options.include_usage`）与 Worker `GenerateStream` RPC，并冻结以下工程初值（均非压测结论）：
+
+| 环境变量 | 默认值 | 校验与用途 |
+|---|---|---|
+| INFERGATE_GATEWAY_STREAM_WRITE_TIMEOUT | `5s` | 正数 Go duration；SSE 单次下游 `Write + Flush` 等待上限，实际写截止时间取 `min(now + StreamWriteTimeout, effectiveDeadline)` |
+| INFERGATE_GATEWAY_MAX_SSE_EVENT_BYTES | `65536` | 正整数（`<= math.MaxInt32`，默认 `64 KiB`）；单个 SSE 事件（含 `data: ` 与 `\n\n`）最大字节上限，超限中止流 |
+
+- **共享准入与串行推送**：Worker 侧 `GenerateStream` 与 `Generate` 共享同一个本地 `*worker.Admission` 硬上限，校验先于准入，执行器分片生成与 `stream.Send` 严格串行；Mock 流式执行器按 Unicode 码点（rune）切分文本以保护 UTF-8 多字节字符，不伪造 `usage`，并在取消或 `Send` 失败时立即退出归还名额。
+- **SSE 状态机与首帧前后边界**：Gateway 串行执行 `Recv → SSE Write → Flush`，绝不因 `GenerateStream` 建流成功就提前提交 `HTTP 200`；首帧前错误映射为统一非流式 JSON 错误；收到唯一合法 `FinalChunk` 后暂存，直到下一次 `Recv()` 确认正常 `io.EOF` 才依次输出 `finish_reason`、按需 `usage` 尾帧及唯一 `data: [DONE]`；已提交后出错若下游可写则以有界短宽限（`min(StreamWriteTimeout, 500ms)`）写出一条 `data: {"error":...}` 后立即终止，严禁补发 `[DONE]` 或自动重试。
+
 ## 2. HTTP 与 gRPC 契约
 
 - POST /v1/chat/completions 接受 Bearer Key。静态配置将客户端 Key 映射到优先级，使用独立的上游凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。

@@ -6,6 +6,18 @@
 
 暂无。
 
+## B1 · 流式推理与 SSE 背压
+
+### B1-01 · P1 · 已提交 SSE 流在请求总超时后无法写出尾错误帧与 chunked 终止块
+
+**状态**　已在真实 TCP 回归测试中实际复现并修复（`5c38b51`），待 GPT 审查。
+
+**触发与复现**　在 `06ad221` 上以真实 TCP HTTP Server 启动 Gateway（`RequestTimeout=200ms`、`StreamWriteTimeout=5s`），上游流发出首帧提交 HTTP 200 SSE 后阻塞至总超时到期。客户端调用 `io.ReadAll(resp.Body)` 未收到 `data: {"error":{"code":"request_timeout",...}}`，反而因 TCP 连接被中途截断收到 `unexpected EOF`。
+
+**根因**　1）`failStream` 复用普通数据帧的 `writeFrame` 写出最后一条 SSE error 事件，而此时 `effectiveDeadline` 已经过去，`!now.Before(writeDeadline)` 立即返回 `context.DeadlineExceeded` 并把 `writeFailed` 置为 `true`；2）同时由于首帧写入时施加在 `net.Conn` 上的 `SetWriteDeadline` 已过期且未在 `finishRequest` 前更新或清除，Go `net/http` 无法向套接字写出 HTTP/1.1 chunked 终止块 `0\r\n\r\n`，导致客户端读到 `unexpected EOF`。
+
+**修复与回归**　`5c38b51` 在 [stream.go](../internal/gateway/stream.go) 中为已提交且下游尚未写失败的终端错误帧拆分 `writeErrorFrame`，使用严格有界的短宽限 `min(StreamWriteTimeout, 500ms)` 刷出 `data: {"error":...}\n\n`（绝不补发 `[DONE]`）；写成功后由 `clearWriteDeadlineOnCleanExit` 清除连接写截止时间使 `net/http` 正常完成 chunked 结尾，若下游已断连或慢读阻塞则仍在短宽限内有界失败退出。回归用例见 [stream_tcp_test.go](../internal/gateway/stream_tcp_test.go) 的 `TestStreamRealTCPDeadlineExceededAfterCommitEmitsSSEError`（已 10 轮 `-race` 验证）。
+
 ## A4 · Gateway 接入与端到端约束
 
 ### A4-06 · P1 · 未读请求体在提前拒绝路径阻塞响应与服务端连接收尾
