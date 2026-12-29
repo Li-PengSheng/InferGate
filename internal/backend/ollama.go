@@ -46,6 +46,14 @@ func WithOllamaMaxEventBytes(limit int) OllamaOption {
 	}
 }
 
+// WithOllamaNumThread 配置可选的 Ollama CPU 推理线程数（options.num_thread，单位：线程数）。
+// 传入 0 表示未配置并在请求 JSON 中省略该字段；负数将在 NewOllamaExecutor 中被拒绝。
+func WithOllamaNumThread(numThread int) OllamaOption {
+	return func(e *OllamaExecutor) {
+		e.numThread = numThread
+	}
+}
+
 // OllamaExecutor 实现基于 Ollama 本地 HTTP API（POST /api/chat）的 Unary 与流式执行器。
 //
 // 边界与资源所有权：
@@ -61,6 +69,7 @@ type OllamaExecutor struct {
 	transport        *http.Transport
 	maxResponseBytes int64
 	maxEventBytes    int
+	numThread        int
 }
 
 // NewOllamaExecutor 创建面向指定 baseURL（如 "http://127.0.0.1:11434"）的 OllamaExecutor。
@@ -81,6 +90,10 @@ func NewOllamaExecutor(baseURL string, opts ...OllamaOption) (*OllamaExecutor, e
 		if opt != nil {
 			opt(e)
 		}
+	}
+	if e.numThread < 0 {
+		transport.CloseIdleConnections()
+		return nil, fmt.Errorf("ollama num_thread must be non-negative, got %d", e.numThread)
 	}
 	return e, nil
 }
@@ -146,6 +159,8 @@ type ollamaChatMessage struct {
 
 type ollamaChatOptions struct {
 	NumPredict int32 `json:"num_predict"`
+	// NumThread 为可选 CPU 推理线程数；为 0（未配置）时通过 omitempty 省略，保持 Ollama 默认线程策略。
+	NumThread int `json:"num_thread,omitempty"`
 }
 
 type ollamaChatResponse struct {
@@ -388,6 +403,7 @@ func (e *OllamaExecutor) doChatRequest(ctx context.Context, req *inferencev1.Gen
 		Stream:   stream,
 		Options: ollamaChatOptions{
 			NumPredict: req.MaxTokens,
+			NumThread:  e.numThread,
 		},
 	}
 	for _, msg := range req.Messages {

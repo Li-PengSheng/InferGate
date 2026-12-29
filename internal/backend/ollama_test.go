@@ -774,3 +774,90 @@ func TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta(t *testing.T
 		}
 	})
 }
+
+func TestOllamaExecutorNumThreadOptionAndJSONPresence(t *testing.T) {
+	// B2-08 回归：验证 options.num_thread 的可选存在性语义：
+	//   1. 未配置 num_thread 时，Unary 与 Stream 请求的 JSON options 中绝不得出现 num_thread 键；
+	//   2. 显式配置 num_thread=8 时，Unary 与 Stream 请求均同时准确携带 num_predict 与 num_thread；
+	//   3. 非法负数 num_thread 在构造阶段直接返回错误。
+	t.Run("非法负数 num_thread 构造失败", func(t *testing.T) {
+		if _, err := NewOllamaExecutor("http://127.0.0.1:11434", WithOllamaNumThread(-1)); err == nil {
+			t.Fatal("NewOllamaExecutor expected error for negative num_thread, got nil")
+		}
+	})
+
+	runCheck := func(t *testing.T, numThread int, wantPresent bool) {
+		t.Helper()
+		var lastOptions map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var raw map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+				t.Errorf("decode body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			opts, _ := raw["options"].(map[string]any)
+			lastOptions = opts
+			isStream, _ := raw["stream"].(bool)
+			if !isStream {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"model":"qwen","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, `{"model":"qwen","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}`)
+		}))
+		defer srv.Close()
+
+		var opts []OllamaOption
+		if numThread > 0 {
+			opts = append(opts, WithOllamaNumThread(numThread))
+		}
+		exec, err := NewOllamaExecutor(srv.URL, opts...)
+		if err != nil {
+			t.Fatalf("NewOllamaExecutor: %v", err)
+		}
+		defer exec.Close()
+
+		assertOpts := func(mode string) {
+			t.Helper()
+			if gotPredict, ok := lastOptions["num_predict"].(float64); !ok || int32(gotPredict) != 128 {
+				t.Fatalf("%s options.num_predict = %v, want 128 (options=%v)", mode, lastOptions["num_predict"], lastOptions)
+			}
+			val, exists := lastOptions["num_thread"]
+			if wantPresent {
+				if !exists {
+					t.Fatalf("%s options missing num_thread (options=%v)", mode, lastOptions)
+				}
+				if gotThread, ok := val.(float64); !ok || int(gotThread) != numThread {
+					t.Fatalf("%s options.num_thread = %v, want %d", mode, val, numThread)
+				}
+			} else if exists {
+				t.Fatalf("%s options unexpectedly included num_thread=%v when unset", mode, val)
+			}
+		}
+
+		req := &inferencev1.GenerateRequest{
+			Model:     "qwen",
+			MaxTokens: 128,
+			Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+		}
+		if _, err := exec.Generate(context.Background(), req); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		assertOpts("unary")
+
+		lastOptions = nil
+		if err := exec.GenerateStream(context.Background(), req, func(*inferencev1.GenerateChunk) error { return nil }); err != nil {
+			t.Fatalf("GenerateStream: %v", err)
+		}
+		assertOpts("stream")
+	}
+
+	t.Run("未设置 num_thread 时 Unary 与 Stream JSON 字段真正缺失", func(t *testing.T) {
+		runCheck(t, 0, false)
+	})
+	t.Run("设置 num_thread=8 时 Unary 与 Stream 均携带 num_predict 与 num_thread", func(t *testing.T) {
+		runCheck(t, 8, true)
+	})
+}

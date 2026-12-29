@@ -660,3 +660,129 @@ func TestGatewayWorkerOllamaStreamInvalidFinalUsageBoundaries(t *testing.T) {
 		waitWorkerActiveZero(t)
 	})
 }
+
+func TestGatewayWorkerOllamaNumThreadPropagation(t *testing.T) {
+	// B2-08 真实双进程 TCP 验证：
+	//   1. Worker 配置 INFERGATE_WORKER_OLLAMA_NUM_THREAD=8 时，Unary 与 Stream 发往受控 Ollama 的
+	//      JSON options 均同时携带 num_predict 与 num_thread=8；
+	//   2. 外部 OpenAI 请求尝试直接传入 num_thread 字段被 Gateway 严格拒绝（400）；
+	//   3. 未配置 INFERGATE_WORKER_OLLAMA_NUM_THREAD 时，Ollama 收到的 options 不包含 num_thread 键。
+	runWithEnv := func(t *testing.T, numThreadEnv string, wantThread int) {
+		t.Helper()
+		var mu sync.Mutex
+		var seen []map[string]any
+
+		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var raw map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			opts, _ := raw["options"].(map[string]any)
+			mu.Lock()
+			seen = append(seen, opts)
+			mu.Unlock()
+
+			isStream, _ := raw["stream"].(bool)
+			if !isStream {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"model":"qwen2.5:0.5b","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:0.5b","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}`)
+		}))
+		defer ollamaSrv.Close()
+
+		wkOverrides := map[string]string{
+			config.EnvWorkerBackend:       config.WorkerBackendOllama,
+			config.EnvWorkerOllamaBaseURL: ollamaSrv.URL,
+		}
+		if numThreadEnv != "" {
+			wkOverrides[config.EnvWorkerOllamaNumThread] = numThreadEnv
+		}
+
+		c := startDualProcessCluster(
+			t,
+			map[string]string{
+				config.EnvGatewayModelAlias:       "local-chat",
+				config.EnvGatewayUpstreamModel:    "qwen2.5:0.5b",
+				config.EnvGatewayDefaultMaxTokens: "64",
+				config.EnvGatewayMaxOutputTokens:  "256",
+			},
+			wkOverrides,
+		)
+
+		// 1. 外部请求不得注入 num_thread。
+		statusCode, _, body, err := doChatRequest(
+			t,
+			context.Background(),
+			c.httpClient,
+			c.gwAddr,
+			"Bearer "+testGatewayAPIKey,
+			strings.NewReader(`{"model":"local-chat","messages":[{"role":"user","content":"hi"}],"num_thread":14}`),
+			false,
+		)
+		if err != nil {
+			t.Fatalf("doChatRequest unknown field: %v", err)
+		}
+		if statusCode != http.StatusBadRequest {
+			t.Fatalf("external num_thread status = %d, want 400 (body=%s)", statusCode, string(body))
+		}
+
+		// 2. Unary 请求。
+		statusCode, _, body, err = doChatRequest(
+			t,
+			context.Background(),
+			c.httpClient,
+			c.gwAddr,
+			"Bearer "+testGatewayAPIKey,
+			strings.NewReader(`{"model":"local-chat","messages":[{"role":"user","content":"hi"}],"max_tokens":32}`),
+			false,
+		)
+		if err != nil || statusCode != http.StatusOK {
+			t.Fatalf("unary = (%d, %s, %v), want 200", statusCode, string(body), err)
+		}
+
+		// 3. Stream 请求。
+		sResp, err := doOpenStreamRequest(t, context.Background(), c.httpClient, c.gwAddr,
+			`{"model":"local-chat","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"stream":true}`)
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+		defer sResp.Body.Close()
+		sRaw, _ := io.ReadAll(sResp.Body)
+		if sResp.StatusCode != http.StatusOK || !strings.Contains(string(sRaw), "data: [DONE]") {
+			t.Fatalf("stream = (%d, %s), want 200 + [DONE]", sResp.StatusCode, string(sRaw))
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) != 2 {
+			t.Fatalf("seen requests = %d, want 2 (unary + stream)", len(seen))
+		}
+		for i, opts := range seen {
+			if gotPred, ok := opts["num_predict"].(float64); !ok || int(gotPred) != 32 {
+				t.Fatalf("req[%d] num_predict = %v, want 32", i, opts["num_predict"])
+			}
+			val, exists := opts["num_thread"]
+			if wantThread > 0 {
+				if !exists {
+					t.Fatalf("req[%d] missing num_thread, want %d (opts=%v)", i, wantThread, opts)
+				}
+				if got, ok := val.(float64); !ok || int(got) != wantThread {
+					t.Fatalf("req[%d] num_thread = %v, want %d", i, val, wantThread)
+				}
+			} else if exists {
+				t.Fatalf("req[%d] unexpectedly had num_thread=%v when unset", i, val)
+			}
+		}
+	}
+
+	t.Run("显式配置 INFERGATE_WORKER_OLLAMA_NUM_THREAD=8 透传至 Unary 与 Stream", func(t *testing.T) {
+		runWithEnv(t, "8", 8)
+	})
+	t.Run("未配置 INFERGATE_WORKER_OLLAMA_NUM_THREAD 时缺失该字段", func(t *testing.T) {
+		runWithEnv(t, "", 0)
+	})
+}

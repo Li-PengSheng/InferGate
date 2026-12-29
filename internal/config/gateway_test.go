@@ -51,6 +51,7 @@ var allConfigEnvKeys = []string{
 	EnvWorkerShutdownTimeout,
 	EnvWorkerBackend,
 	EnvWorkerOllamaBaseURL,
+	EnvWorkerOllamaNumThread,
 }
 
 func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {

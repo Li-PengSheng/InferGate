@@ -119,10 +119,13 @@ mise exec -- protoc-gen-go-grpc --version
 | Worker | `INFERGATE_WORKER_GRPC_ADDR` | `:50051` | Worker 内部 gRPC 监听地址（`InferenceService` + 标准 `Health`） |
 | Worker | `INFERGATE_WORKER_BACKEND` | `mock` | Worker 执行器类型（`mock` 或 `ollama`，单进程仅启用一种） |
 | Worker | `INFERGATE_WORKER_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama 本地 HTTP API 基础地址（B2 工程初值） |
+| Worker | `INFERGATE_WORKER_OLLAMA_NUM_THREAD` | 未设置（省略） | 可选 Ollama CPU 推理线程数（单位：线程数，正整数 `<= 2147483647`）；未设置时不传 `options.num_thread`，与 `INFERGATE_WORKER_MAX_CONCURRENCY`（并发请求上限）相互独立，仅作用于 `ollama` 后端 |
 | Worker | `INFERGATE_WORKER_MAX_CONCURRENCY` | `4` | 单实例本地硬并发执行上限，范围 `[1, 2147483647]` |
 | Worker | `INFERGATE_WORKER_MOCK_DELAY` | `1s` | Mock 执行器单次模拟推理时延（非负 Go duration，如 `0s`/`100ms`/`1s`） |
 | Worker | `INFERGATE_WORKER_ID` | 启动期自动生成 | 可选稳定实例 ID（同一进程生命周期内固定不变） |
 | Worker | `INFERGATE_WORKER_SHUTDOWN_TIMEOUT` | `5s` | `SIGINT`/`SIGTERM` 后管理 HTTP 与 gRPC 共享的排空停机预算（须 `> 0`） |
+
+> 真实模型配置提示：本地默认超时 `10s` 与远程默认超时 `14s` 为 A4/SPEC 工程初值。在 CPU 推理本地 Ollama 模型或调用长思考/高延迟远程模型时，请按实际模型显式调大 `INFERGATE_GATEWAY_REQUEST_TIMEOUT` 与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT`；如宿主机 CPU 推理存在线程敏感性，可在 Worker 启动时按需显式指定 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`（详见 [docs/verification/B2.md](docs/verification/B2.md) 与 [docs/ISSUES.md](docs/ISSUES.md) `B2-08`/`B2-10`）。
 
 ## 运行与验证
 

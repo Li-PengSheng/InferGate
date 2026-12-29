@@ -95,6 +95,7 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 |---|---|---|---|
 | Worker | INFERGATE_WORKER_BACKEND | `mock` | 单进程唯一执行器类型，仅允许 `mock` 或 `ollama` |
 | Worker | INFERGATE_WORKER_OLLAMA_BASE_URL | `http://127.0.0.1:11434` | Ollama HTTP 基础地址（仅允许 `http`/`https`，禁止内嵌凭据、查询串、片段与通配 IP） |
+| Worker | INFERGATE_WORKER_OLLAMA_NUM_THREAD | 未设置（省略） | 可选 Ollama CPU 推理线程数（单位：线程数，范围 `[1, math.MaxInt32]`）；未设置时不向 Ollama `options` 写入 `num_thread`；仅作用于 `ollama` 后端，禁止由外部请求覆盖 |
 | Gateway | INFERGATE_GATEWAY_REMOTE_BASE_URL | 未启用 | 远程 OpenAI 兼容 API 基础地址（拼接 `/chat/completions`）；任一 `INFERGATE_GATEWAY_REMOTE_*` 出现即启用远程池并强制校验必填项 |
 | Gateway | INFERGATE_GATEWAY_REMOTE_API_KEY | 启用时必填 | 远程上游独立 Bearer 密钥；严禁复用或透传 Gateway 对外 `API_KEY` |
 | Gateway | INFERGATE_GATEWAY_REMOTE_MODEL_ALIAS | `remote-chat` | 远程池对外模型别名，严禁与本地池 `INFERGATE_GATEWAY_MODEL_ALIAS` 重复 |
@@ -105,6 +106,7 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 | Gateway | INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT | `14s` | 远程池端到端总超时预算（须 `> 0`） |
 
 - **后端安全与边界**：Ollama 与远程兼容客户端均复用共享 `http.Client`/`Transport`、禁用 HTTP 自动重定向（防止 3xx 跳转泄露上游凭据）、不做业务自动重试，并施加非流式响应体上限（`4 MiB`）与流式单事件上限（`256 KiB`）及 UTF-8/孤立代理项校验；Ollama 执行器在准入前明确拒绝不支持的 `tools`/`tool_calls`/`tool` 消息（返回 `400`），不静默丢弃字段；远程池完全独立于 Worker 健康与 Worker Admission，并直接复用 B1 唯一串行 SSE 状态机。
+- **CPU 线程数与 Worker 并发上限的区别**：`INFERGATE_WORKER_OLLAMA_NUM_THREAD` 控制 Ollama 处理单次 CPU 推理请求时的内部计算线程数（不硬编码默认线程数，也不按宿主 CPU 核数自动猜测），仅在 Worker 启动时显式设置；`INFERGATE_WORKER_MAX_CONCURRENCY` 控制单个 Worker 实例同时准入的并发请求数。真实 CPU 推理或远程长回复场景下，本地默认 `10s` 与远程默认 `14s` 超时初值可能不足，需按具体模型与硬件显式覆盖 `INFERGATE_GATEWAY_REQUEST_TIMEOUT` 与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT`。
 
 ## 2. HTTP 与 gRPC 契约
 

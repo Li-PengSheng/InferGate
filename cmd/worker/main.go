@@ -88,13 +88,20 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		exec = mockExec
 		backendLog = []any{"backend", cfg.Backend, "mock_delay", cfg.MockDelay.String()}
 	case config.WorkerBackendOllama:
-		ollamaExec, err := backend.NewOllamaExecutor(cfg.OllamaBaseURL)
+		var ollamaOpts []backend.OllamaOption
+		if cfg.OllamaNumThread > 0 {
+			ollamaOpts = append(ollamaOpts, backend.WithOllamaNumThread(cfg.OllamaNumThread))
+		}
+		ollamaExec, err := backend.NewOllamaExecutor(cfg.OllamaBaseURL, ollamaOpts...)
 		if err != nil {
 			return fmt.Errorf("init worker ollama executor: %w", err)
 		}
 		exec = ollamaExec
 		closeExec = ollamaExec.Close
 		backendLog = []any{"backend", cfg.Backend, "ollama_base_url", cfg.OllamaBaseURL}
+		if cfg.OllamaNumThread > 0 {
+			backendLog = append(backendLog, "ollama_num_thread", cfg.OllamaNumThread)
+		}
 	default:
 		return fmt.Errorf("unsupported worker backend %q", cfg.Backend)
 	}
