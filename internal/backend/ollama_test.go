@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -418,4 +419,156 @@ func TestOllamaExecutorContextCancellationAbortsUpstreamHTTP(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("upstream ollama HTTP handler did not observe cancellation")
 	}
+}
+
+func TestOllamaExecutorStrictStreamValidationAndUsageOverflow(t *testing.T) {
+	// P1-02 回归：严禁把 {}、{"done":false}、{"done":true} 或缺失 message/done/role/content 的非法事件
+	// 自动补全为合法的 assistant 角色帧；首帧前非法事件必须 0 帧输出并返回 ErrUpstreamProtocol。
+	invalidPreFirstFrame := []struct {
+		name  string
+		lines []string
+	}{
+		{name: "空 JSON 对象 {}", lines: []string{`{}`}},
+		{name: "仅 done=false 无 message", lines: []string{`{"done":false}`}},
+		{name: "仅 done=true 无 message", lines: []string{`{"done":true}`}},
+		{name: "空对象后接 done=true 不得伪造成功流", lines: []string{`{}`, `{"done":true}`}},
+		{name: "缺失 done 字段", lines: []string{`{"model":"qwen","message":{"role":"assistant","content":"hi"}}`}},
+		{name: "非终态缺失 message.role", lines: []string{`{"model":"qwen","message":{"content":"hi"},"done":false}`}},
+		{name: "非终态缺失 message.content", lines: []string{`{"model":"qwen","message":{"role":"assistant"},"done":false}`}},
+		{name: "非终态非法角色 user", lines: []string{`{"model":"qwen","message":{"role":"user","content":"hi"},"done":false}`}},
+	}
+
+	for _, tc := range invalidPreFirstFrame {
+		t.Run("首帧前非法事件零帧拒绝/"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				for _, l := range tc.lines {
+					_, _ = fmt.Fprintln(w, l)
+				}
+			}))
+			defer srv.Close()
+
+			exec, err := NewOllamaExecutor(srv.URL)
+			if err != nil {
+				t.Fatalf("NewOllamaExecutor: %v", err)
+			}
+			defer exec.Close()
+
+			var emitted int
+			err = exec.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "qwen",
+				MaxTokens: 64,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, func(chunk *inferencev1.GenerateChunk) error {
+				emitted++
+				return nil
+			})
+			if !errors.Is(err, worker.ErrUpstreamProtocol) {
+				t.Fatalf("GenerateStream err = %v, want worker.ErrUpstreamProtocol", err)
+			}
+			if emitted != 0 {
+				t.Fatalf("emitted = %d frames on invalid pre-first-frame payload, want 0", emitted)
+			}
+		})
+	}
+
+	t.Run("合法空内容非终态增量与终帧兼容保留", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, `{"model":"qwen","message":{"role":"assistant","content":""},"done":false}`)
+			_, _ = fmt.Fprintln(w, `{"model":"qwen","message":{"role":"assistant","content":"你好"},"done":false}`)
+			_, _ = fmt.Fprintln(w, `{"model":"qwen","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}`)
+		}))
+		defer srv.Close()
+
+		exec, err := NewOllamaExecutor(srv.URL)
+		if err != nil {
+			t.Fatalf("NewOllamaExecutor: %v", err)
+		}
+		defer exec.Close()
+
+		var text strings.Builder
+		var finalCount int
+		err = exec.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+			Model:     "qwen",
+			MaxTokens: 64,
+			Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+		}, func(chunk *inferencev1.GenerateChunk) error {
+			switch p := chunk.Payload.(type) {
+			case *inferencev1.GenerateChunk_Delta:
+				if p.Delta.Content != nil {
+					text.WriteString(*p.Delta.Content)
+				}
+			case *inferencev1.GenerateChunk_Final:
+				finalCount++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("GenerateStream unexpected err: %v", err)
+		}
+		if text.String() != "你好" || finalCount != 1 {
+			t.Fatalf("text=%q finalCount=%d, want 你好 / 1", text.String(), finalCount)
+		}
+	})
+
+	t.Run("已输出合法增量后遇到非法事件即使后续有 done=true 仍返回协议错且不发 final", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, `{"model":"qwen","message":{"role":"assistant","content":"前半"},"done":false}`)
+			_, _ = fmt.Fprintln(w, `{}`)
+			_, _ = fmt.Fprintln(w, `{"model":"qwen","message":{"role":"assistant","content":""},"done":true}`)
+		}))
+		defer srv.Close()
+
+		exec, err := NewOllamaExecutor(srv.URL)
+		if err != nil {
+			t.Fatalf("NewOllamaExecutor: %v", err)
+		}
+		defer exec.Close()
+
+		var deltas, finals int
+		err = exec.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+			Model:     "qwen",
+			MaxTokens: 64,
+			Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+		}, func(chunk *inferencev1.GenerateChunk) error {
+			switch chunk.Payload.(type) {
+			case *inferencev1.GenerateChunk_Delta:
+				deltas++
+			case *inferencev1.GenerateChunk_Final:
+				finals++
+			}
+			return nil
+		})
+		if !errors.Is(err, worker.ErrUpstreamProtocol) {
+			t.Fatalf("err = %v, want worker.ErrUpstreamProtocol", err)
+		}
+		if deltas != 1 || finals != 0 {
+			t.Fatalf("deltas=%d finals=%d, want 1 / 0", deltas, finals)
+		}
+	})
+
+	t.Run("P2-02 usage int64 求和溢出返回协议错而非负数", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"model":"qwen","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","prompt_eval_count":%d,"eval_count":1}`, int64(math.MaxInt64))
+		}))
+		defer srv.Close()
+
+		exec, err := NewOllamaExecutor(srv.URL)
+		if err != nil {
+			t.Fatalf("NewOllamaExecutor: %v", err)
+		}
+		defer exec.Close()
+
+		_, err = exec.Generate(context.Background(), &inferencev1.GenerateRequest{
+			Model:     "qwen",
+			MaxTokens: 64,
+			Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+		})
+		if !errors.Is(err, worker.ErrUpstreamProtocol) {
+			t.Fatalf("Generate overflow err = %v, want worker.ErrUpstreamProtocol", err)
+		}
+	})
 }

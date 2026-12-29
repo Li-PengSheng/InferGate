@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -150,7 +151,7 @@ type ollamaChatOptions struct {
 type ollamaChatResponse struct {
 	Model           string                `json:"model"`
 	Message         *ollamaRespMessageDTO `json:"message"`
-	Done            bool                  `json:"done"`
+	Done            *bool                 `json:"done"`
 	DoneReason      string                `json:"done_reason"`
 	PromptEvalCount *int64                `json:"prompt_eval_count"`
 	EvalCount       *int64                `json:"eval_count"`
@@ -202,8 +203,8 @@ func (e *OllamaExecutor) Generate(ctx context.Context, req *inferencev1.Generate
 	if parsed.Error != "" {
 		return nil, fmt.Errorf("%w: ollama returned error payload", worker.ErrUpstreamProtocol)
 	}
-	if !parsed.Done {
-		return nil, fmt.Errorf("%w: ollama unary response did not complete (done=false)", worker.ErrUpstreamProtocol)
+	if parsed.Done == nil || !*parsed.Done {
+		return nil, fmt.Errorf("%w: ollama unary response did not complete (done must be true)", worker.ErrUpstreamProtocol)
 	}
 	if parsed.Message == nil || parsed.Message.Role != "assistant" || parsed.Message.Content == nil {
 		return nil, fmt.Errorf("%w: ollama unary response missing valid assistant content", worker.ErrUpstreamProtocol)
@@ -299,32 +300,17 @@ func (e *OllamaExecutor) GenerateStream(ctx context.Context, req *inferencev1.Ge
 		if chunk.Error != "" {
 			return fmt.Errorf("%w: ollama stream returned error payload", worker.ErrUpstreamProtocol)
 		}
-
-		if chunk.Message != nil && chunk.Message.Role != "" && chunk.Message.Role != "assistant" {
-			return fmt.Errorf("%w: ollama stream returned non-assistant role", worker.ErrUpstreamProtocol)
+		// Ollama /api/chat 的每条合法 NDJSON 事件必须显式携带布尔字段 done；
+		// 严禁把缺失 done 的空对象 {} 或不完整帧误当成 done=false 并自动补齐 assistant 角色帧。
+		if chunk.Done == nil {
+			return fmt.Errorf("%w: ollama stream chunk missing required done field", worker.ErrUpstreamProtocol)
 		}
 
-		if !chunk.Done {
-			delta := &inferencev1.DeltaChunk{}
-			if !roleSent {
-				delta.Role = proto.String("assistant")
+		if !*chunk.Done {
+			// 非终态事件（done=false）必须显式携带 assistant message 及字符串 content（允许合法空串 ""）。
+			if chunk.Message == nil || chunk.Message.Role != "assistant" || chunk.Message.Content == nil {
+				return fmt.Errorf("%w: ollama non-final stream chunk missing valid assistant message", worker.ErrUpstreamProtocol)
 			}
-			if chunk.Message != nil && chunk.Message.Content != nil {
-				delta.Content = proto.String(*chunk.Message.Content)
-			}
-			if delta.Role != nil || delta.Content != nil {
-				if err := emit(&inferencev1.GenerateChunk{
-					Payload: &inferencev1.GenerateChunk_Delta{Delta: delta},
-				}); err != nil {
-					return err
-				}
-				roleSent = true
-			}
-			continue
-		}
-
-		// chunk.Done == true：若本终帧同时携带最后一段文本（或整条流仅此一帧包含显式空串），先发文本增量再暂存终帧。
-		if chunk.Message != nil && chunk.Message.Content != nil && (*chunk.Message.Content != "" || !roleSent) {
 			delta := &inferencev1.DeltaChunk{
 				Content: proto.String(*chunk.Message.Content),
 			}
@@ -337,6 +323,32 @@ func (e *OllamaExecutor) GenerateStream(ctx context.Context, req *inferencev1.Ge
 				return err
 			}
 			roleSent = true
+			continue
+		}
+
+		// 终态事件（done=true）：
+		//   - 若携带 message，角色必须为 assistant（不允许非法角色或缺失角色但含内容）；
+		//   - 若此前尚未收到任何合法增量帧（单帧流），本终帧必须显式提供合法 assistant message 与 content，
+		//     拒绝裸 {"done":true} 伪造成合法首帧；
+		//   - 若此前已发出过增量且终帧携带非空尾文本，先发文本增量再暂存终帧；终帧空串 content="" 则无需重复发空 delta。
+		if chunk.Message != nil {
+			if chunk.Message.Role != "assistant" {
+				return fmt.Errorf("%w: ollama final stream chunk has invalid message role", worker.ErrUpstreamProtocol)
+			}
+			if chunk.Message.Content != nil && (*chunk.Message.Content != "" || !roleSent) {
+				delta := &inferencev1.DeltaChunk{
+					Content: proto.String(*chunk.Message.Content),
+				}
+				if !roleSent {
+					delta.Role = proto.String("assistant")
+				}
+				if err := emit(&inferencev1.GenerateChunk{
+					Payload: &inferencev1.GenerateChunk_Delta{Delta: delta},
+				}); err != nil {
+					return err
+				}
+				roleSent = true
+			}
 		}
 		if !roleSent {
 			return fmt.Errorf("%w: ollama stream finished without assistant content", worker.ErrUpstreamProtocol)
@@ -447,6 +459,9 @@ func buildOllamaUsage(promptEval, evalCount *int64) (*inferencev1.Usage, error) 
 		usage.CompletionTokens = &v
 	}
 	if promptEval != nil && evalCount != nil {
+		if *promptEval > math.MaxInt64-*evalCount {
+			return nil, fmt.Errorf("%w: ollama usage total_tokens overflow", worker.ErrUpstreamProtocol)
+		}
 		total := *promptEval + *evalCount
 		usage.TotalTokens = &total
 	}
