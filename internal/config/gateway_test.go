@@ -41,6 +41,8 @@ var allConfigEnvKeys = []string{
 	EnvWorkerMockDelay,
 	EnvWorkerID,
 	EnvWorkerShutdownTimeout,
+	EnvWorkerBackend,
+	EnvWorkerOllamaBaseURL,
 }
 
 func defaultGatewayConfigForTest() GatewayConfig {

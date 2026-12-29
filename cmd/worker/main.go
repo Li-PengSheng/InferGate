@@ -74,9 +74,36 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("init worker admission: %w", err)
 	}
 
-	exec, err := backend.NewMockExecutor(cfg.MockDelay)
-	if err != nil {
-		return fmt.Errorf("init worker mock executor: %w", err)
+	var (
+		exec       worker.UnaryExecutor
+		closeExec  func() error
+		backendLog []any
+	)
+	switch cfg.Backend {
+	case config.WorkerBackendMock:
+		mockExec, err := backend.NewMockExecutor(cfg.MockDelay)
+		if err != nil {
+			return fmt.Errorf("init worker mock executor: %w", err)
+		}
+		exec = mockExec
+		backendLog = []any{"backend", cfg.Backend, "mock_delay", cfg.MockDelay.String()}
+	case config.WorkerBackendOllama:
+		ollamaExec, err := backend.NewOllamaExecutor(cfg.OllamaBaseURL)
+		if err != nil {
+			return fmt.Errorf("init worker ollama executor: %w", err)
+		}
+		exec = ollamaExec
+		closeExec = ollamaExec.Close
+		backendLog = []any{"backend", cfg.Backend, "ollama_base_url", cfg.OllamaBaseURL}
+	default:
+		return fmt.Errorf("unsupported worker backend %q", cfg.Backend)
+	}
+	if closeExec != nil {
+		defer func() {
+			if closeErr := closeExec(); closeErr != nil {
+				logger.Warn("close worker backend client failed", "err", closeErr)
+			}
+		}()
 	}
 
 	// 阶段 2：同步绑定管理 HTTP 与内部 gRPC 两个 TCP 端口。
@@ -92,15 +119,15 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("listen worker grpc on %s: %w", cfg.GRPCAddr, err)
 	}
 
-	logger.Info("worker listening",
+	logArgs := append([]any{
 		"service", serviceName,
 		"worker_id", cfg.WorkerID,
 		"admin_addr", adminLn.Addr().String(),
 		"grpc_addr", grpcLn.Addr().String(),
 		"max_concurrency", cfg.MaxConcurrency,
-		"mock_delay", cfg.MockDelay.String(),
 		"shutdown_timeout", cfg.ShutdownTimeout.String(),
-	)
+	}, backendLog...)
+	logger.Info("worker listening", logArgs...)
 
 	// 阶段 3：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
 	return serveDual(ctx, adminLn, grpcLn, cfg, adm, exec, logger)

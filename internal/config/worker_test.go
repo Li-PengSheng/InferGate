@@ -160,11 +160,85 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				}
 				tc.want.WorkerID = got.WorkerID
 			}
+			if tc.want.Backend == "" {
+				tc.want.Backend = DefaultWorkerBackend
+			}
+			if tc.want.OllamaBaseURL == "" {
+				tc.want.OllamaBaseURL = DefaultWorkerOllamaBaseURL
+			}
 			if got != tc.want {
 				t.Fatalf("LoadWorker() = %+v, want %+v", got, tc.want)
 			}
 		})
 	}
+	t.Run("合法 Ollama 后端与规范化去除末尾斜杠", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		t.Setenv(EnvWorkerBackend, WorkerBackendOllama)
+		t.Setenv(EnvWorkerOllamaBaseURL, "http://127.0.0.1:11434/")
+
+		got, err := LoadWorker()
+		if err != nil {
+			t.Fatalf("LoadWorker() unexpected error: %v", err)
+		}
+		if got.Backend != WorkerBackendOllama || got.OllamaBaseURL != "http://127.0.0.1:11434" {
+			t.Fatalf("got backend=%q url=%q, want ollama + http://127.0.0.1:11434", got.Backend, got.OllamaBaseURL)
+		}
+	})
+
+	t.Run("非法 Worker 后端与 Ollama URL 校验拒绝启动", func(t *testing.T) {
+		badCases := []struct {
+			name      string
+			env       map[string]string
+			wantField string
+		}{
+			{
+				name:      "后端类型显式空值",
+				env:       map[string]string{EnvWorkerBackend: ""},
+				wantField: EnvWorkerBackend,
+			},
+			{
+				name:      "未知后端类型",
+				env:       map[string]string{EnvWorkerBackend: "vllm"},
+				wantField: EnvWorkerBackend,
+			},
+			{
+				name:      "Ollama URL 显式空值",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: ""},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 非 http/https 协议",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "ftp://127.0.0.1:11434"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 内嵌凭据",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://user:pass@127.0.0.1:11434"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 携带查询串",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://127.0.0.1:11434?x=1"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 使用通配 IP",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://0.0.0.0:11434"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), tc.wantField) {
+					t.Fatalf("LoadWorker() err = %v, want error mentioning %s", err, tc.wantField)
+				}
+			})
+		}
+	})
 }
 
 func TestLoadWorkerValidationErrors(t *testing.T) {

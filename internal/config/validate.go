@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -269,6 +270,80 @@ func parsePositiveDuration(envKey, raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: must be a valid positive duration (e.g. 500ms, 5s)", envKey)
 	}
 	return d, nil
+}
+
+// validateHTTPBaseURL 校验指向模型后端（Ollama 或远程 OpenAI 兼容 API）的 HTTP/HTTPS 基础地址。
+//
+// 安全与格式约束：
+//   - 仅允许 http:// 或 https://，拒绝其他协议、前后空白、控制字符、内嵌凭据（user:pass@）、查询串与片段；
+//   - 必须包含明确主机且拒绝通配 IP（0.0.0.0 / ::），若显式带端口须为 [1, 65535] 十进制整数；
+//   - 规范化去除末尾多余的 '/'，便于后续统一拼接 "/api/chat" 或 "/chat/completions"。
+func validateHTTPBaseURL(envKey, raw string) (string, error) {
+	if strings.TrimSpace(raw) != raw || raw == "" {
+		return "", fmt.Errorf("%s: invalid HTTP base URL", envKey)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("%s: URL must not contain control characters", envKey)
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: invalid HTTP base URL: %w", envKey, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("%s: URL scheme must be http or https", envKey)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%s: URL must not embed credentials", envKey)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("%s: URL must not contain query string or fragment", envKey)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("%s: URL must include an explicit host", envKey)
+	}
+
+	host := u.Hostname()
+	portStr := u.Port()
+	if host == "" {
+		return "", fmt.Errorf("%s: URL must include an explicit host", envKey)
+	}
+	if portStr != "" {
+		port, err := parseStrictDecimalInt(portStr)
+		if err != nil || port < minTCPPort || port > maxTCPPort {
+			return "", fmt.Errorf("%s: URL port must be a decimal integer between %d and %d", envKey, minTCPPort, maxTCPPort)
+		}
+		if err := validateHost(envKey, u.Host, host); err != nil {
+			return "", err
+		}
+	} else {
+		// 无端口时仍按主机规则校验（IPv4/IPv6 字面量或合法 RFC 1123 主机名）。
+		if strings.HasPrefix(u.Host, "[") {
+			if !strings.HasSuffix(u.Host, "]") {
+				return "", fmt.Errorf("%s: invalid bracketed IPv6 host", envKey)
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil || !ip.Is6() {
+				return "", fmt.Errorf("%s: bracketed host must be a valid IPv6 address", envKey)
+			}
+		} else if ip, err := netip.ParseAddr(host); err == nil {
+			if !ip.Is4() {
+				return "", fmt.Errorf("%s: IPv6 host must be enclosed in brackets", envKey)
+			}
+		} else if !isValidHostname(host) {
+			return "", fmt.Errorf("%s: invalid host in URL", envKey)
+		}
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
+		return "", fmt.Errorf("%s: URL host must not use an unspecified wildcard IP", envKey)
+	}
+
+	u.Scheme = scheme
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String(), nil
 }
 
 // canonicalListenAddr 将已通过校验的监听地址规范化为“规范主机 + 十进制端口”，

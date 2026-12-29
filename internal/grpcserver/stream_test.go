@@ -3,7 +3,9 @@ package grpcserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -677,4 +679,59 @@ func TestGenerateStreamEmitProtocolGuardsAndSwallowedError(t *testing.T) {
 			t.Fatalf("ActiveRequests = %d, want 0", snap.ActiveRequests)
 		}
 	})
+}
+
+func TestBackendSentinelErrorsMapToGRPCStatusCodes(t *testing.T) {
+	// 触发条件：执行器在 Unary 与 Stream 路径分别返回 ErrModelNotFound / ErrUpstreamUnavailable / ErrUpstreamProtocol。
+	// 可观察结果：精确映射为 NotFound / Unavailable / DataLoss，不泄露内部错误文案且名额归零。
+	cases := []struct {
+		name     string
+		execErr  error
+		wantCode codes.Code
+	}{
+		{name: "模型不存在 -> NotFound", execErr: worker.ErrModelNotFound, wantCode: codes.NotFound},
+		{name: "后端不可用 -> Unavailable", execErr: worker.ErrUpstreamUnavailable, wantCode: codes.Unavailable},
+		{name: "后端协议异常 -> DataLoss", execErr: worker.ErrUpstreamProtocol, wantCode: codes.DataLoss},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &controllableDualExecutor{
+				unaryFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+					return nil, fmt.Errorf("%w: secret internal detail", tc.execErr)
+				},
+				streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+					return fmt.Errorf("%w: secret internal detail", tc.execErr)
+				},
+			}
+			env := startTestGRPCServer(t, 1, "worker-err-map", exec)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			_, err := env.client.Generate(ctx, validGenerateRequest("u-err"))
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("Unary code = %v (err=%v), want %v", status.Code(err), err, tc.wantCode)
+			}
+			if strings.Contains(err.Error(), "secret internal detail") {
+				t.Fatalf("Unary error leaked internal detail: %v", err)
+			}
+
+			st, err := env.client.GenerateStream(ctx, validGenerateRequest("s-err"))
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			_, err = st.Recv()
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("Stream code = %v (err=%v), want %v", status.Code(err), err, tc.wantCode)
+			}
+			if strings.Contains(err.Error(), "secret internal detail") {
+				t.Fatalf("Stream error leaked internal detail: %v", err)
+			}
+
+			snap, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+			if err != nil || snap.ActiveRequests != 0 {
+				t.Fatalf("GetStatus = (%+v, %v), want active=0", snap, err)
+			}
+		})
+	}
 }

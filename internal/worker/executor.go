@@ -7,9 +7,14 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 )
 
-// ErrInvalidRequest 表示传入执行器的请求内容无法处理（如缺少有效 user 文本消息）。
-// gRPC 层通过 errors.Is 识别该结构化错误并映射为 codes.InvalidArgument，禁止依赖错误文案匹配。
-var ErrInvalidRequest = errors.New("invalid inference request")
+// ErrInvalidRequest 表示传入执行器的请求内容无法处理（如缺少有效 user 文本消息或使用了当前执行器不支持的能力）。
+// gRPC 层通过 errors.Is 识别以下结构化错误并映射为对应 gRPC Status，禁止依赖错误文案匹配。
+var (
+	ErrInvalidRequest      = errors.New("invalid inference request")
+	ErrModelNotFound       = errors.New("model not found in backend")
+	ErrUpstreamUnavailable = errors.New("upstream backend unavailable")
+	ErrUpstreamProtocol    = errors.New("upstream backend protocol error")
+)
 
 // RequestValidator 定义可选的执行器专有前置校验接口。
 //
