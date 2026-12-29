@@ -122,12 +122,12 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 | `INFERGATE_GATEWAY_REMOTE_MAX_QUEUE_WAIT` | `2s` | Go duration，`> 0` | 远程模型池单次请求最长排队时间（SPEC 初值 `2s`；与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT` 取较早者） |
 
 - **请求生命周期与统一准入**：入口 `HandlerLimiter` 继续在读取请求体之前执行非阻塞准入（满载立即返回 `429 max_handlers_reached`，不进入等待队列）。请求通过鉴权、读体、校验与模型池路由后，统一提交至 `internal/scheduler`（替代此前远程池单独的 `RemoteLimiter`，避免双层并发限制），仅在取得原子容量 `Lease` 后才开始执行本地 gRPC 或远程 HTTP 调用；`Lease` 覆盖完整 Unary 或 SSE 生命周期，绝不在建流成功或输出首帧时提前归还，并在执行结束后通过唯一 `defer lease.Release()` 幂等释放并立即唤醒等待队首。
-- **单层队列与原子不变量**：每模型池仅由一个串行调度循环维护 FIFO 等待队列，使用无缓冲提交通道（绝不通过多层 buffered channel 隐式扩大等待容量），且不在队列等待期间额外派生执行协程。所有池运行数（`0 <= pool_running <= pool_capacity`）与实例预留（`0 <= local_reserved[i] <= instance_capacity[i]`）的检查与预留都在同一把短内存锁的不可分割临界区内完成（锁内严禁网络 I/O 或阻塞 channel 操作），只依据 `local_reserved` 判定余量；多池共享同一物理实例时共享唯一实例账目，释放后立即向关联等待池发送非阻塞唤醒。
+- **单层队列与原子不变量**：每模型池仅由一个串行调度循环维护 FIFO 等待队列，使用无缓冲提交通道（绝不通过多层 buffered channel 隐式扩大等待容量），且不在队列等待期间额外派生执行协程。所有池运行数（`0 <= pool_running <= pool_capacity`）与实例预留（`0 <= local_reserved[i] <= instance_capacity[i]`）的检查与预留都在同一把短内存锁的不可分割临界区内完成（锁内严禁网络 I/O 或阻塞 channel 操作），只依据 `local_reserved` 判定余量；多池共享同一物理实例时共享唯一实例账目，释放后立即向关联等待池发送非阻塞唤醒（轮转起点避免固定偏向，不宣称严格跨池公平）。每次直接准入、队首/批量派发与定时器重设均按最新时间复核，绝不复用早期时间快照；调度循环绝不执行阻塞式外部日志 I/O，入队观测仅通过有界非阻塞事件通道移交独立日志协程。
 - **错误与停机边界**：
   - `429 max_handlers_reached`：Gateway 入口 Handler 满载，未进入调度队列；
   - `429 queue_full`：目标模型池等待队列已满，未触碰后端；
   - `429 capacity_full` / `429 remote_capacity_full`：目标池显式设置 `QueueCapacity=0` 且运行满载，或 Worker 独立硬上限返回 `CAPACITY_FULL`；
-  - `504 queue_timeout`：请求超过 `MaxQueueWait` 仍在队列中等待；`504 request_timeout`：端到端总预算先于 `MaxQueueWait` 到期或执行阶段超时；排队中的流式请求超时/拒绝绝不提前提交 `HTTP 200`；
+  - `504 queue_timeout`：请求超过 `MaxQueueWait` 仍在队列中等待；`504 request_timeout`：端到端总预算先于（或等于）`MaxQueueWait` 到期或执行阶段超时；若两预算均已到期，按先到期的预算一致归类，而客户端主动断开始终维持 `cancelled` 优先；排队中的流式请求超时/拒绝绝不提前提交 `HTTP 200`；
   - `503 worker_unavailable`：池绑定实例全部已知不可派发时快速失败，不进入等待队列；
   - `503 service_shutting_down`：Gateway 收到 `SIGINT`/`SIGTERM` 时立即关闭调度器新准入并唤醒队列中未派发任务，已派发在途请求继续持有 `Lease` 并在 `httpserver.Serve` 排空窗口内完成退出。
 
