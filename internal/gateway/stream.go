@@ -178,13 +178,48 @@ func (w *sseStreamWriter) writeFrameWithDeadline(frame []byte, writeDeadline tim
 		w.writeFailed = true
 		return err
 	}
-	// 使用 http.ResponseController.Flush()（穿透 Gin ResponseWriter.Unwrap() 触发 net/http FlushError），
-	// 可将底层套接字写超时或对端断连错误直接返回，而不像 http.Flusher.Flush() 静默忽略错误。
-	if err := w.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	// 注意：不能直接调用 http.NewResponseController(w.c.Writer).Flush()。
+	// Go 1.27.5 ResponseController.Flush 的匹配顺序为 FlushError -> http.Flusher -> Unwrap；
+	// 而 Gin v1.13 的 responseWriter 实现了 http.Flusher 却未实现 FlushError，导致 rc.Flush()
+	// 会在第一层直接命中 Gin 的 Flush() 并返回 nil，从而吞掉底层 net/http.response 的 FlushError()。
+	// 此处先经 w.c.Writer.Write 完成响应头提交与字节计数，再沿 Unwrap 链优先调用底层 FlushError()。
+	if err := flushResponseWriter(w.c.Writer); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		w.writeFailed = true
 		return err
 	}
 	return nil
+}
+
+// flushResponseWriter 沿 Unwrap() 包装链优先寻找实现 FlushError() error 的底层写入器
+// （如 net/http 的 *http.response），仅当整条包装链均不支持 FlushError 时回退到 http.Flusher。
+// 调用方必须先经外层 Gin ResponseWriter 完成 WriteHeaderNow/Write，以保持 Gin 的 Written/Status/Size 一致。
+func flushResponseWriter(rw http.ResponseWriter) error {
+	var fallbackFlusher http.Flusher
+	cur := rw
+	for cur != nil {
+		if fe, ok := cur.(interface{ FlushError() error }); ok {
+			return fe.FlushError()
+		}
+		if fallbackFlusher == nil {
+			if f, ok := cur.(http.Flusher); ok {
+				fallbackFlusher = f
+			}
+		}
+		unwrapper, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		next := unwrapper.Unwrap()
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	if fallbackFlusher != nil {
+		fallbackFlusher.Flush()
+		return nil
+	}
+	return http.ErrNotSupported
 }
 
 func (w *sseStreamWriter) commitHeaders() {

@@ -600,3 +600,182 @@ func TestStreamDownstreamWriteFailureCancelsRPCImmediately(t *testing.T) {
 		t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
 	}
 }
+
+// flushErrorResponseWriter 模拟底层 net/http.response：Write 正常写入缓冲成功，
+// 仅在指定次数的 FlushError() 时返回网络错误，且实现 SetWriteDeadline 与 http.Flusher。
+// 经真实 Gin Engine（gin.responseWriter 包装）路由时，可用于验证 FlushError 未被 Gin 的 Flusher 吞掉。
+type flushErrorResponseWriter struct {
+	header      http.Header
+	code        int
+	buf         bytes.Buffer
+	flushCount  int
+	failOnFlush int
+	flushErr    error
+	flushedOld  int
+}
+
+func (w *flushErrorResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *flushErrorResponseWriter) WriteHeader(code int) {
+	if w.code == 0 {
+		w.code = code
+	}
+}
+
+func (w *flushErrorResponseWriter) Write(p []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	return w.buf.Write(p)
+}
+
+func (w *flushErrorResponseWriter) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+// Flush 实现 http.Flusher（模拟 net/http.response 同时实现 Flush 和 FlushError）；
+// 若调用方走了 Gin 的 Flusher 路径而非穿透调用 FlushError，将无法感知错误。
+func (w *flushErrorResponseWriter) Flush() {
+	w.flushedOld++
+}
+
+func (w *flushErrorResponseWriter) FlushError() error {
+	w.flushCount++
+	if w.flushCount == w.failOnFlush {
+		return w.flushErr
+	}
+	return nil
+}
+
+func TestStreamFlushErrorPropagatesThroughGinWrapper(t *testing.T) {
+	// 触发条件：通过真实 Gin NewRouter 处理 stream=true，底层 Writer 的 Write 始终成功，
+	// 仅在第 N 次 FlushError() 返回网络错误（分别覆盖 delta、终态 finish_reason 与 [DONE] 阶段）。
+	// 可观察结果：
+	//   - Gin 包装层不得吞掉底层 FlushError；
+	//   - delta 阶段 Flush 失败后立即取消 rpcCtx、停止继续 Recv、绝不补发 [DONE]；
+	//   - 终态帧阶段 Flush 失败后不继续发 usage/[DONE]，且取消 rpcCtx；
+	//   - [DONE] 阶段 Flush 失败后被调用方感知（记录失败日志），并释放 HandlerLimiter；
+	//   - 所有路径下 HandlerLimiter 均归零。
+	cases := []struct {
+		name           string
+		failOnFlush    int
+		includeUsage   bool
+		wantMaxRecvs   int32
+		wantNoDoneSent bool
+	}{
+		{
+			name:           "delta 帧 FlushError 立即取消 RPC 且不补发 DONE",
+			failOnFlush:    1,
+			includeUsage:   false,
+			wantMaxRecvs:   1,
+			wantNoDoneSent: true,
+		},
+		{
+			name:           "终态 finish_reason 帧 FlushError 后不再发送 usage 与 DONE",
+			failOnFlush:    2,
+			includeUsage:   true,
+			wantMaxRecvs:   3,
+			wantNoDoneSent: true,
+		},
+		{
+			name:           "DONE 帧 FlushError 被正确感知并记为失败",
+			failOnFlush:    4,
+			includeUsage:   true,
+			wantMaxRecvs:   3,
+			wantNoDoneSent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedRPCCtx context.Context
+			var recvCalls atomic.Int32
+			var logBuf bytes.Buffer
+			client := &stubStreamWorkerClient{
+				streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+					capturedRPCCtx = ctx
+					return &scriptedChunkStream{
+						ctx: ctx,
+						steps: []streamStep{
+							{
+								chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("delta-1")}}},
+								hook:  func(context.Context) { recvCalls.Add(1) },
+							},
+							{
+								chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{
+									FinishReason: "stop",
+									Usage:        &inferencev1.Usage{PromptTokens: proto.Int64(5), CompletionTokens: proto.Int64(2), TotalTokens: proto.Int64(7)},
+								}}},
+								hook: func(context.Context) { recvCalls.Add(1) },
+							},
+							{
+								err:  io.EOF,
+								hook: func(context.Context) { recvCalls.Add(1) },
+							},
+						},
+					}, nil
+				},
+			}
+
+			limiter, err := NewHandlerLimiter(2)
+			if err != nil {
+				t.Fatalf("NewHandlerLimiter: %v", err)
+			}
+			r, err := NewRouter(RouterConfig{
+				ServiceName:        "gateway",
+				APIKey:             testRouterAPIKey,
+				Pool:               testPoolConfig(),
+				RequestTimeout:     5 * time.Second,
+				StreamWriteTimeout: 2 * time.Second,
+				MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
+				Limiter:            limiter,
+				WorkerClient:       client,
+				StreamClient:       client,
+				Logger:             slog.New(slog.NewJSONHandler(&logBuf, nil)),
+			})
+			if err != nil {
+				t.Fatalf("NewRouter: %v", err)
+			}
+
+			body := `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`
+			if tc.includeUsage {
+				body = `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+
+			fw := &flushErrorResponseWriter{
+				failOnFlush: tc.failOnFlush,
+				flushErr:    errors.New("simulated socket flush timeout"),
+			}
+			r.ServeHTTP(fw, req)
+
+			if fw.flushedOld != 0 {
+				t.Fatalf("fallback Flusher.Flush() was called %d times; FlushError() was bypassed by Gin wrapper", fw.flushedOld)
+			}
+			if fw.flushCount != tc.failOnFlush {
+				t.Fatalf("FlushError() calls = %d, want %d", fw.flushCount, tc.failOnFlush)
+			}
+			if capturedRPCCtx == nil || !errors.Is(capturedRPCCtx.Err(), context.Canceled) {
+				t.Fatalf("rpcCtx err = %v, want context.Canceled after FlushError", capturedRPCCtx.Err())
+			}
+			if recvCalls.Load() > tc.wantMaxRecvs {
+				t.Fatalf("recvCalls = %d, want <= %d (must stop immediately on FlushError)", recvCalls.Load(), tc.wantMaxRecvs)
+			}
+			if tc.wantNoDoneSent && strings.Contains(fw.buf.String(), "[DONE]") {
+				t.Fatalf("FlushError before DONE must not emit [DONE]: %s", fw.buf.String())
+			}
+			if !strings.Contains(logBuf.String(), "simulated socket flush timeout") {
+				t.Fatalf("expected failure log recording flush error, got: %s", logBuf.String())
+			}
+			if limiter.Active() != 0 {
+				t.Fatalf("limiter.Active() = %d, want 0", limiter.Active())
+			}
+		})
+	}
+}
