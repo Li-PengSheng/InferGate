@@ -10,7 +10,7 @@
 
 ### C1-02 · P1 · 逐请求入队观测回调/消费协程导致的调度阻塞、停机挂起与 Lease 滞留
 
-**状态**　历经三轮复现与方案演进，最终于 `9366961` 彻底移除生产逐请求入队日志回调机制，待 GPT 最终复核确认关闭。
+**状态**　历经三轮复现与方案演进，最终于 `9366961` 彻底移除生产逐请求入队日志回调机制，已修复并经 GPT 最终复核确认关闭。
 
 **三轮触发与复现演变**　1）第一轮（`fd836c7`）：`runLoop` 内同步调用 `Config.OnEnqueue` 执行 `logger.Info`，注入阻塞回调后实测 `Submit(B)` 与 `Scheduler.Close()` 均超过 `200ms` 无法返回。2）第二轮（`5868f99`）：拆出 `cmd/gateway/main.go` 独立日志消费协程及 `defer { close(eventStop); eventWG.Wait() }`，在真实 `slog.NewJSONHandler` + 阻塞 Writer 下实测共享 Handler 互斥锁阻塞其他日志、B 超时未返回、`runWithDeps` 卡在 `httpserver.Serve` / `eventWG.Wait()`。3）第三轮（`baf64ad`）：改由 `SubmitWithEnqueueNotify` 在 HTTP 请求协程同步触发 `onEnqueued` 日志后，独立复现 `TestSchedulerR3P1BlockedOnEnqueuedStallsLeaseReleaseRepro`：A 释放后 `runLoop` 向 B 的 `resultCh` 颁发唯一 Lease（`Running=1, Queued=0`），但 B 卡在阻塞 Writer 上既无法接收 Lease 也无法响应 `ctx.Done()` 归还，导致取消 B 后请求 C 在 `200ms` 内失败（`after cancel, C err=scheduler: request deadline exceeded running=1 queued=0`；放行日志后 `running=0`）。
 
@@ -18,7 +18,7 @@
 
 ### C1-01 · P1 · 调度循环过期时间快照与锁前检查至原子预留之间的窗口
 
-**状态**　已分两轮实际复现并修复（`8d949f4`、`e2881af`、`e965d75`），待 GPT 第三轮针对性复核确认关闭。
+**状态**　已分两轮实际复现并修复（`8d949f4`、`e2881af`、`e965d75`），已修复并经 GPT 最终复核确认关闭。
 
 **触发与复现**　1）第一轮在 `fd836c7` 上运行 `TestSchedulerP1_01StaleNowRepro`，同轮复用早期 `now` 快照导致已超期 `2s > 1s` 的等待者取得有效 `Lease`。2）第二轮在 `5868f99` 上运行白盒锁窗口复现 `TestSchedulerR2P1_01LockWindowRepro`（`direct=true, capacity=1`，先持 `capMu` 让 `dispatchFront` 在锁前读到未过期时间，解锁前推进时钟至 `base+2s`）：实测 `2s elapsed before lock acquired; maxQueueWait=1s lease=true err=<nil>`，确认锁前 `head.waitErr(now)` 与后续 `tryReserve()` 获取 `capMu` 之间仍存在过期窗口。
 
