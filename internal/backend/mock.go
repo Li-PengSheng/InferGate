@@ -1,11 +1,12 @@
 // Package backend 实现 Worker 侧的推理执行器。
 //
-// A3 阶段仅提供确定性回显的 MockExecutor，用于验证并发控制、取消传播与端到端 RPC 链路；
-// 不包含 Ollama、远程 HTTP 或真实 GPU 推理逻辑。
+// 当前阶段提供确定性回显的 MockExecutor（同时支持 Unary Generate 与流式 GenerateStream），
+// 用于验证并发控制、流式分片、取消传播与端到端 RPC 链路；不包含 Ollama、远程 HTTP 或真实 GPU 推理逻辑。
 package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,8 +15,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// defaultMockStreamChunkRunes 是 Mock 流式回显按 Unicode 码点切分的默认每片大小（工程初值，非模型分词）。
+// 按 rune 切分可确保中文与多字节 Emoji 绝不会在 UTF-8 字节中间被截断。
+const defaultMockStreamChunkRunes = 4
+
 var (
 	_ worker.UnaryExecutor    = (*MockExecutor)(nil)
+	_ worker.StreamExecutor   = (*MockExecutor)(nil)
 	_ worker.RequestValidator = (*MockExecutor)(nil)
 )
 
@@ -61,20 +67,7 @@ func (m *MockExecutor) Generate(ctx context.Context, req *inferencev1.GenerateRe
 	}
 
 	// 使用可取消 timer 响应 RPC Context 取消与 deadline；defer Stop 防止提前退出时 timer 泄漏。
-	if m.delay > 0 {
-		timer := time.NewTimer(m.delay)
-		defer timer.Stop()
-
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-
-	// 若 timer.C 与 ctx.Done() 在同一时刻同时就绪，select 可能随机选中 timer.C；
-	// 再次检查 ctx.Err() 可避免向已取消/已超时的调用方误返回成功响应。
-	if err := ctx.Err(); err != nil {
+	if err := waitWithContext(ctx, m.delay); err != nil {
 		return nil, err
 	}
 
@@ -87,6 +80,122 @@ func (m *MockExecutor) Generate(ctx context.Context, req *inferencev1.GenerateRe
 		FinishReason: "stop",
 		Usage:        nil,
 	}, nil
+}
+
+// GenerateStream 以确定性、UTF-8 码点安全的方式分片回显最后一条 user 消息。
+//
+// 推送顺序与边界约定：
+//   - 先检查 ctx 与输入合法性，非法请求绝不推送任何帧；
+//   - 将 m.delay 按分片数均摊，在首片推送前即等待首段时延（保留首帧前超时可测性），
+//     在后续分片之间继续分段等待（允许客户端在流完成前读取增量并验证中途取消/排空）；
+//   - 首帧推送纯角色增量（role="assistant", content=nil），随后按 rune 分片推送 content 增量
+//     （显式空串 "" 保留为非 nil 空串帧），最后推送唯一 FinalChunk（finish_reason="stop", usage=nil）；
+//   - 任一等待被 ctx 取消或 emit 返回错误时立即停止生成并返回，不继续推送后续分片。
+func (m *MockExecutor) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+	if emit == nil {
+		return errors.New("stream emitter must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	content, err := extractLastUserContent(req)
+	if err != nil {
+		return err
+	}
+
+	chunks := splitUTF8Runes(content, defaultMockStreamChunkRunes)
+	stepCount := len(chunks)
+	baseStep := m.delay / time.Duration(stepCount)
+	remainder := m.delay % time.Duration(stepCount)
+
+	for i, part := range chunks {
+		stepDelay := baseStep
+		if i == stepCount-1 {
+			stepDelay += remainder
+		}
+		if err := waitWithContext(ctx, stepDelay); err != nil {
+			return err
+		}
+
+		// 首片就绪时先发送独立角色增量帧（content 保持 nil），再发送首个文本增量帧，
+		// 严格保留 optional role 与 optional content 的存在性语义。
+		if i == 0 {
+			if err := emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Delta{
+					Delta: &inferencev1.DeltaChunk{
+						Role: proto.String("assistant"),
+					},
+				},
+			}); err != nil {
+				return err
+			}
+		}
+
+		if err := emit(&inferencev1.GenerateChunk{
+			Payload: &inferencev1.GenerateChunk_Delta{
+				Delta: &inferencev1.DeltaChunk{
+					Content: proto.String(part),
+				},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return emit(&inferencev1.GenerateChunk{
+		Payload: &inferencev1.GenerateChunk_Final{
+			Final: &inferencev1.FinalChunk{
+				FinishReason: "stop",
+				Usage:        nil,
+			},
+		},
+	})
+}
+
+// waitWithContext 使用可取消 timer 等待 d；d <= 0 时不分配定时器但仍检查 ctx.Err()。
+func waitWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// 若 timer.C 与 ctx.Done() 在同一时刻同时就绪，select 可能随机选中 timer.C；
+	// 再次检查 ctx.Err() 可避免向已取消/已超时的调用方误返回成功响应。
+	return ctx.Err()
+}
+
+// splitUTF8Runes 按 Unicode 码点（rune）切分文本，避免任意字节切分破坏中文或多字节 Emoji。
+// 显式空串返回 []string{""}，使流式路径仍能保留一条显式空串 content 增量帧。
+func splitUTF8Runes(s string, maxRunes int) []string {
+	if s == "" {
+		return []string{""}
+	}
+	if maxRunes <= 0 {
+		return []string{s}
+	}
+	runes := []rune(s)
+	out := make([]string, 0, (len(runes)+maxRunes-1)/maxRunes)
+	for start := 0; start < len(runes); start += maxRunes {
+		end := start + maxRunes
+		if end > len(runes) {
+			end = len(runes)
+		}
+		out = append(out, string(runes[start:end]))
+	}
+	return out
 }
 
 // extractLastUserContent 提取请求中最后一条 role == "user" 消息的原始 UTF-8 内容。

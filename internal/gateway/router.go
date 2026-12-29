@@ -43,13 +43,19 @@ type UnaryWorkerClient interface {
 
 // RouterConfig 装配 Gateway Gin HTTP 路由所需的依赖与静态池配置。
 type RouterConfig struct {
-	ServiceName    string
-	APIKey         string
-	Pool           StaticPoolConfig
-	RequestTimeout time.Duration
-	Limiter        *HandlerLimiter
-	WorkerClient   UnaryWorkerClient
-	Logger         *slog.Logger
+	ServiceName        string
+	APIKey             string
+	Pool               StaticPoolConfig
+	RequestTimeout     time.Duration
+	StreamWriteTimeout time.Duration
+	MaxSSEEventBytes   int
+	Limiter            *HandlerLimiter
+	WorkerClient       UnaryWorkerClient
+	// StreamClient 可选；未单独注入时若 WorkerClient 同时实现了 StreamWorkerClient 则自动复用。
+	StreamClient StreamWorkerClient
+	// Now 可选时钟注入（默认 time.Now），供单元测试以可控时钟确定性验证截止时间边界。
+	Now    func() time.Time
+	Logger *slog.Logger
 }
 
 var fallbackReqSeq atomic.Uint64
@@ -87,6 +93,20 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	if cfg.WorkerClient == nil {
 		return nil, errors.New("gateway: worker client is required")
 	}
+	if cfg.StreamClient == nil {
+		if sc, ok := cfg.WorkerClient.(StreamWorkerClient); ok {
+			cfg.StreamClient = sc
+		}
+	}
+	if cfg.StreamWriteTimeout <= 0 {
+		cfg.StreamWriteTimeout = DefaultStreamWriteTimeout
+	}
+	if cfg.MaxSSEEventBytes <= 0 {
+		cfg.MaxSSEEventBytes = DefaultMaxSSEEventBytes
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -106,7 +126,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		return nil, fmt.Errorf("gateway: disable trusted proxies: %w", err)
 	}
 
-	engine.Use(requestIDAndEntryDeadlineMiddleware(cfg.RequestTimeout))
+	engine.Use(requestIDAndEntryDeadlineMiddleware(cfg.RequestTimeout, cfg.Now))
 	engine.Use(safeRecoveryMiddleware(cfg.Logger))
 
 	engine.NoRoute(func(c *gin.Context) {
@@ -150,11 +170,11 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 //
 // 绝不信任客户端发来的 X-Request-ID，防止日志伪造或跨请求碰撞；
 // 同时把响应头提前写入，确保后续 400/401/404/413/429/5xx 均携带一致的 X-Request-ID。
-func requestIDAndEntryDeadlineMiddleware(requestTimeout time.Duration) gin.HandlerFunc {
+func requestIDAndEntryDeadlineMiddleware(requestTimeout time.Duration, nowFn func() time.Time) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		reqID := newRequestID()
 		c.Set(ctxKeyRequestID, reqID)
-		c.Set(ctxKeyEntryDeadline, time.Now().Add(requestTimeout))
+		c.Set(ctxKeyEntryDeadline, nowFn().Add(requestTimeout))
 		c.Writer.Header().Set(HeaderRequestID, reqID)
 		c.Next()
 	}
@@ -250,7 +270,7 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 		// 计算端到端有效截止时间：取入口锚定时间（entryDeadline）与调用方 reqCtx 已有截止时间中较早者。
 		// 该截止时间同时约束后续的“请求体读取阶段”和“Worker gRPC 调用阶段”，
 		// 避免慢速请求体在进入 RPC 之前绕过总超时预算长期占用入口 Handler 名额。
-		effectiveDeadline := entryDeadlineFromContext(c, cfg.RequestTimeout)
+		effectiveDeadline := entryDeadlineFromContext(c, cfg.RequestTimeout, cfg.Now)
 		if ctxDeadline, ok := reqCtx.Deadline(); ok && ctxDeadline.Before(effectiveDeadline) {
 			effectiveDeadline = ctxDeadline
 		}
@@ -267,7 +287,7 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
 		}
-		if !time.Now().Before(effectiveDeadline) {
+		if !cfg.Now().Before(effectiveDeadline) {
 			closeHTTP1ConnIfUnreadBody(c)
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
@@ -299,8 +319,8 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			)
 		}
 
-		// 阶段 2：严格解码外部 JSON、校验参数、映射静态模型别名并一次性解析 max_tokens。
-		pbReq, apiErr := DecodeAndConvertRequest(c.Request.Body, reqID, cfg.Pool)
+		// 阶段 2：严格解码外部 JSON、校验参数、映射静态模型别名并一次性解析 max_tokens 与流式选项。
+		parsed, apiErr := DecodeAndParseRequest(c.Request.Body, reqID, cfg.Pool)
 		if readDeadlineSet {
 			// 请求体读取结束后立即清除读截止时间，避免残留截止时间污染：
 			//   1) net/http 在 RPC 期间的后台客户端断连探测；
@@ -350,8 +370,14 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			return
 		}
 
-		// 阶段 4：通过复用的共享 ClientConn 调用 Worker Generate Unary RPC。
-		pbResp, err := cfg.WorkerClient.Generate(rpcCtx, pbReq)
+		// 阶段 4（流式分支）：通过复用的共享 ClientConn 调用 Worker GenerateStream，并按 SSE 状态机串行交付。
+		if parsed.Stream {
+			serveStreamCompletion(c, cfg, cfg.StreamClient, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+			return
+		}
+
+		// 阶段 4（非流式分支）：通过复用的共享 ClientConn 调用 Worker Generate Unary RPC。
+		pbResp, err := cfg.WorkerClient.Generate(rpcCtx, parsed.Generate)
 		if err != nil {
 			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
 			if clientCanceled {
@@ -450,13 +476,13 @@ func requestIDFromContext(c *gin.Context) string {
 	return ""
 }
 
-func entryDeadlineFromContext(c *gin.Context, fallback time.Duration) time.Time {
+func entryDeadlineFromContext(c *gin.Context, fallback time.Duration, nowFn func() time.Time) time.Time {
 	if v, ok := c.Get(ctxKeyEntryDeadline); ok {
 		if t, ok := v.(time.Time); ok {
 			return t
 		}
 	}
-	return time.Now().Add(fallback)
+	return nowFn().Add(fallback)
 }
 
 func newRequestID() string {

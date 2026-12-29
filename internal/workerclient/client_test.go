@@ -2,6 +2,8 @@ package workerclient
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type countingListener struct {
@@ -30,8 +33,30 @@ func (l *countingListener) Accept() (net.Conn, error) {
 
 type stubInferenceServer struct {
 	inferencev1.UnimplementedInferenceServiceServer
-	getStatusCalls atomic.Int32
-	generateFn     func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	getStatusCalls   atomic.Int32
+	generateFn       func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	generateStreamFn func(req *inferencev1.GenerateRequest, stream grpc.ServerStreamingServer[inferencev1.GenerateChunk]) error
+}
+
+func (s *stubInferenceServer) GenerateStream(req *inferencev1.GenerateRequest, stream grpc.ServerStreamingServer[inferencev1.GenerateChunk]) error {
+	if s.generateStreamFn != nil {
+		return s.generateStreamFn(req, stream)
+	}
+	if err := stream.Send(&inferencev1.GenerateChunk{
+		Payload: &inferencev1.GenerateChunk_Delta{
+			Delta: &inferencev1.DeltaChunk{
+				Role:    proto.String("assistant"),
+				Content: proto.String("stream:" + req.GetRequestId()),
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	return stream.Send(&inferencev1.GenerateChunk{
+		Payload: &inferencev1.GenerateChunk_Final{
+			Final: &inferencev1.FinalChunk{FinishReason: "stop"},
+		},
+	})
 }
 
 func (s *stubInferenceServer) Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
@@ -378,4 +403,275 @@ func TestClientValidationAndIdempotentClose(t *testing.T) {
 	if _, err := client.Generate(ctx, sampleGenerateRequest("after-close")); err == nil {
 		t.Fatal("Generate after Close expected error, got nil")
 	}
+}
+
+func TestClientGenerateStreamReusesSingleConnWithUnary(t *testing.T) {
+	// 触发条件：在同一个 Client 上并发执行 Unary Generate 与多路 GenerateStream。
+	// 可观察结果：所有调用共享唯一 TCP 连接（Accept == 1），无每请求 GetStatus 探测，且流式读到完整增量、终帧与 EOF。
+	stub := &stubInferenceServer{}
+	addr, ln := startStubGRPCServer(t, stub)
+
+	client, err := New(addr)
+	if err != nil {
+		t.Fatalf("New(%q): %v", addr, err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 10)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := client.Generate(ctx, sampleGenerateRequest("u")); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			st, err := client.GenerateStream(ctx, sampleGenerateRequest("s"))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			var gotDelta, gotFinal bool
+			for {
+				chunk, rErr := st.Recv()
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				if rErr != nil {
+					errCh <- rErr
+					return
+				}
+				switch p := chunk.Payload.(type) {
+				case *inferencev1.GenerateChunk_Delta:
+					if p.Delta.GetContent() == "stream:s" {
+						gotDelta = true
+					}
+				case *inferencev1.GenerateChunk_Final:
+					if p.Final.GetFinishReason() == "stop" {
+						gotFinal = true
+					}
+				}
+			}
+			if !gotDelta || !gotFinal {
+				errCh <- errors.New("stream missing expected delta or final")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent unary/stream failed: %v", err)
+	}
+
+	if got := ln.accepts.Load(); got != 1 {
+		t.Fatalf("TCP Accept count = %d, want 1", got)
+	}
+	if got := stub.getStatusCalls.Load(); got != 0 {
+		t.Fatalf("GetStatus calls = %d, want 0", got)
+	}
+}
+
+func TestClientGenerateStreamSingleCancelDoesNotAffectSibling(t *testing.T) {
+	// 触发条件：复用同一 ClientConn 并发发起流 A 与流 B，在中途仅取消流 A 的 ctx。
+	// 可观察结果：流 A 立即取消并通知服务端，流 B 在放行后正常读到终帧与 EOF，且底层连接始终为 1 条。
+	aEntered := make(chan struct{})
+	bEntered := make(chan struct{})
+	aCanceled := make(chan struct{})
+	releaseB := make(chan struct{})
+
+	stub := &stubInferenceServer{
+		generateStreamFn: func(req *inferencev1.GenerateRequest, stream grpc.ServerStreamingServer[inferencev1.GenerateChunk]) error {
+			ctx := stream.Context()
+			switch req.GetRequestId() {
+			case "stream-a":
+				close(aEntered)
+				<-ctx.Done()
+				close(aCanceled)
+				return status.FromContextError(ctx.Err()).Err()
+			case "stream-b":
+				close(bEntered)
+				select {
+				case <-releaseB:
+					if err := stream.Send(&inferencev1.GenerateChunk{
+						Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("b-delta")}},
+					}); err != nil {
+						return err
+					}
+					return stream.Send(&inferencev1.GenerateChunk{
+						Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+					})
+				case <-ctx.Done():
+					return status.FromContextError(ctx.Err()).Err()
+				}
+			default:
+				return status.Error(codes.InvalidArgument, "unexpected id")
+			}
+		},
+	}
+
+	addr, ln := startStubGRPCServer(t, stub)
+	client, err := New(addr)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctxA, cancelA := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelA()
+	stA, err := client.GenerateStream(ctxA, sampleGenerateRequest("stream-a"))
+	if err != nil {
+		t.Fatalf("GenerateStream(A): %v", err)
+	}
+	errACh := make(chan error, 1)
+	go func() {
+		_, rErr := stA.Recv()
+		errACh <- rErr
+	}()
+
+	ctxB, cancelB := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelB()
+	stB, err := client.GenerateStream(ctxB, sampleGenerateRequest("stream-b"))
+	if err != nil {
+		t.Fatalf("GenerateStream(B): %v", err)
+	}
+	errBCh := make(chan error, 1)
+	go func() {
+		for {
+			_, rErr := stB.Recv()
+			if errors.Is(rErr, io.EOF) {
+				errBCh <- nil
+				return
+			}
+			if rErr != nil {
+				errBCh <- rErr
+				return
+			}
+		}
+	}()
+
+	<-aEntered
+	<-bEntered
+	cancelA()
+
+	select {
+	case errA := <-errACh:
+		if status.Code(errA) != codes.Canceled {
+			t.Fatalf("stream-a code = %v, want Canceled", status.Code(errA))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream-a did not return after cancel")
+	}
+	select {
+	case <-aCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not observe stream-a cancel")
+	}
+
+	close(releaseB)
+	select {
+	case errB := <-errBCh:
+		if errB != nil {
+			t.Fatalf("stream-b failed after sibling cancel: %v", errB)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream-b did not complete")
+	}
+
+	if got := ln.accepts.Load(); got != 1 {
+		t.Fatalf("TCP Accept count = %d, want 1", got)
+	}
+}
+
+func TestClientGenerateStreamOfflineAndFirstRecvStructuredError(t *testing.T) {
+	t.Run("Worker 离线快速返回 Unavailable", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve port: %v", err)
+		}
+		offlineAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		client, err := New(offlineAddr)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		start := time.Now()
+		st, err := client.GenerateStream(ctx, sampleGenerateRequest("offline"))
+		if err == nil {
+			_, err = st.Recv()
+		}
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("code = %v (err=%v), want Unavailable", status.Code(err), err)
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("offline GenerateStream took %v, expected fail-fast", elapsed)
+		}
+	})
+
+	t.Run("建流成功但首次 Recv 返回 CAPACITY_FULL", func(t *testing.T) {
+		stub := &stubInferenceServer{
+			generateStreamFn: func(req *inferencev1.GenerateRequest, stream grpc.ServerStreamingServer[inferencev1.GenerateChunk]) error {
+				st, err := status.New(codes.ResourceExhausted, "full").WithDetails(&errdetails.ErrorInfo{
+					Reason: "CAPACITY_FULL",
+					Domain: "infergate.worker",
+				})
+				if err != nil {
+					return err
+				}
+				return st.Err()
+			},
+		}
+		addr, _ := startStubGRPCServer(t, stub)
+		client, err := New(addr)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		st, err := client.GenerateStream(ctx, sampleGenerateRequest("full"))
+		if err == nil {
+			_, err = st.Recv()
+		}
+		if status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("code = %v (err=%v), want ResourceExhausted", status.Code(err), err)
+		}
+		found := false
+		for _, d := range status.Convert(err).Details() {
+			if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetReason() == "CAPACITY_FULL" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("ErrorInfo CAPACITY_FULL missing on first Recv error: %v", status.Convert(err).Details())
+		}
+	})
+
+	t.Run("nil 请求被拒绝", func(t *testing.T) {
+		stub := &stubInferenceServer{}
+		addr, _ := startStubGRPCServer(t, stub)
+		client, err := New(addr)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		if _, err := client.GenerateStream(context.Background(), nil); err == nil {
+			t.Fatal("GenerateStream(nil) expected error")
+		}
+	})
 }

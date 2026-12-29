@@ -139,11 +139,6 @@ func TestDecodeAndConvertRequestValidation(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:       "stream=true 在 A4 明确返回 400",
-			body:       `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
-			wantStatus: http.StatusBadRequest,
-		},
-		{
 			name:       "stream 显式 null 返回 400",
 			body:       `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":null}`,
 			wantStatus: http.StatusBadRequest,
@@ -151,6 +146,11 @@ func TestDecodeAndConvertRequestValidation(t *testing.T) {
 		{
 			name:       "非流式请求携带 stream_options 返回 400",
 			body:       `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":false,"stream_options":{"include_usage":true}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "stream_options.include_usage 显式 null 返回 400",
+			body:       `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":null}}`,
 			wantStatus: http.StatusBadRequest,
 		},
 		{
@@ -219,8 +219,54 @@ func TestDecodeAndConvertRequestValidation(t *testing.T) {
 			if apiErr.Status != tc.wantStatus {
 				t.Fatalf("status = %d, want %d (err=%+v)", apiErr.Status, tc.wantStatus, apiErr)
 			}
-			if tc.name == "stream=true 在 A4 明确返回 400" && !strings.Contains(apiErr.Message, "B1") {
-				t.Fatalf("stream=true message %q should explain B1 not yet supported", apiErr.Message)
+		})
+	}
+}
+
+func TestDecodeAndParseRequestStreamingOptions(t *testing.T) {
+	pool := testPoolConfig()
+
+	cases := []struct {
+		name         string
+		body         string
+		wantStream   bool
+		wantIncUsage bool
+	}{
+		{
+			name:         "省略 stream 默认非流式",
+			body:         `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}]}`,
+			wantStream:   false,
+			wantIncUsage: false,
+		},
+		{
+			name:         "stream=true 无 stream_options",
+			body:         `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			wantStream:   true,
+			wantIncUsage: false,
+		},
+		{
+			name:         "stream=true 且 include_usage=true",
+			body:         `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
+			wantStream:   true,
+			wantIncUsage: true,
+		},
+		{
+			name:         "stream=true 且 include_usage=false",
+			body:         `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":false}}`,
+			wantStream:   true,
+			wantIncUsage: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, apiErr := DecodeAndParseRequest(strings.NewReader(tc.body), "req-stream-opt", pool)
+			if apiErr != nil {
+				t.Fatalf("unexpected error: %+v", apiErr)
+			}
+			if parsed.Stream != tc.wantStream || parsed.IncludeUsage != tc.wantIncUsage {
+				t.Fatalf("parsed = (stream=%v, includeUsage=%v), want (%v, %v)",
+					parsed.Stream, parsed.IncludeUsage, tc.wantStream, tc.wantIncUsage)
 			}
 		})
 	}

@@ -45,9 +45,18 @@ type ChatCompletionRequest struct {
 	StreamOptions *StreamOptionsDTO `json:"stream_options"`
 }
 
-// StreamOptionsDTO 表示流式请求可选参数结构（A4 尚未支持流式，但需按 SPEC 识别并校验结构）。
+// StreamOptionsDTO 表示流式请求可选参数结构（仅在 stream=true 时允许出现）。
 type StreamOptionsDTO struct {
-	IncludeUsage bool `json:"include_usage"`
+	IncludeUsage OptionalBool `json:"include_usage"`
+}
+
+// ParsedRequest 保存校验通过后的内部 GenerateRequest 与 HTTP 层流式控制标志。
+// 流式模式与 include_usage 属于外部 HTTP/SSE 语义，由 RPC 方法（Generate vs GenerateStream）与
+// Gateway SSE 状态机分别处理，不污染冻结的 GenerateRequest Protobuf 消息。
+type ParsedRequest struct {
+	Generate     *inferencev1.GenerateRequest
+	Stream       bool
+	IncludeUsage bool
 }
 
 // OptionalMaxTokens 保留 max_tokens 字段是否出现及其原始 JSON 字节。
@@ -204,23 +213,33 @@ type UsageResponseDTO struct {
 }
 
 // DecodeAndConvertRequest 完整读取请求体、严格校验外部 JSON 并一次性转换为内部 GenerateRequest。
+// 保留给仅需内部 GenerateRequest 的既有调用方与测试，内部委托给 DecodeAndParseRequest。
+func DecodeAndConvertRequest(body io.Reader, requestID string, pool StaticPoolConfig) (*inferencev1.GenerateRequest, *APIError) {
+	parsed, apiErr := DecodeAndParseRequest(body, requestID, pool)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	return parsed.Generate, nil
+}
+
+// DecodeAndParseRequest 完整读取请求体、严格校验外部 JSON 并一次性解析内部请求与流式选项。
 //
 // 之所以先 io.ReadAll(body) 再解码，是因为调用方在入口会以 http.MaxBytesReader 包装 body：
 // 若直接把 body 交给 json.Decoder，Decoder 在读完首个合法 JSON 对象后就会停止读取，
 // 从而漏掉紧跟在合法 JSON 后方的超限尾部字节（无法触发 413）或第二个 JSON 文档。
 // 先读完受限流可在不超出 1 MiB 内存的前提下完整覆盖超限与尾随数据检查。
-func DecodeAndConvertRequest(body io.Reader, requestID string, pool StaticPoolConfig) (*inferencev1.GenerateRequest, *APIError) {
+func DecodeAndParseRequest(body io.Reader, requestID string, pool StaticPoolConfig) (ParsedRequest, *APIError) {
 	rawBody, err := io.ReadAll(body)
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			return nil, newRequestTooLargeError()
+			return ParsedRequest{}, newRequestTooLargeError()
 		}
 		var netErr net.Error
 		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, newRequestTimeoutError("request body read timed out")
+			return ParsedRequest{}, newRequestTimeoutError("request body read timed out")
 		}
-		return nil, newBadRequestError("invalid_request", "failed to read request body")
+		return ParsedRequest{}, newBadRequestError("invalid_request", "failed to read request body")
 	}
 
 	// 必须在 JSON 解码前校验原始字节的 UTF-8 合法性与 JSON 字符串中的孤立代理项：
@@ -231,31 +250,31 @@ func DecodeAndConvertRequest(body io.Reader, requestID string, pool StaticPoolCo
 	//      同时保留合法 U+FFFD 文本、合法代理对（如 \uD83D\uDE80）及字面双反斜杠（\\uD800）。
 	// 该检查位于 1 MiB 完整读取之后，因此超限的非法 UTF-8 请求仍优先返回 413。
 	if !utf8.Valid(rawBody) {
-		return nil, newBadRequestError("invalid_utf8", "request body must be valid UTF-8")
+		return ParsedRequest{}, newBadRequestError("invalid_utf8", "request body must be valid UTF-8")
 	}
 
 	trimmed := bytes.TrimSpace(rawBody)
 	if len(trimmed) == 0 {
-		return nil, newBadRequestError("invalid_request", "request body must not be empty")
+		return ParsedRequest{}, newBadRequestError("invalid_request", "request body must not be empty")
 	}
 	if trimmed[0] != '{' {
-		return nil, newBadRequestError("invalid_request", "request body must be a JSON object")
+		return ParsedRequest{}, newBadRequestError("invalid_request", "request body must be a JSON object")
 	}
 	if hasLoneJSONSurrogate(trimmed) {
-		return nil, newBadRequestError("invalid_utf8", "request body contains unpaired Unicode surrogate escape")
+		return ParsedRequest{}, newBadRequestError("invalid_utf8", "request body contains unpaired Unicode surrogate escape")
 	}
 
 	var dto ChatCompletionRequest
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&dto); err != nil {
-		return nil, newBadRequestError("invalid_request", classifyJSONDecodeError(err))
+		return ParsedRequest{}, newBadRequestError("invalid_request", classifyJSONDecodeError(err))
 	}
 
 	// 确认首个合法 JSON 对象之后不存在第二个 JSON 值或多余非空白内容。
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, newBadRequestError("invalid_request", "request body must contain a single JSON object")
+		return ParsedRequest{}, newBadRequestError("invalid_request", "request body must contain a single JSON object")
 	}
 
 	return validateAndConvertDTO(&dto, requestID, pool)
@@ -361,53 +380,66 @@ func classifyJSONDecodeError(err error) string {
 	return "invalid request JSON payload"
 }
 
-func validateAndConvertDTO(dto *ChatCompletionRequest, requestID string, pool StaticPoolConfig) (*inferencev1.GenerateRequest, *APIError) {
+func validateAndConvertDTO(dto *ChatCompletionRequest, requestID string, pool StaticPoolConfig) (ParsedRequest, *APIError) {
+	var stream bool
 	if dto.Stream.Present {
 		if dto.Stream.IsNull {
-			return nil, newBadRequestError("invalid_request", "stream must be a boolean")
+			return ParsedRequest{}, newBadRequestError("invalid_request", "stream must be a boolean")
 		}
-		if dto.Stream.Value {
-			return nil, newBadRequestError("unsupported_stream", "streaming (stream=true) is not supported yet; planned for B1")
-		}
+		stream = dto.Stream.Value
 	}
+
+	var includeUsage bool
 	if dto.StreamOptions != nil {
-		return nil, newBadRequestError("invalid_request", "stream_options is only supported when stream is true")
+		if !stream {
+			return ParsedRequest{}, newBadRequestError("invalid_request", "stream_options is only supported when stream is true")
+		}
+		if dto.StreamOptions.IncludeUsage.Present {
+			if dto.StreamOptions.IncludeUsage.IsNull {
+				return ParsedRequest{}, newBadRequestError("invalid_request", "stream_options.include_usage must be a boolean")
+			}
+			includeUsage = dto.StreamOptions.IncludeUsage.Value
+		}
 	}
 
 	if dto.Model == "" || strings.TrimSpace(dto.Model) != dto.Model {
-		return nil, newBadRequestError("invalid_request", "model is required")
+		return ParsedRequest{}, newBadRequestError("invalid_request", "model is required")
 	}
 	if len(dto.Messages) == 0 {
-		return nil, newBadRequestError("invalid_request", "messages must not be empty")
+		return ParsedRequest{}, newBadRequestError("invalid_request", "messages must not be empty")
 	}
 
 	pbMessages, apiErr := convertMessagesToProto(dto.Messages)
 	if apiErr != nil {
-		return nil, apiErr
+		return ParsedRequest{}, apiErr
 	}
 	pbTools, apiErr := convertToolsToProto(dto.Tools)
 	if apiErr != nil {
-		return nil, apiErr
+		return ParsedRequest{}, apiErr
 	}
 
 	// 静态模型别名映射：客户端只允许提交配置中的对外别名，未知模型或误填内部模型名均返回 404。
 	if dto.Model != pool.ModelAlias {
-		return nil, newNotFoundError("requested model alias does not exist")
+		return ParsedRequest{}, newNotFoundError("requested model alias does not exist")
 	}
 
 	// 按 SPEC 约定，在确定目标模型池之后一次性解析最终生效的 max_tokens，
 	// 后续工作量预算（C3）、RPC 传输与后端执行共用该唯一值，不静默截断也不重复计算。
 	effectiveMaxTokens, apiErr := resolveMaxTokens(dto.MaxTokens, pool)
 	if apiErr != nil {
-		return nil, apiErr
+		return ParsedRequest{}, apiErr
 	}
 
-	return &inferencev1.GenerateRequest{
-		RequestId: requestID,
-		Model:     pool.UpstreamModel,
-		Messages:  pbMessages,
-		Tools:     pbTools,
-		MaxTokens: effectiveMaxTokens,
+	return ParsedRequest{
+		Generate: &inferencev1.GenerateRequest{
+			RequestId: requestID,
+			Model:     pool.UpstreamModel,
+			Messages:  pbMessages,
+			Tools:     pbTools,
+			MaxTokens: effectiveMaxTokens,
+		},
+		Stream:       stream,
+		IncludeUsage: includeUsage,
 	}, nil
 }
 

@@ -147,7 +147,7 @@ func TestGatewayWorkerEndToEndSuccessAndHTTPValidation(t *testing.T) {
 	//   3. 显式空字符串 "" 保留；
 	//   4. 响应返回对外模型别名 mock-chat（非上游 mock）；
 	//   5. Mock 不伪造 usage（JSON 省略 usage）；
-	//   6. 非法参数（含 stream=true、max_tokens=null、未知字段）返回 400；
+	//   6. 非法参数（含 stream=null、非流式带 stream_options、max_tokens=null、未知字段）返回 400；
 	//   7. 鉴权失败返回 401；
 	//   8. 未知模型别名返回 404；
 	//   9. 声明 Content-Length 及 chunked 超限请求体返回 413。
@@ -221,9 +221,10 @@ func TestGatewayWorkerEndToEndSuccessAndHTTPValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("400 无效参数与 stream=true", func(t *testing.T) {
+	t.Run("400 无效参数与非法流式选项", func(t *testing.T) {
 		cases := []string{
-			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":null}`,
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":false,"stream_options":{"include_usage":true}}`,
 			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"max_tokens":null}`,
 			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"unknown_field":1}`,
 			`{"model":"mock-chat","messages":[]}`,

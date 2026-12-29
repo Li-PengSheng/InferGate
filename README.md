@@ -4,19 +4,20 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Phase 1 · A1–A4 已验收）
+## 当前状态（Phase 1 · A1–A4 与 Phase 2 · B1 已验收）
 
-### 已实现（Phase 1：A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4` 及 A4 已完成验收）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7` 与 B1 已完成验收）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
 - **Gin HTTP Gateway 与双层并发保护（A4）**：基于 `gin.New()` 复用 `internal/httpserver.Serve`（关闭尾斜杠自动重定向、统一 404/405 JSON 错误），提供免鉴权免限流的 `GET /healthz` 与非流式 `POST /v1/chat/completions`（不伪造 `/readyz`）；支持唯一静态 Bearer 鉴权（401）、非阻塞入口 Handler 限流（429 `max_handlers_reached`，与 Worker 满载 429 `capacity_full` 双层独立）、`1 MiB` 请求体硬限制（413）、原始 UTF-8 与未配对代理项校验（400）、静态模型别名隔离与一次性 `max_tokens` 解析。
 - **请求上下文取消传播与连接生命周期（A4）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（`internal/workerclient`，延迟建连、关闭 `WaitForReady`、先排空 HTTP 后唯一关闭）；端到端总超时预算覆盖请求体读取（`http.ResponseController.SetReadDeadline`）与 Worker RPC 两个阶段；HTTP/1.x 提前拒绝携带未读正文时主动关闭连接并过期读截止时间，防止客户端与服务端连接协程阻塞；HTTP 客户端取消直达 Worker 并验证两端名额归零。
-- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证中文/换行/空串保真、全部错误码映射、两种 429、取消与超时回收以及优雅停机端口释放。
+- **流式推理与 SSE 背压（B1）**：Worker 新增与 Unary 共享 `Admission` 的 `GenerateStream` 与按 UTF-8 rune 切分的确定性 Mock 流式执行器；Gateway 复用同一 `grpc.ClientConn` 实现严格串行 SSE 状态机（`Init → Streaming → AwaitEOF`），支持 `stream=true`、`stream_options.include_usage`、工具调用分片、`optional usage` 保真、首帧前后错误分离、`SetWriteDeadline` fail-closed + 穿透 Gin 的 `FlushError` 传播与单事件大小硬限制。
+- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Unary 与 Streaming 文本保真、全部错误码映射、两种 429、取消与超时回收以及优雅停机端口释放。
 
 ### 尚未实现（后续阶段）
 
-- `B1`–`B3`：Streaming（`GenerateStream` 转 SSE）、真实 Ollama 执行器、真实模型推理与远程 OpenAI 兼容 API 直连。
+- `B2`–`B3`：真实 Ollama 执行器、远程 OpenAI 兼容 API 直连与完整上游 HTTP 取消回收验收。
 - `C1`–`C4`：Gateway 排队调度（单层有界队列、工作量预算、高低优先级老化与大规模并发压测）。
 - `D1`–`D3`：GPU 显存保护（NVML）、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
 - `E1`–`F3`：对照实验与 Kubernetes 扩缩容（kind + Prometheus Adapter + Worker HPA）验收。
@@ -103,6 +104,8 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway | `INFERGATE_GATEWAY_DEFAULT_MAX_TOKENS` | `512` | 省略 `max_tokens` 时的池默认输出上限（A4 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_MAX_OUTPUT_TOKENS` | `4096` | 显式 `max_tokens` 允许上限（`<= 2147483647`） |
 | Gateway | `INFERGATE_GATEWAY_REQUEST_TIMEOUT` | `10s` | 从 HTTP 入口计算的端到端请求总超时预算（须 `> 0`） |
+| Gateway | `INFERGATE_GATEWAY_STREAM_WRITE_TIMEOUT` | `5s` | SSE 单次下游写与 Flush 等待上限（须 `> 0`，同时受总超时约束，B1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_MAX_SSE_EVENT_BYTES` | `65536` | 单个 SSE 事件最大字节数（`64 KiB`，范围 `[1, 2147483647]`，B1 工程初值） |
 | Worker | `INFERGATE_WORKER_ADMIN_ADDR` | `:9091` | Worker 管理 HTTP 监听地址（`GET /healthz`） |
 | Worker | `INFERGATE_WORKER_GRPC_ADDR` | `:50051` | Worker 内部 gRPC 监听地址（`InferenceService` + 标准 `Health`） |
 | Worker | `INFERGATE_WORKER_MAX_CONCURRENCY` | `4` | 单实例本地硬并发执行上限，范围 `[1, 2147483647]` |
@@ -176,6 +179,22 @@ curl -i -X POST http://127.0.0.1:8080/v1/chat/completions \
 }
 ```
 
+```bash
+# 流式推理请求（HTTP -> Gin -> GenerateStream gRPC -> Worker Mock -> SSE）
+curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer ${INFERGATE_GATEWAY_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "mock-chat",
+    "messages": [
+      {"role": "user", "content": "你好，InferGate！\n流式增量测试"}
+    ],
+    "max_tokens": 128,
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'
+```
+
 ### 3. 错误响应格式说明
 
 所有非流式错误均返回统一 JSON 信封并携带 `X-Request-ID`（绝不回显原始请求正文、密钥或 gRPC 内部错误原文）：
@@ -190,7 +209,7 @@ curl -i -X POST http://127.0.0.1:8080/v1/chat/completions \
 }
 ```
 
-常见状态码：`400`（参数/JSON 非法或 `stream=true` 尚未支持）、`401`（鉴权失败）、`404`（未知模型别名）、`413`（请求体超过 `1 MiB`）、`429`（Gateway 入口 Handler 满载 `max_handlers_reached` 或 Worker 并发满载 `capacity_full`）、`500`（内部错误）、`502`（上游响应畸形或异常中断）、`503`（Worker 离线或资源保护）、`504`（请求总超时）。
+常见状态码：`400`（参数/JSON 非法或非流式携带 `stream_options`）、`401`（鉴权失败）、`404`（未知模型别名）、`413`（请求体超过 `1 MiB`）、`429`（Gateway 入口 Handler 满载 `max_handlers_reached` 或 Worker 并发满载 `capacity_full`）、`500`（内部错误）、`502`（上游响应/流式协议畸形或异常中断）、`503`（Worker 离线或资源保护）、`504`（请求总超时）。流式响应提交 `HTTP 200` 后若上游出错，则输出 `data: {"error":{...}}` 并立即终止（不补发 `[DONE]`）。
 
 ## Makefile 与测试命令
 

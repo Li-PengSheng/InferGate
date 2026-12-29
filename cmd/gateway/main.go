@@ -1,9 +1,9 @@
 // Command gateway 启动 InferGate 的 Gateway 独立进程。
 //
-// A4 阶段职责边界：
+// 当前阶段职责边界：
 //   - 从环境变量加载并校验 Gateway 启动配置（监听地址、入口 Handler 上限、静态 Bearer 密钥、
-//     单个静态 Worker 地址、静态模型别名映射、max_tokens 边界与请求总超时）。
-//   - 使用 gin.New() 挂载 GET /healthz（存活检查）与 POST /v1/chat/completions（非流式 Unary 推理），
+//     单个静态 Worker 地址、静态模型别名映射、max_tokens 边界、请求总超时与 SSE 安全上限）。
+//   - 使用 gin.New() 挂载 GET /healthz（存活检查）与 POST /v1/chat/completions（非流式 Unary 与流式 SSE），
 //     复用 internal/httpserver.Serve 管理 HTTP 监听与优雅停机，不伪造 /readyz 就绪状态。
 //   - 在 Gateway 进程生命周期内复用单个 workerclient.Client（共享 grpc.ClientConn），
 //     由 runWithDeps 唯一持有其创建与关闭所有权：启动失败时立即释放，正常停机时先排空 HTTP 再关闭一次；
@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
@@ -29,10 +30,26 @@ import (
 
 const serviceName = "gateway"
 
+// readonlyWorkerClient 仅供 serveGateway 借用，包含 Unary 与 Streaming 调用能力但不暴露 Close。
+type readonlyWorkerClient interface {
+	gateway.UnaryWorkerClient
+	gateway.StreamWorkerClient
+}
+
 // closableWorkerClient 仅在连接所有者（runWithDeps）内部使用，统一管理共享 ClientConn 的创建与唯一关闭。
 type closableWorkerClient interface {
-	gateway.UnaryWorkerClient
+	readonlyWorkerClient
 	io.Closer
+}
+
+// workerClientAdapter 在装配层桥接 workerclient.Client 与 gateway.StreamWorkerClient，
+// 保持 internal/workerclient 与 internal/gateway 互不依赖。
+type workerClientAdapter struct {
+	*workerclient.Client
+}
+
+func (a workerClientAdapter) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error) {
+	return a.Client.GenerateStream(ctx, req)
 }
 
 type workerClientFactory func(target string) (closableWorkerClient, error)
@@ -69,7 +86,11 @@ func run(ctx context.Context, logger *slog.Logger, shutdownTimeout time.Duration
 		ctx,
 		cfg,
 		func(target string) (closableWorkerClient, error) {
-			return workerclient.New(target)
+			c, err := workerclient.New(target)
+			if err != nil {
+				return nil, err
+			}
+			return workerClientAdapter{Client: c}, nil
 		},
 		net.Listen,
 		logger,
@@ -115,12 +136,12 @@ func runWithDeps(
 	return serveGateway(ctx, cfg, workerClient, ln, logger, shutdownTimeout)
 }
 
-// serveGateway 借用只读的 gateway.UnaryWorkerClient 装配 Gin Router 并运行 HTTP 生命周期。
+// serveGateway 借用只读的 readonlyWorkerClient 装配 Gin Router 并运行 HTTP 生命周期。
 // 本函数不持有也不关闭 workerClient，确保连接释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
 func serveGateway(
 	ctx context.Context,
 	cfg config.GatewayConfig,
-	workerClient gateway.UnaryWorkerClient,
+	workerClient readonlyWorkerClient,
 	ln net.Listener,
 	logger *slog.Logger,
 	shutdownTimeout time.Duration,
@@ -140,10 +161,13 @@ func serveGateway(
 			DefaultMaxTokens: cfg.DefaultMaxTokens,
 			MaxOutputTokens:  cfg.MaxOutputTokens,
 		},
-		RequestTimeout: cfg.RequestTimeout,
-		Limiter:        limiter,
-		WorkerClient:   workerClient,
-		Logger:         logger,
+		RequestTimeout:     cfg.RequestTimeout,
+		StreamWriteTimeout: cfg.StreamWriteTimeout,
+		MaxSSEEventBytes:   cfg.MaxSSEEventBytes,
+		Limiter:            limiter,
+		WorkerClient:       workerClient,
+		StreamClient:       workerClient,
+		Logger:             logger,
 	})
 	if err != nil {
 		_ = ln.Close()
@@ -161,6 +185,8 @@ func serveGateway(
 		"default_max_tokens", cfg.DefaultMaxTokens,
 		"max_output_tokens", cfg.MaxOutputTokens,
 		"request_timeout", cfg.RequestTimeout.String(),
+		"stream_write_timeout", cfg.StreamWriteTimeout.String(),
+		"max_sse_event_bytes", cfg.MaxSSEEventBytes,
 	)
 
 	return httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
