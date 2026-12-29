@@ -35,6 +35,14 @@ var allConfigEnvKeys = []string{
 	EnvGatewayRequestTimeout,
 	EnvGatewayStreamWriteTimeout,
 	EnvGatewayMaxSSEEventBytes,
+	EnvGatewayRemoteBaseURL,
+	EnvGatewayRemoteAPIKey,
+	EnvGatewayRemoteModelAlias,
+	EnvGatewayRemoteUpstreamModel,
+	EnvGatewayRemoteMaxConcurrency,
+	EnvGatewayRemoteDefaultMaxTokens,
+	EnvGatewayRemoteMaxOutputTokens,
+	EnvGatewayRemoteRequestTimeout,
 	EnvWorkerAdminAddr,
 	EnvWorkerGRPCAddr,
 	EnvWorkerMaxConcurrency,
@@ -43,6 +51,147 @@ var allConfigEnvKeys = []string{
 	EnvWorkerShutdownTimeout,
 	EnvWorkerBackend,
 	EnvWorkerOllamaBaseURL,
+}
+
+func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
+	t.Run("未配置任何远程环境变量时 Remote 为 nil", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+
+		got, err := LoadGateway()
+		if err != nil {
+			t.Fatalf("LoadGateway() unexpected error: %v", err)
+		}
+		if got.Remote != nil {
+			t.Fatalf("got.Remote = %+v, want nil", got.Remote)
+		}
+	})
+
+	t.Run("合法远程池配置应用默认初值并规范化 URL", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+		t.Setenv(EnvGatewayRemoteBaseURL, "https://api.example.com/v1/")
+		t.Setenv(EnvGatewayRemoteAPIKey, "synthetic-upstream-key")
+		t.Setenv(EnvGatewayRemoteUpstreamModel, "remote-model-v1")
+
+		got, err := LoadGateway()
+		if err != nil {
+			t.Fatalf("LoadGateway() unexpected error: %v", err)
+		}
+		if got.Remote == nil {
+			t.Fatal("got.Remote = nil, want non-nil")
+		}
+		if got.Remote.BaseURL != "https://api.example.com/v1" ||
+			got.Remote.APIKey != "synthetic-upstream-key" ||
+			got.Remote.ModelAlias != DefaultGatewayRemoteModelAlias ||
+			got.Remote.UpstreamModel != "remote-model-v1" ||
+			got.Remote.MaxConcurrency != DefaultGatewayRemoteMaxConcurrency ||
+			got.Remote.DefaultMaxTokens != DefaultGatewayRemoteDefaultMaxTokens ||
+			got.Remote.MaxOutputTokens != DefaultGatewayRemoteMaxOutputTokens ||
+			got.Remote.RequestTimeout != DefaultGatewayRemoteRequestTimeout {
+			t.Fatalf("got.Remote = %+v", got.Remote)
+		}
+	})
+
+	t.Run("配置冲突、缺失凭据、重复别名与非法边界均拒绝启动且不泄露密钥", func(t *testing.T) {
+		const leakedSecret = "super-secret-remote-key-should-not-appear"
+		badCases := []struct {
+			name      string
+			env       map[string]string
+			wantField string
+		}{
+			{
+				name: "仅配置部分远程变量缺少 BASE_URL",
+				env: map[string]string{
+					EnvGatewayRemoteAPIKey:        leakedSecret,
+					EnvGatewayRemoteUpstreamModel: "m1",
+				},
+				wantField: EnvGatewayRemoteBaseURL,
+			},
+			{
+				name: "缺少独立远程 API Key",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteUpstreamModel: "m1",
+				},
+				wantField: EnvGatewayRemoteAPIKey,
+			},
+			{
+				name: "缺少远程上游模型名",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL: "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:  leakedSecret,
+				},
+				wantField: EnvGatewayRemoteUpstreamModel,
+			},
+			{
+				name: "远程模型别名与本地池别名重复",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:        leakedSecret,
+					EnvGatewayRemoteModelAlias:    DefaultGatewayModelAlias,
+					EnvGatewayRemoteUpstreamModel: "m1",
+				},
+				wantField: EnvGatewayRemoteModelAlias,
+			},
+			{
+				name: "远程 URL 内嵌凭据被拒绝",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "https://user:pass@api.example.com/v1",
+					EnvGatewayRemoteAPIKey:        leakedSecret,
+					EnvGatewayRemoteUpstreamModel: "m1",
+				},
+				wantField: EnvGatewayRemoteBaseURL,
+			},
+			{
+				name: "远程 API Key 包含空格且错误不回显密钥",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:        "bad key " + leakedSecret,
+					EnvGatewayRemoteUpstreamModel: "m1",
+				},
+				wantField: EnvGatewayRemoteAPIKey,
+			},
+			{
+				name: "远程并发上限为零",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:        "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:         leakedSecret,
+					EnvGatewayRemoteUpstreamModel:  "m1",
+					EnvGatewayRemoteMaxConcurrency: "0",
+				},
+				wantField: EnvGatewayRemoteMaxConcurrency,
+			},
+			{
+				name: "远程 default_max_tokens 大于 max_output_tokens",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:          "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:           leakedSecret,
+					EnvGatewayRemoteUpstreamModel:    "m1",
+					EnvGatewayRemoteDefaultMaxTokens: "5000",
+					EnvGatewayRemoteMaxOutputTokens:  "4096",
+				},
+				wantField: EnvGatewayRemoteDefaultMaxTokens,
+			},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				_, err := LoadGateway()
+				if err == nil || !strings.Contains(err.Error(), tc.wantField) {
+					t.Fatalf("LoadGateway() err = %v, want mentioning %s", err, tc.wantField)
+				}
+				if strings.Contains(err.Error(), leakedSecret) {
+					t.Fatalf("LoadGateway() error leaked secret: %v", err)
+				}
+			})
+		}
+	})
 }
 
 func defaultGatewayConfigForTest() GatewayConfig {

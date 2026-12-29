@@ -294,15 +294,19 @@ func (w *sseStreamWriter) clearWriteDeadlineOnCleanExit() {
 }
 
 // serveStreamCompletion 执行 POST /v1/chat/completions（stream=true）的完整串行 SSE 状态机。
+// 本地 gRPC Worker 流与远程 OpenAI 兼容 HTTP 流共用同一状态机与错误/背压/写超时保护。
 //
 // 生命周期与资源归属：
-//   - 外层 entryHandlerLimitMiddleware 持有 HandlerLimiter 名额，覆盖整条 SSE 生命周期直到本函数返回；
-//   - 本函数通过调用方传入的 cancelRPC 在任一错误、协议违约或下游写失败时立即取消上游 gRPC 流，
+//   - 外层 entryHandlerLimitMiddleware（及远程池的 RemoteLimiter）持有并发名额直到本函数返回；
+//   - 若 openStream 返回的流实现了 io.Closer（如远程 HTTP 响应体封装），本函数通过 defer Close()
+//     确保正常结束、上游报错、下游写失败或客户端取消时均可靠关闭底层响应体；
+//   - 本函数通过调用方传入的 cancelRPC 在任一错误、协议违约或下游写失败时立即取消上游流，
 //     不新建额外 goroutine，也不在 Recv 与 SSE Write/Flush 之间引入无界缓冲。
 func serveStreamCompletion(
 	c *gin.Context,
 	cfg RouterConfig,
-	streamClient StreamWorkerClient,
+	openStream func(ctx context.Context) (GenerateChunkStream, error),
+	mapErr func(reqCtx, rpcCtx context.Context, err error) (APIError, bool),
 	reqID string,
 	reqCtx context.Context,
 	rpcCtx context.Context,
@@ -310,16 +314,23 @@ func serveStreamCompletion(
 	effectiveDeadline time.Time,
 	parsed ParsedRequest,
 ) {
-	if streamClient == nil {
-		writeAPIError(c, *newInternalError("streaming_not_configured", "streaming worker client is not configured"))
+	if openStream == nil {
+		writeAPIError(c, *newInternalError("streaming_not_configured", "streaming backend client is not configured"))
 		return
 	}
+	if mapErr == nil {
+		mapErr = MapGRPCError
+	}
+	modelAlias := parsed.Pool.ModelAlias
+	if modelAlias == "" {
+		modelAlias = cfg.Pool.ModelAlias
+	}
 
-	// 重要边界：GenerateStream 返回 err == nil 仅表示客户端建流成功，绝不提前提交 HTTP 200，
-	// 也不计作推理成功；Worker 侧的参数校验、CAPACITY_FULL、排空等错误往往在首次 Recv() 才到达。
-	stream, err := streamClient.GenerateStream(rpcCtx, parsed.Generate)
+	// 重要边界：建流返回 err == nil 仅表示客户端建流成功，绝不提前提交 HTTP 200，
+	// 也不计作推理成功；上游参数校验、满载、排空或流内协议错误往往在首次 Recv() 才到达。
+	stream, err := openStream(rpcCtx)
 	if err != nil {
-		mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
+		mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, err)
 		if clientCanceled {
 			cfg.Logger.Info("gateway stream cancelled during open",
 				"request_id", reqID,
@@ -327,7 +338,7 @@ func serveStreamCompletion(
 			)
 			return
 		}
-		cfg.Logger.Warn("gateway worker stream open failed",
+		cfg.Logger.Warn("gateway upstream stream open failed",
 			"request_id", reqID,
 			"http_status", mappedErr.Status,
 			"error_code", mappedErr.Code,
@@ -335,6 +346,11 @@ func serveStreamCompletion(
 		)
 		writeAPIError(c, mappedErr)
 		return
+	}
+	if closer, ok := stream.(io.Closer); ok {
+		defer func() {
+			_ = closer.Close()
+		}()
 	}
 
 	completionID := "chatcmpl-" + reqID
@@ -451,7 +467,7 @@ func serveStreamCompletion(
 				finishFrame, usageFrame, encErr := encodeTerminalSSEFrames(
 					completionID,
 					created,
-					cfg.Pool.ModelAlias,
+					modelAlias,
 					pendingFinal,
 					parsed.IncludeUsage,
 					cfg.MaxSSEEventBytes,
@@ -479,7 +495,7 @@ func serveStreamCompletion(
 
 			// 非 EOF 错误：先取消流再区分客户端断开、网关总超时或上游故障。
 			cancelRPC()
-			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, recvErr)
+			mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, recvErr)
 			if clientCanceled {
 				cfg.Logger.Info("gateway stream cancelled by client",
 					"request_id", reqID,
@@ -511,7 +527,7 @@ func serveStreamCompletion(
 				)
 				return
 			}
-			frame, protoErr := encodeDeltaSSEFrame(completionID, created, cfg.Pool.ModelAlias, p.Delta, cfg.MaxSSEEventBytes)
+			frame, protoErr := encodeDeltaSSEFrame(completionID, created, modelAlias, p.Delta, cfg.MaxSSEEventBytes)
 			if protoErr != nil {
 				failStream(*protoErr, "invalid_delta", "OK")
 				return
