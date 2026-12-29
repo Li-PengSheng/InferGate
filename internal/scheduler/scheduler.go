@@ -79,6 +79,8 @@ type Config struct {
 	Instances []InstanceConfig
 	Pools     []PoolConfig
 	// Now 为可选时钟注入（默认 time.Now），便于测试可控时间边界。
+	// 约束：因为容量预留临界区（capMu）内会调用 Now 复核截止时间，Now 必须是纯粹、快速、
+	// 不可重入的时间读取操作，严禁在 Now 内回调 Scheduler 方法、执行网络 I/O 或阻塞等待。
 	Now func() time.Time
 	// EnqueueEvents 为可选的非阻塞入队观测通道（由调用方创建与管理，调度器绝不关闭该通道）。
 	// 调度循环仅执行非阻塞 select 投递；即使消费端慢、阻塞或完全不消费，事件会被静默丢弃，
@@ -157,6 +159,9 @@ type waiter struct {
 	// resultCh 容量为 1，由所属 pool.runLoop 写入恰好一次，绝不阻塞调度循环；
 	// Submit 在正常返回或 ctx.Done() 取消分支均必须读出该唯一结果，防止已授予 Lease 泄漏。
 	resultCh chan acquireResult
+	// enqueuedCh 为可选容量 1 通知通道（仅调用方传入 onEnqueued 时创建），
+	// 由 runLoop 在任务实际入队时非阻塞写入一次当前队列深度，使日志等观测操作留在调用方 goroutine 执行。
+	enqueuedCh chan int
 }
 
 // preDispatchErr 检查提交前或已出队派发后（脱离排队阶段）的上下文取消与请求总截止时间。
@@ -349,6 +354,17 @@ func New(cfg Config) (*Scheduler, error) {
 //   - 因此 ctx.Done() 分支在唤醒 runLoop 后必须等待 res := <-w.resultCh，若 runLoop 恰好已授予 Lease
 //     则在此立即调用 lease.Release() 归还容量，严禁非阻塞丢弃导致预留泄漏。
 func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline time.Time) (*Lease, error) {
+	return s.SubmitWithEnqueueNotify(ctx, poolName, reqDeadline, nil)
+}
+
+// SubmitWithEnqueueNotify 与 Submit 语义相同，并在任务实际进入等待队列时于调用方 goroutine
+// 触发一次可选的 onEnqueued(queueDepth) 通知（不阻塞调度循环，也不创建额外后台协程）。
+func (s *Scheduler) SubmitWithEnqueueNotify(
+	ctx context.Context,
+	poolName string,
+	reqDeadline time.Time,
+	onEnqueued func(queueDepth int),
+) (*Lease, error) {
 	if s == nil {
 		return nil, ErrClosed
 	}
@@ -368,6 +384,9 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 		reqDeadline: reqDeadline,
 		resultCh:    make(chan acquireResult, 1),
 	}
+	if onEnqueued != nil {
+		w.enqueuedCh = make(chan int, 1)
+	}
 	if err := w.preDispatchErr(s.now()); err != nil {
 		return nil, err
 	}
@@ -381,34 +400,43 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 		return nil, w.preDispatchErr(s.now())
 	}
 
-	// 阶段 2：等待调度循环写入唯一结果，或响应请求取消。
-	select {
-	case res := <-w.resultCh:
-		if res.lease != nil {
-			// 派发与取消/总超时边界复核：若调用方恰好已取消或总预算耗尽，立即归还名额，绝不进入后端。
-			if err := w.preDispatchErr(s.now()); err != nil {
-				res.lease.Release()
-				return nil, err
+	// 阶段 2：在调用方 goroutine 上等待调度循环写入唯一结果、入队通知或请求取消。
+	enqCh := w.enqueuedCh
+	for {
+		select {
+		case depth := <-enqCh:
+			enqCh = nil
+			if ctx == nil || ctx.Err() == nil {
+				onEnqueued(depth)
 			}
-			return res.lease, nil
-		}
-		return nil, res.err
 
-	case <-ctx.Done():
-		// 唤醒 runLoop 及时通过 ctx.Err() 将 w 移出队列，并回收唯一 resultCh 以防已授予的 Lease 泄漏。
-		p.signalWake()
-		res := <-w.resultCh
-		if res.lease != nil {
-			res.lease.Release()
+		case res := <-w.resultCh:
+			if res.lease != nil {
+				// 派发与取消/总超时边界复核：若调用方恰好已取消或总预算耗尽，立即归还名额，绝不进入后端。
+				if err := w.preDispatchErr(s.now()); err != nil {
+					res.lease.Release()
+					return nil, err
+				}
+				return res.lease, nil
+			}
+			return nil, res.err
+
+		case <-ctx.Done():
+			// 唤醒 runLoop 及时通过 ctx.Err() 将 w 移出队列，并回收唯一 resultCh 以防已授予的 Lease 泄漏。
+			p.signalWake()
+			res := <-w.resultCh
+			if res.lease != nil {
+				res.lease.Release()
+				return nil, w.preDispatchErr(s.now())
+			}
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil, context.Canceled
+			}
+			if res.err != nil {
+				return nil, res.err
+			}
 			return nil, w.preDispatchErr(s.now())
 		}
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, context.Canceled
-		}
-		if res.err != nil {
-			return nil, res.err
-		}
-		return nil, w.preDispatchErr(s.now())
 	}
 }
 
@@ -513,49 +541,75 @@ func (p *poolState) releaseLease(inst *instanceAccount) {
 	}
 }
 
-// tryReserve 在同一不可分割临界区（capMu）内同时校验池运行上限与可派发实例 local_reserved 上限并完成预留。
+// tryReserveFor 在单一不可分割临界区（capMu）内完成停机检查、最新时间与取消复核、
+// 可用后端检查以及池运行上限与本地实例 local_reserved 的原子预留。
 //
-// 只使用 local_reserved 判断实例余量，绝不读取 Worker 远端 active_requests 快照；
-// 任意条件不满足时立即返回 nil 且不修改任何计数。
-func (p *poolState) tryReserve() *Lease {
+// 关键不变量：
+//   - 紧邻容量判断与递增前在 capMu 内再次读取 p.sched.now() 校验截止时间与取消状态
+//     （queued=false 使用 preDispatchErr，queued=true 使用 waitErr），彻底消除锁前检查与锁内预留之间的过期窗口；
+//   - 只使用 local_reserved 判断实例余量，绝不读取 Worker 远端 active_requests 快照；
+//   - 返回 (lease, nil) 表示预留成功；(nil, err) 表示任务已取消/超期/无可用后端/已关闭；
+//     (nil, nil) 表示任务有效且后端可用，仅因当前池或实例容量暂满需等待或按策略拒绝。
+func (p *poolState) tryReserveFor(w *waiter, queued bool) (*Lease, error) {
 	p.sched.capMu.Lock()
 	defer p.sched.capMu.Unlock()
 
-	if p.closed || p.running >= p.capacity {
-		return nil
-	}
-	if p.direct {
-		p.running++
-		return &Lease{pool: p}
+	if p.closed {
+		return nil, ErrClosed
 	}
 
-	// 本地池在所有可用且有余量的实例中选取 local_reserved 最小者（平局按 rrCursor 轮转）。
-	n := len(p.instances)
-	if n == 0 {
-		return nil
+	now := p.sched.now()
+	var err error
+	if queued {
+		err = w.waitErr(now)
+	} else {
+		err = w.preDispatchErr(now)
 	}
+	if err != nil {
+		return nil, err
+	}
+
+	if p.direct {
+		if p.running >= p.capacity {
+			return nil, nil
+		}
+		p.running++
+		return &Lease{pool: p}, nil
+	}
+
+	// 单次遍历同时判定是否存在可用实例与选取 local_reserved 最小的余量实例（平局按 rrCursor 轮转）。
+	n := len(p.instances)
+	hasAvailable := false
 	var chosen *instanceAccount
 	chosenIdx := -1
-	start := p.rrCursor % n
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		inst := p.instances[idx]
-		if !inst.available || inst.localReserved >= inst.capacity {
-			continue
-		}
-		if chosen == nil || inst.localReserved < chosen.localReserved {
-			chosen = inst
-			chosenIdx = idx
+	if n > 0 {
+		start := p.rrCursor % n
+		for i := 0; i < n; i++ {
+			idx := (start + i) % n
+			inst := p.instances[idx]
+			if !inst.available || inst.capacity <= 0 {
+				continue
+			}
+			hasAvailable = true
+			if p.running < p.capacity && inst.localReserved < inst.capacity {
+				if chosen == nil || inst.localReserved < chosen.localReserved {
+					chosen = inst
+					chosenIdx = idx
+				}
+			}
 		}
 	}
+	if !hasAvailable {
+		return nil, ErrNoAvailableBackend
+	}
 	if chosen == nil {
-		return nil
+		return nil, nil
 	}
 
 	p.rrCursor = (chosenIdx + 1) % n
 	p.running++
 	chosen.localReserved++
-	return &Lease{pool: p, inst: chosen}
+	return &Lease{pool: p, inst: chosen}, nil
 }
 
 func (p *poolState) hasAvailableBackend() bool {
@@ -652,20 +706,25 @@ func (p *poolState) runLoop() {
 }
 
 func (p *poolState) handleSubmit(cmd *waiter) {
-	if err := cmd.preDispatchErr(p.sched.now()); err != nil {
-		cmd.resultCh <- acquireResult{err: err}
-		return
-	}
-	if !p.hasAvailableBackend() {
-		cmd.resultCh <- acquireResult{err: ErrNoAvailableBackend}
-		return
-	}
-
-	// 严格 FIFO：仅当当前队列无合法等待队首时，才允许新请求直接原子预留派发；
+	// 严格 FIFO：仅当当前队列无合法等待队首时，才允许新请求在单一临界区内直接原子预留派发；
 	// 避免后来者抢占刚刚空出的名额而绕过已排队的队首。
 	if len(p.waiters) == 0 {
-		if lease := p.tryReserve(); lease != nil {
+		lease, err := p.tryReserveFor(cmd, false)
+		if err != nil {
+			cmd.resultCh <- acquireResult{err: err}
+			return
+		}
+		if lease != nil {
 			cmd.resultCh <- acquireResult{lease: lease}
+			return
+		}
+	} else {
+		if err := cmd.preDispatchErr(p.sched.now()); err != nil {
+			cmd.resultCh <- acquireResult{err: err}
+			return
+		}
+		if !p.hasAvailableBackend() {
+			cmd.resultCh <- acquireResult{err: ErrNoAvailableBackend}
 			return
 		}
 	}
@@ -697,6 +756,12 @@ func (p *poolState) handleSubmit(cmd *waiter) {
 	p.waiters = append(p.waiters, cmd)
 	depth := len(p.waiters)
 	p.setQueued(depth)
+	if cmd.enqueuedCh != nil {
+		select {
+		case cmd.enqueuedCh <- depth:
+		default:
+		}
+	}
 	if p.sched.enqueueEvents != nil {
 		select {
 		case p.sched.enqueueEvents <- EnqueueEvent{Pool: p.name, QueueDepth: depth}:
@@ -735,24 +800,18 @@ func (p *poolState) evictInactive() (earliest time.Time, hasWaiters bool) {
 }
 
 // dispatchFront 严格按 FIFO 顺序尝试为队首任务原子预留容量；队首无法派发时立即停止，禁止插队。
-// 每次调用 tryReserve 前均重新读取 p.sched.now() 复核队首是否超期或取消，防止批量派发中过期任务取得执行权。
+// 所有时间、取消、后端可用性与容量预留均在 tryReserveFor 的单一 capMu 临界区内完成，消除锁前检查窗口。
 func (p *poolState) dispatchFront() {
 	for len(p.waiters) > 0 {
 		head := p.waiters[0]
-		if err := head.waitErr(p.sched.now()); err != nil {
+		lease, err := p.tryReserveFor(head, true)
+		if err != nil {
 			p.popHead()
 			head.resultCh <- acquireResult{err: err}
 			continue
 		}
-		if !p.hasAvailableBackend() {
-			p.popHead()
-			head.resultCh <- acquireResult{err: ErrNoAvailableBackend}
-			continue
-		}
-
-		lease := p.tryReserve()
 		if lease == nil {
-			// 队首仍受池或实例容量限制：严禁跳过队首派发后续任务。
+			// 队首仍有效且后端可用，仅因池或实例容量暂满：严禁跳过队首派发后续任务。
 			return
 		}
 		p.popHead()

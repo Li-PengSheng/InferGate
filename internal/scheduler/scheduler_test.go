@@ -670,57 +670,21 @@ func TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification(t *test
 		}
 	})
 
-	t.Run("同轮与跨轮时钟推进2s且A释放绝不派发已超排队截止的B", func(t *testing.T) {
-		var (
-			mu       sync.Mutex
-			cur      = base
-			armed    bool
-			advanced bool
-			holdA    *Lease
-			schedRef *Scheduler
-		)
+	t.Run("跨轮时钟推进2s且A释放绝不派发已超排队截止的B", func(t *testing.T) {
+		var mu sync.Mutex
+		cur := base
 		s := newTestScheduler(t, Config{
-			Now: func() time.Time {
-				mu.Lock()
-				shouldCheck := armed && !advanced && schedRef != nil
-				sLocal := schedRef
-				mu.Unlock()
-				// 精确语义触发点：B 进入等待队列（Queued==1）后的首次 Now()（即同轮 dispatchFront 边界）
-				// 推进时钟 2s 并同步释放 A；若复用旧 now 快照会把 Lease 错发给已超期的 B。
-				if shouldCheck {
-					if snap, ok := sLocal.PoolSnapshot("same-turn-stale"); ok && snap.Queued == 1 {
-						var releaseTarget *Lease
-						mu.Lock()
-						if armed && !advanced {
-							advanced = true
-							cur = base.Add(2 * time.Second)
-							releaseTarget = holdA
-						}
-						mu.Unlock()
-						if releaseTarget != nil {
-							releaseTarget.Release()
-						}
-					}
-				}
-				mu.Lock()
-				defer mu.Unlock()
-				return cur
-			},
+			Now:       func() time.Time { mu.Lock(); defer mu.Unlock(); return cur },
 			Instances: []InstanceConfig{{ID: "w1", Capacity: 1}},
-			Pools:     []PoolConfig{{Name: "same-turn-stale", Capacity: 1, QueueCapacity: 1, MaxQueueWait: time.Second, InstanceIDs: []string{"w1"}}},
+			Pools:     []PoolConfig{{Name: "cross-turn-stale", Capacity: 1, QueueCapacity: 1, MaxQueueWait: time.Second, InstanceIDs: []string{"w1"}}},
 		})
-		mu.Lock()
-		schedRef = s
-		mu.Unlock()
 
-		// 跨轮释放：B 入队 -> 时钟跃进 2s -> 释放 A -> 返回 ErrQueueTimeout。
-		var err error
-		holdA, err = s.Submit(context.Background(), "same-turn-stale", base.Add(10*time.Second))
+		holdA, err := s.Submit(context.Background(), "cross-turn-stale", base.Add(10*time.Second))
 		if err != nil {
 			t.Fatalf("submit A: %v", err)
 		}
-		chB := submitAsync(s, context.Background(), "same-turn-stale", base.Add(10*time.Second))
-		waitPoolQueued(t, s, "same-turn-stale", 1, 2*time.Second)
+		chB := submitAsync(s, context.Background(), "cross-turn-stale", base.Add(10*time.Second))
+		waitPoolQueued(t, s, "cross-turn-stale", 1, 2*time.Second)
 
 		mu.Lock()
 		cur = base.Add(2 * time.Second)
@@ -734,29 +698,7 @@ func TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification(t *test
 		if !errors.Is(resB.err, ErrQueueTimeout) {
 			t.Fatalf("expired B after 2s jump = (%v, %v), want ErrQueueTimeout", resB.lease, resB.err)
 		}
-		waitPoolIdle(t, s, "same-turn-stale", 2*time.Second)
-
-		// 同轮边界：A 占位，B 入队后在同轮 dispatchFront 前推进 2s 并同步释放 A。
-		mu.Lock()
-		cur = base
-		mu.Unlock()
-		holdA, err = s.Submit(context.Background(), "same-turn-stale", base.Add(10*time.Second))
-		if err != nil {
-			t.Fatalf("submit A2: %v", err)
-		}
-		defer holdA.Release()
-
-		mu.Lock()
-		armed, advanced = true, false
-		mu.Unlock()
-		lB2, errB2 := s.Submit(context.Background(), "same-turn-stale", base.Add(10*time.Second))
-		if lB2 != nil {
-			lB2.Release()
-		}
-		if !errors.Is(errB2, ErrQueueTimeout) {
-			t.Fatalf("same-turn stale B2 = (%v, %v), want ErrQueueTimeout", lB2, errB2)
-		}
-		waitPoolIdle(t, s, "same-turn-stale", 2*time.Second)
+		waitPoolIdle(t, s, "cross-turn-stale", 2*time.Second)
 		if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
 			t.Fatalf("LocalReserved = %d, want 0", is.LocalReserved)
 		}
@@ -889,39 +831,31 @@ func TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification(t *test
 	})
 
 	t.Run("定时器重设按最新时间计算而非复用入队旧快照", func(t *testing.T) {
+		// 使用纯粹无重入时钟：仅在收到入队通知（EnqueueEvents）后把时钟推进至 10s，
+		// 验证 armTimer / 下一轮调度基于最新时间立即淘汰，绝不白等 10s。
 		var (
-			mu          sync.Mutex
-			cur         = base
-			queuedReads int
-			schedRef    *Scheduler
+			mu    sync.Mutex
+			cur   = base
+			armed bool
+			reads int
 		)
 		s := newTestScheduler(t, Config{
 			Now: func() time.Time {
 				mu.Lock()
-				sLocal := schedRef
-				mu.Unlock()
-				if sLocal != nil {
-					if snap, ok := sLocal.PoolSnapshot("fresh-timer"); ok && snap.Queued == 1 {
-						mu.Lock()
-						queuedReads++
-						// dispatchFront(1) + evictInactive(2) 仍在 T0，armTimer(3) 时跃进 10s -> 触发 d=0 立即淘汰。
-						if queuedReads >= 3 {
-							cur = base.Add(10 * time.Second)
-						}
-						now := cur
-						mu.Unlock()
-						return now
+				defer mu.Unlock()
+				if armed {
+					reads++
+					// Submit 入口(1) + handleSubmit tryReserveFor(2) + enqNow(3) +
+					// dispatchFront tryReserveFor(4) + evictInactive(5) 仍在 T0，
+					// 第 6 次（armTimer 读取最新时间）跃进 10s -> d=0 立即触发定时器淘汰。
+					if reads >= 6 {
+						cur = base.Add(10 * time.Second)
 					}
 				}
-				mu.Lock()
-				defer mu.Unlock()
 				return cur
 			},
 			Pools: []PoolConfig{{Name: "fresh-timer", Capacity: 1, QueueCapacity: 1, MaxQueueWait: 10 * time.Second, Direct: true}},
 		})
-		mu.Lock()
-		schedRef = s
-		mu.Unlock()
 
 		hold, err := s.Submit(context.Background(), "fresh-timer", base.Add(30*time.Second))
 		if err != nil {
@@ -929,6 +863,9 @@ func TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification(t *test
 		}
 		defer hold.Release()
 
+		mu.Lock()
+		armed = true
+		mu.Unlock()
 		start := time.Now()
 		l, e := s.Submit(context.Background(), "fresh-timer", base.Add(30*time.Second))
 		if l != nil {
@@ -1013,6 +950,185 @@ func TestSchedulerP1_02UnconsumedEnqueueEventsNeverBlockCoreOperations(t *testin
 			rC.lease.Release()
 			if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
 				t.Fatalf("final LocalReserved = %d, want 0", is.LocalReserved)
+			}
+		})
+	}
+
+	t.Run("SubmitWithEnqueueNotify调用方回调阻塞不影响调度循环释放与Close", func(t *testing.T) {
+		s, err := New(Config{
+			Instances: []InstanceConfig{{ID: "w1", Capacity: 1}},
+			Pools:     []PoolConfig{{Name: "notify-block", Capacity: 1, QueueCapacity: 2, MaxQueueWait: 5 * time.Second, InstanceIDs: []string{"w1"}}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		dl := time.Now().Add(5 * time.Second)
+		holdA, err := s.Submit(context.Background(), "notify-block", dl)
+		if err != nil {
+			t.Fatalf("submit A: %v", err)
+		}
+
+		onEnqEntered, onEnqRelease := make(chan struct{}), make(chan struct{})
+		var relOnce sync.Once
+		unblockEnq := func() { relOnce.Do(func() { close(onEnqRelease) }) }
+		defer unblockEnq()
+
+		chB := make(chan submitResult, 1)
+		go func() {
+			l, e := s.SubmitWithEnqueueNotify(context.Background(), "notify-block", dl, func(int) {
+				close(onEnqEntered)
+				<-onEnqRelease
+			})
+			chB <- submitResult{lease: l, err: e}
+		}()
+		select {
+		case <-onEnqEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("onEnqueued was not invoked on caller goroutine")
+		}
+
+		// B 的 onEnqueued 正阻塞在其调用方协程上，但调度循环完全不受阻塞：
+		// 1. 兄弟请求 C 仍能正常入队并在 A 释放时推进或取消；
+		// 2. Scheduler.Close() 在不放行 onEnqRelease 的情况下立即返回。
+		ctxC, cancelC := context.WithCancel(context.Background())
+		chC := submitAsync(s, ctxC, "notify-block", dl)
+		waitPoolQueued(t, s, "notify-block", 2, 2*time.Second)
+
+		cancelC()
+		if rC := waitSubmitResult(t, "cancel-sibling-C", chC, 500*time.Millisecond); !errors.Is(rC.err, context.Canceled) {
+			t.Fatalf("sibling C cancel = (%v, %v), want context.Canceled", rC.lease, rC.err)
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- s.Close() }()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close err: %v", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Scheduler.Close() blocked while caller onEnqueued stalled")
+		}
+
+		holdA.Release()
+		if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
+			t.Fatalf("final LocalReserved = %d, want 0", is.LocalReserved)
+		}
+		// 放行调用方回调，确认 B 退出并返回 ErrClosed（不遗留测试协程）。
+		unblockEnq()
+		if rB := waitSubmitResult(t, "closed-B-after-unblock", chB, 500*time.Millisecond); rB.lease != nil || !errors.Is(rB.err, ErrClosed) {
+			t.Fatalf("B after unblock = (%v, %v), want ErrClosed", rB.lease, rB.err)
+		}
+	})
+}
+
+func TestSchedulerC1_01CriticalSectionRechecksDeadlineAndCancel(t *testing.T) {
+	// 第二轮 C1-01 白盒回归：固定“启动派发前先持有 capMu，锁等待期间推进时钟或取消，
+	// 放开 capMu 后在临界区内紧邻容量变更复核时间与取消状态”，覆盖 direct 远程池、
+	// 本地实例池、排队派发与直接准入，确保绝不颁发过期 Lease 且 running / local_reserved 零递增。
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name         string
+		direct       bool
+		directAdmit  bool
+		reqOffset    time.Duration
+		waitOffset   time.Duration
+		cappedByReq  bool
+		advanceTo    time.Duration
+		cancelClient bool
+		wantErr      error
+	}{
+		{name: "远程池_等待锁期间排队超时", direct: true, reqOffset: time.Minute, waitOffset: time.Second, advanceTo: 2 * time.Second, wantErr: ErrQueueTimeout},
+		{name: "本地池_等待锁期间排队超时", direct: false, reqOffset: time.Minute, waitOffset: time.Second, advanceTo: 2 * time.Second, wantErr: ErrQueueTimeout},
+		{name: "本地池_等待锁期间双预算均到期且排队先到期", direct: false, reqOffset: 1500 * time.Millisecond, waitOffset: time.Second, advanceTo: 2 * time.Second, wantErr: ErrQueueTimeout},
+		{name: "远程池_等待锁期间总预算先到期", direct: true, reqOffset: time.Second, waitOffset: time.Second, cappedByReq: true, advanceTo: 2 * time.Second, wantErr: ErrRequestTimeout},
+		{name: "本地池_等待锁期间客户端取消", direct: false, reqOffset: time.Minute, waitOffset: time.Minute, cancelClient: true, wantErr: context.Canceled},
+		{name: "本地池_直接准入等待锁期间总超时", direct: false, directAdmit: true, reqOffset: time.Second, advanceTo: 2 * time.Second, wantErr: ErrRequestTimeout},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			cur := base
+			s := &Scheduler{
+				instances: map[string]*instanceAccount{},
+				pools:     map[string]*poolState{},
+				now:       func() time.Time { mu.Lock(); defer mu.Unlock(); return cur },
+			}
+			var inst *instanceAccount
+			p := &poolState{
+				sched:        s,
+				name:         "r2-lock-window",
+				capacity:     1,
+				queueCap:     1,
+				maxQueueWait: time.Second,
+				direct:       tc.direct,
+			}
+			if !tc.direct {
+				inst = &instanceAccount{id: "w1", capacity: 1, available: true, pools: []*poolState{p}}
+				p.instances = []*instanceAccount{inst}
+				s.instances["w1"] = inst
+			}
+			s.pools[p.name] = p
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			w := &waiter{
+				ctx:         ctx,
+				reqDeadline: base.Add(tc.reqOffset),
+				resultCh:    make(chan acquireResult, 1),
+			}
+			if !tc.directAdmit {
+				w.waitDeadline = base.Add(tc.waitOffset)
+				w.cappedByReq = tc.cappedByReq
+				p.waiters = []*waiter{w}
+				p.queued = 1
+			}
+
+			// 先锁住 capMu，启动 dispatchFront / handleSubmit 使其阻塞在 capMu 入口；
+			// 在释放 capMu 前推进时钟或取消上下文，放开锁后临界区内必须立即拒绝且零容量变更。
+			s.capMu.Lock()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if tc.directAdmit {
+					p.handleSubmit(w)
+				} else {
+					p.dispatchFront()
+				}
+			}()
+			time.Sleep(5 * time.Millisecond)
+
+			if tc.advanceTo > 0 {
+				mu.Lock()
+				cur = base.Add(tc.advanceTo)
+				mu.Unlock()
+			}
+			if tc.cancelClient {
+				cancel()
+			}
+			s.capMu.Unlock()
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("dispatch did not complete after capMu unlock")
+			}
+
+			res := <-w.resultCh
+			if res.lease != nil {
+				res.lease.Release()
+			}
+			if res.lease != nil || !errors.Is(res.err, tc.wantErr) {
+				t.Fatalf("got (lease=%v, err=%v), want (false, %v)", res.lease != nil, res.err, tc.wantErr)
+			}
+			if p.running != 0 || p.queued != 0 {
+				t.Fatalf("pool state = (running=%d queued=%d), want (0, 0)", p.running, p.queued)
+			}
+			if inst != nil && inst.localReserved != 0 {
+				t.Fatalf("inst.localReserved = %d, want 0", inst.localReserved)
 			}
 		})
 	}
