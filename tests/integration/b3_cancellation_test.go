@@ -118,6 +118,40 @@ func (r *controlledHookRegistry) match(body string) *upstreamHook {
 	return nil
 }
 
+// unblockAll 放行当前注册表内全部阻塞门闩，在 httptest.Server.Close 之前调用，
+// 防止因 t.Cleanup 逆序执行或测试提前失败导致 srv.Close 无限等待未退出 Handler。
+func (r *controlledHookRegistry) unblockAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range r.hooks {
+		h.unblock()
+	}
+}
+
+func waitIntChan[T any](t *testing.T, label string, ch <-chan T, timeout time.Duration) T {
+	t.Helper()
+	var zero T
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(timeout):
+		t.Fatalf("%s: timed out after %v", label, timeout)
+		return zero
+	}
+}
+
+func waitHookEnteredOrResult[T any](t *testing.T, label string, h *upstreamHook, resCh <-chan T, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-h.entered:
+		return
+	case r := <-resCh:
+		t.Fatalf("%s: request exited before upstream entry: %+v", label, r)
+	case <-time.After(timeout):
+		t.Fatalf("%s: timed out after %v waiting for controlled upstream entry", label, timeout)
+	}
+}
+
 func newControlledOllamaServer(t *testing.T, upstreamModel string, reg *controlledHookRegistry) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +230,10 @@ func newControlledOllamaServer(t *testing.T, upstreamModel string, reg *controll
 		_, _ = fmt.Fprintf(w, `{"model":%q,"message":{"role":"assistant","content":"成功🚀"},"done":true,"done_reason":"stop","prompt_eval_count":6,"eval_count":4}`+"\n", upstreamModel)
 		flusher.Flush()
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		reg.unblockAll()
+		srv.Close()
+	})
 	return srv
 }
 
@@ -282,7 +319,10 @@ func newControlledRemoteServer(t *testing.T, upstreamModel, expectedKey string, 
 		_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 		flusher.Flush()
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		reg.unblockAll()
+		srv.Close()
+	})
 	return srv
 }
 
@@ -334,7 +374,7 @@ func TestB3DualProcessLocalOllamaCancelAndDeadline(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				hook := reg.register(t, tc.token, tc.mode)
-				reqCtx, cancelReq := context.WithCancel(context.Background())
+				reqCtx, cancelReq := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cancelReq()
 
 				payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"stream":%t}`, localAlias, tc.token, tc.stream)
@@ -343,14 +383,13 @@ func TestB3DualProcessLocalOllamaCancelAndDeadline(t *testing.T) {
 					if err != nil {
 						t.Fatalf("open stream: %v", err)
 					}
+					defer resp.Body.Close()
 					if resp.StatusCode != http.StatusOK {
-						_ = resp.Body.Close()
 						t.Fatalf("status = %d, want 200", resp.StatusCode)
 					}
 					br := bufio.NewReader(resp.Body)
 					ev, err := readNextSSEEvent(br)
 					if err != nil || !strings.Contains(ev, "首片本地") {
-						_ = resp.Body.Close()
 						t.Fatalf("first SSE event = (%q, %v), want 首片本地", ev, err)
 					}
 					hook.waitEntered(t, 3*time.Second)
@@ -364,17 +403,12 @@ func TestB3DualProcessLocalOllamaCancelAndDeadline(t *testing.T) {
 						_, _, _, err := doChatRequest(t, reqCtx, c.httpClient, c.gwAddr, auth, strings.NewReader(payload), false)
 						errCh <- err
 					}()
-					hook.waitEntered(t, 3*time.Second)
+					waitHookEnteredOrResult(t, tc.name+"-entered", hook, errCh, 3*time.Second)
 					waitForActiveRequests(t, c.workerRPC, 1, 2*time.Second)
 
 					cancelReq()
-					select {
-					case err := <-errCh:
-						if !errors.Is(err, context.Canceled) {
-							t.Fatalf("canceled request err = %v, want context.Canceled", err)
-						}
-					case <-time.After(3 * time.Second):
-						t.Fatal("canceled HTTP request did not exit promptly")
+					if err := waitIntChan(t, tc.name+"-exit", errCh, 3*time.Second); !errors.Is(err, context.Canceled) {
+						t.Fatalf("canceled request err = %v, want context.Canceled", err)
 					}
 				}
 
@@ -523,7 +557,7 @@ func TestB3DualProcessRemoteCancelTimeoutAndWorkerOfflineIndependence(t *testing
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				hook := reg.register(t, tc.token, tc.mode)
-				reqCtx, cancelReq := context.WithCancel(context.Background())
+				reqCtx, cancelReq := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cancelReq()
 
 				payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"stream":%t}`, remoteAlias, tc.token, tc.stream)
@@ -532,10 +566,10 @@ func TestB3DualProcessRemoteCancelTimeoutAndWorkerOfflineIndependence(t *testing
 					if err != nil {
 						t.Fatalf("open remote stream: %v", err)
 					}
+					defer resp.Body.Close()
 					br := bufio.NewReader(resp.Body)
 					ev, err := readNextSSEEvent(br)
 					if err != nil || !strings.Contains(ev, "首片远程") {
-						_ = resp.Body.Close()
 						t.Fatalf("first remote SSE event = (%q, %v), want 首片远程", ev, err)
 					}
 					hook.waitEntered(t, 3*time.Second)
@@ -547,15 +581,10 @@ func TestB3DualProcessRemoteCancelTimeoutAndWorkerOfflineIndependence(t *testing
 						_, _, _, err := doChatRequest(t, reqCtx, c.httpClient, c.gwAddr, auth, strings.NewReader(payload), false)
 						errCh <- err
 					}()
-					hook.waitEntered(t, 3*time.Second)
+					waitHookEnteredOrResult(t, tc.name+"-entered", hook, errCh, 3*time.Second)
 					cancelReq()
-					select {
-					case err := <-errCh:
-						if !errors.Is(err, context.Canceled) {
-							t.Fatalf("canceled remote request err = %v, want context.Canceled", err)
-						}
-					case <-time.After(3 * time.Second):
-						t.Fatal("canceled remote request did not return")
+					if err := waitIntChan(t, tc.name+"-exit", errCh, 3*time.Second); !errors.Is(err, context.Canceled) {
+						t.Fatalf("canceled remote request err = %v, want context.Canceled", err)
 					}
 				}
 
@@ -680,7 +709,8 @@ func TestB3DualProcessRepeatedCancelRecoveryAndSiblingIsolation(t *testing.T) {
 		hookA := ollamaReg.register(t, "local-sib-a", modeBlockBeforeHeader)
 		hookB := ollamaReg.register(t, "local-sib-b", modeBlockBeforeHeader)
 
-		ctxA, cancelA := context.WithCancel(context.Background())
+		ctxA, cancelA := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancelA()
 		errACh := make(chan error, 1)
 		go func() {
 			_, _, _, err := doChatRequest(t, ctxA, c.httpClient, c.gwAddr, auth,
@@ -693,19 +723,21 @@ func TestB3DualProcessRepeatedCancelRecoveryAndSiblingIsolation(t *testing.T) {
 			body string
 			err  error
 		}
+		ctxB, cancelB := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancelB()
 		resBCh := make(chan resB, 1)
 		go func() {
-			code, _, raw, err := doChatRequest(t, context.Background(), c.httpClient, c.gwAddr, auth,
+			code, _, raw, err := doChatRequest(t, ctxB, c.httpClient, c.gwAddr, auth,
 				strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"local-sib-b"}]}`, localAlias)), false)
 			resBCh <- resB{code: code, body: string(raw), err: err}
 		}()
 
-		hookA.waitEntered(t, 3*time.Second)
-		hookB.waitEntered(t, 3*time.Second)
+		waitHookEnteredOrResult(t, "local-sib-a-entered", hookA, errACh, 3*time.Second)
+		waitHookEnteredOrResult(t, "local-sib-b-entered", hookB, resBCh, 3*time.Second)
 		waitForActiveRequests(t, c.workerRPC, 2, 2*time.Second)
 
 		cancelA()
-		if err := <-errACh; !errors.Is(err, context.Canceled) {
+		if err := waitIntChan(t, "local-sib-a-exit", errACh, 3*time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("local-sib-a err = %v, want context.Canceled", err)
 		}
 		hookA.waitCanceledAndExited(t, 3*time.Second)
@@ -713,7 +745,7 @@ func TestB3DualProcessRepeatedCancelRecoveryAndSiblingIsolation(t *testing.T) {
 
 		// 放行兄弟请求 B，验证同一共享 gRPC ClientConn 未受影响。
 		hookB.unblock()
-		rB := <-resBCh
+		rB := waitIntChan(t, "local-sib-b-result", resBCh, 5*time.Second)
 		if rB.err != nil || rB.code != http.StatusOK || !strings.Contains(rB.body, "本地恢复成功🚀") {
 			t.Fatalf("local-sib-b result = %+v, want 200", rB)
 		}
@@ -722,61 +754,62 @@ func TestB3DualProcessRepeatedCancelRecoveryAndSiblingIsolation(t *testing.T) {
 
 	t.Run("B3-T12：连续多轮取消本地与远程请求后全部恢复正常", func(t *testing.T) {
 		for round := 0; round < 6; round++ {
-			isRemote := round%2 == 1
-			isStream := (round/2)%2 == 1
-			token := fmt.Sprintf("b3-t12-r%d", round)
+			func() {
+				isRemote := round%2 == 1
+				isStream := (round/2)%2 == 1
+				token := fmt.Sprintf("b3-t12-r%d", round)
 
-			var (
-				alias string
-				hook  *upstreamHook
-			)
-			mode := modeBlockBeforeHeader
-			if isStream {
-				mode = modeBlockAfterFirstChunk
-			}
-			if isRemote {
-				alias = remoteAlias
-				hook = remoteReg.register(t, token, mode)
-			} else {
-				alias = localAlias
-				hook = ollamaReg.register(t, token, mode)
-			}
-
-			reqCtx, cancelReq := context.WithCancel(context.Background())
-			payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"stream":%t}`, alias, token, isStream)
-
-			if isStream {
-				resp, err := doOpenStreamRequest(t, reqCtx, c.httpClient, c.gwAddr, payload)
-				if err != nil {
-					cancelReq()
-					t.Fatalf("round %d open stream: %v", round, err)
+				var (
+					alias string
+					hook  *upstreamHook
+				)
+				mode := modeBlockBeforeHeader
+				if isStream {
+					mode = modeBlockAfterFirstChunk
 				}
-				br := bufio.NewReader(resp.Body)
-				if _, err := readNextSSEEvent(br); err != nil {
+				if isRemote {
+					alias = remoteAlias
+					hook = remoteReg.register(t, token, mode)
+				} else {
+					alias = localAlias
+					hook = ollamaReg.register(t, token, mode)
+				}
+
+				reqCtx, cancelReq := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancelReq()
+				payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"stream":%t}`, alias, token, isStream)
+
+				if isStream {
+					resp, err := doOpenStreamRequest(t, reqCtx, c.httpClient, c.gwAddr, payload)
+					if err != nil {
+						t.Fatalf("round %d open stream: %v", round, err)
+					}
+					defer resp.Body.Close()
+					br := bufio.NewReader(resp.Body)
+					if _, err := readNextSSEEvent(br); err != nil {
+						t.Fatalf("round %d read first event: %v", round, err)
+					}
+					hook.waitEntered(t, 3*time.Second)
+					cancelReq()
 					_ = resp.Body.Close()
+				} else {
+					errCh := make(chan error, 1)
+					go func() {
+						_, _, _, err := doChatRequest(t, reqCtx, c.httpClient, c.gwAddr, auth, strings.NewReader(payload), false)
+						errCh <- err
+					}()
+					waitHookEnteredOrResult(t, fmt.Sprintf("b3-t12-r%d-entered", round), hook, errCh, 3*time.Second)
 					cancelReq()
-					t.Fatalf("round %d read first event: %v", round, err)
+					if err := waitIntChan(t, fmt.Sprintf("b3-t12-r%d-exit", round), errCh, 3*time.Second); !errors.Is(err, context.Canceled) {
+						t.Fatalf("round %d canceled err = %v, want context.Canceled", round, err)
+					}
 				}
-				hook.waitEntered(t, 3*time.Second)
-				cancelReq()
-				_ = resp.Body.Close()
-			} else {
-				errCh := make(chan error, 1)
-				go func() {
-					_, _, _, err := doChatRequest(t, reqCtx, c.httpClient, c.gwAddr, auth, strings.NewReader(payload), false)
-					errCh <- err
-				}()
-				hook.waitEntered(t, 3*time.Second)
-				cancelReq()
-				if err := <-errCh; !errors.Is(err, context.Canceled) {
-					t.Fatalf("round %d canceled err = %v, want context.Canceled", round, err)
-				}
-			}
 
-			hook.waitCanceledAndExited(t, 3*time.Second)
-			if !isRemote {
-				waitForActiveRequests(t, c.workerRPC, 0, 3*time.Second)
-			}
+				hook.waitCanceledAndExited(t, 3*time.Second)
+				if !isRemote {
+					waitForActiveRequests(t, c.workerRPC, 0, 3*time.Second)
+				}
+			}()
 		}
 
 		// 最终发起本地与远程正常 Unary 与 Stream 请求，均必须 200 成功且流包含唯一 [DONE]。
