@@ -4,15 +4,15 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Phase 1 · A1–A4 已验收）
+## 当前状态（Phase 1 · A1–A4 与 Phase 2 · B1 已验收）
 
-### 已实现（Phase 1：A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4` 及 A4 已完成验收）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7` 与 B1 已完成验收）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
 - **Gin HTTP Gateway 与双层并发保护（A4）**：基于 `gin.New()` 复用 `internal/httpserver.Serve`（关闭尾斜杠自动重定向、统一 404/405 JSON 错误），提供免鉴权免限流的 `GET /healthz` 与非流式 `POST /v1/chat/completions`（不伪造 `/readyz`）；支持唯一静态 Bearer 鉴权（401）、非阻塞入口 Handler 限流（429 `max_handlers_reached`，与 Worker 满载 429 `capacity_full` 双层独立）、`1 MiB` 请求体硬限制（413）、原始 UTF-8 与未配对代理项校验（400）、静态模型别名隔离与一次性 `max_tokens` 解析。
 - **请求上下文取消传播与连接生命周期（A4）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（`internal/workerclient`，延迟建连、关闭 `WaitForReady`、先排空 HTTP 后唯一关闭）；端到端总超时预算覆盖请求体读取（`http.ResponseController.SetReadDeadline`）与 Worker RPC 两个阶段；HTTP/1.x 提前拒绝携带未读正文时主动关闭连接并过期读截止时间，防止客户端与服务端连接协程阻塞；HTTP 客户端取消直达 Worker 并验证两端名额归零。
-- **流式推理与 SSE 背压（B1，待审查验收）**：Worker 新增与 Unary 共享 `Admission` 的 `GenerateStream` 与按 UTF-8 rune 切分的确定性 Mock 流式执行器；Gateway 复用同一 `grpc.ClientConn` 实现严格串行 SSE 状态机（`Init → Streaming → AwaitEOF`），支持 `stream=true`、`stream_options.include_usage`、工具调用分片、`optional usage` 保真、首帧前后错误分离、`http.ResponseController.SetWriteDeadline` + `Flush` 慢读背压与单事件大小硬限制。
+- **流式推理与 SSE 背压（B1）**：Worker 新增与 Unary 共享 `Admission` 的 `GenerateStream` 与按 UTF-8 rune 切分的确定性 Mock 流式执行器；Gateway 复用同一 `grpc.ClientConn` 实现严格串行 SSE 状态机（`Init → Streaming → AwaitEOF`），支持 `stream=true`、`stream_options.include_usage`、工具调用分片、`optional usage` 保真、首帧前后错误分离、`SetWriteDeadline` fail-closed + 穿透 Gin 的 `FlushError` 传播与单事件大小硬限制。
 - **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Unary 与 Streaming 文本保真、全部错误码映射、两种 429、取消与超时回收以及优雅停机端口释放。
 
 ### 尚未实现（后续阶段）

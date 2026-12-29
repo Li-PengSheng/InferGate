@@ -10,7 +10,7 @@
 
 ### B1-06 · P1 · 首帧前 SetWriteDeadline 返回普通错误导致 Gin 默认提交空 HTTP 200
 
-**状态**　已在真实 Gin Engine 包装单测中实际复现并修复（`7e0e3c6`），待 GPT 复审。
+**状态**　已在真实 Gin Engine 包装单测中实际复现、修复并完成验收（`7e0e3c6`）。
 
 **触发与复现**　在 `8feae8f` 上不修改生产代码，运行 `TestStreamSetWriteDeadlineFailureFailsClosed`（补充状态码断言后）及 `TestStreamPreCommitSetWriteDeadlineErrorNeverReturns200`（覆盖 HTTP/1.1 首帧 delta、零 delta 仅 `final+EOF` 与 HTTP/2 三种场景，底层 Writer 可记录 `WriteHeader` 且 `SetWriteDeadline` 返回非 `http.ErrNotSupported` 普通错误）：4 组首帧前用例均实测提交 `status = 200` 空正文响应。
 
@@ -20,7 +20,7 @@
 
 ### B1-05 · P2 · Worker GenerateStream emit 缺少载荷完整性防线且未防御执行器吞错
 
-**状态**　已在单测中实际复现并修复（`a26ad02`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并完成验收（`a26ad02`）。
 
 **触发与复现**　在 `d818511` 上不修改生产代码运行 `TestGenerateStreamEmitProtocolGuardsAndSwallowedError`（6 组子用例）：执行器发出 `nil payload`、`nil delta`、`nil final`、空白 `finish_reason` 均被 `emit` 放行并使客户端收到 `OK`；执行器在 `final` 后继续发帧或 `stream.Send` 在 `final` 帧失败后故意吞掉 `emit` 返回值并返回 `nil` 时，旧实现分别向客户端返回正常 `io.EOF` 与 `OK`（因旧逻辑在 `stream.Send` 前即置 `finalSent=true` 且未持久化 `emit` 错误）。
 
@@ -30,7 +30,7 @@
 
 ### B1-04 · P2 · SetWriteDeadline 失败时静默降级为无写超时保护
 
-**状态**　已在单测中实际复现并修复（`d818511`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并完成验收（`d818511`）。
 
 **触发与复现**　在 `a68ebbe` 上不修改生产代码运行 `TestStreamSetWriteDeadlineFailureFailsClosed`：1）底层为不支持 `SetWriteDeadline` 的原生 `httptest.ResponseRecorder` 时，SSE 链路静默忽略 `http.ErrNotSupported` 并返回 HTTP 200；2）底层 `SetWriteDeadline` 在首帧前返回真实错误时，旧逻辑仅记 Warn 并继续执行 4 次 `Write` 写出完整流与 `[DONE]`；3）首帧后 `SetWriteDeadline` 返回错误时，仍继续写出第二帧与 `[DONE]`。
 
@@ -40,7 +40,7 @@
 
 ### B1-03 · P1 · SSE 写入前请求总预算耗尽被误判为下游套接字写失败
 
-**状态**　已在可控时钟单测中实际复现并修复（`a68ebbe`），待 GPT 复审。
+**状态**　已在可控时钟单测中实际复现、修复并完成验收（`a68ebbe`）。
 
 **触发与复现**　在 `b4acf13` 上不修改生产代码，通过注入可控时钟 `RouterConfig.Now` 运行 `TestStreamPreWriteDeadlineExhaustionErrorBoundaries`：1）首次 `Recv` 返回合法 delta 但写前总预算已耗尽（以及零 delta 仅 final 场景）时，返回空 HTTP 200 而非 504 JSON；2）已提交首帧后，后续 delta、`finish_reason`、`usage` 或 `[DONE]` 写入前预算耗尽时，未发出 SSE `request_timeout` 错误帧；3）客户端在写前已取消时仍向响应体写入。
 
@@ -50,7 +50,7 @@
 
 ### B1-02 · P1 · Gin v1.13 包装导致 http.ResponseController.Flush 吞掉底层 FlushError
 
-**状态**　已在源码核验与真实 Gin 包装单测中实际复现并修复（`b4acf13`），待 GPT 复审。
+**状态**　已在源码核验与真实 Gin 包装单测中实际复现、修复并完成验收（`b4acf13`）。
 
 **触发与复现**　核验 Go 1.27.5 标准库 `net/http/responsecontroller.go` 与 Gin v1.13.0 `response_writer.go`，并在 `b5744b4` 上运行 `TestStreamFlushErrorPropagatesThroughGinWrapper`（底层 Writer `Write` 成功、`FlushError()` 返回指定网络错误、经真实 Gin 包装执行 delta / `finish_reason` / `[DONE]` 三阶段）：三组子用例均失败，Gin 的 `Flush()` 被命中 3–4 次且 `FlushError()` 从未被调用，网关将失败流当作正常 200 SSE 完成并输出 `[DONE]`。
 
@@ -60,7 +60,7 @@
 
 ### B1-01 · P1 · 已提交 SSE 流在请求总超时后无法写出尾错误帧与 chunked 终止块
 
-**状态**　已在真实 TCP 回归测试中实际复现并修复（`5c38b51`），待 GPT 审查。
+**状态**　已在真实 TCP 回归测试中实际复现、修复并完成验收（`5c38b51`）。
 
 **触发与复现**　在 `06ad221` 上以真实 TCP HTTP Server 启动 Gateway（`RequestTimeout=200ms`、`StreamWriteTimeout=5s`），上游流发出首帧提交 HTTP 200 SSE 后阻塞至总超时到期。客户端调用 `io.ReadAll(resp.Body)` 未收到 `data: {"error":{"code":"request_timeout",...}}`，反而因 TCP 连接被中途截断收到 `unexpected EOF`。
 
