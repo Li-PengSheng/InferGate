@@ -445,145 +445,161 @@ func TestGatewayRunConfigErrorsNeverLeakSecretsToLogs(t *testing.T) {
 }
 
 func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.T) {
-	// 触发条件：本地容量=1、队列容量=2；请求 A 正在执行 Worker RPC，请求 B 已进入等待队列，
-	// 此时向 runWithDeps 发送停机取消信号（等价于 SIGTERM）。
-	// 可观察结果：
-	//   1. 调度器立即关闭，等待中的请求 B 不再傻等队列超时，立刻收到 HTTP 503 service_shutting_down；
-	//   2. 已派发的请求 A 在排空窗口内不受 sched.Close() 干扰，放行后正常返回 HTTP 200；
-	//   3. runWithDeps 正常退出且共享 workerClient 仅在排空后关闭恰好 1 次。
-	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
-	enteredA := make(chan struct{})
-	releaseA := make(chan struct{})
-	queuedB := make(chan struct{})
+	// 覆盖正常停机与 C1-02 受阻入队日志停机两种场景：
+	// 本地容量=1、队列容量=2；请求 A 在途执行、请求 B 入队后发送停机信号，
+	// 无论入队日志输出是否阻塞，B 均立即返回 503 service_shutting_down，A 在排空窗口内完成 200，
+	// 放行日志后 runWithDeps 正常退出且共享 workerClient 仅关闭 1 次。
+	for _, tc := range []struct {
+		name     string
+		blockLog bool
+	}{
+		{name: "正常日志路径停机唤醒排队者并排空在途", blockLog: false},
+		{name: "C1-02_入队日志阻塞不阻塞停机唤醒与在途排空", blockLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen tcp: %v", err)
+			}
+			enteredA, releaseA, queuedB := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var logBlock chan struct{}
+			var unblockLogOnce sync.Once
+			unblockLog := func() {
+				if logBlock != nil {
+					unblockLogOnce.Do(func() { close(logBlock) })
+				}
+			}
+			if tc.blockLog {
+				logBlock = make(chan struct{})
+				defer unblockLog()
+			}
 
-	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
-	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
-		close(enteredA)
-		select {
-		case <-releaseA:
-			out := "a-drained-ok"
-			return &inferencev1.GenerateResponse{
-				Model:        req.GetModel(),
-				Message:      &inferencev1.Message{Role: "assistant", Content: &out},
-				FinishReason: "stop",
-			}, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+			client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+			client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				close(enteredA)
+				select {
+				case <-releaseA:
+					out := "a-drained-ok"
+					return &inferencev1.GenerateResponse{
+						Model:        req.GetModel(),
+						Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+						FinishReason: "stop",
+					}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
 
-	cfg := testGatewayConfig(rawLn.Addr().String())
-	cfg.LocalMaxConcurrency = 1
-	cfg.WorkerCapacity = 1
-	cfg.LocalQueueCapacity = 2
-	cfg.LocalMaxQueueWait = 5 * time.Second
+			cfg := testGatewayConfig(rawLn.Addr().String())
+			cfg.LocalMaxConcurrency = 1
+			cfg.WorkerCapacity = 1
+			cfg.LocalQueueCapacity = 2
+			cfg.LocalMaxQueueWait = 5 * time.Second
 
-	// 通过日志拦截器确定性观测 B 入队事件，避免使用 sleep。
-	logHandler := &enqueueNotifyHandler{
-		onQueued: func() {
+			logHandler := &enqueueNotifyHandler{
+				onQueued: func() {
+					select {
+					case <-queuedB:
+					default:
+						close(queuedB)
+					}
+				},
+				blockCh: logBlock,
+			}
+
+			srvCtx, cancelSrv := context.WithCancel(context.Background())
+			serveErrCh := make(chan error, 1)
+			go func() {
+				serveErrCh <- runWithDeps(
+					srvCtx,
+					cfg,
+					func(string) (closableWorkerClient, error) { return client, nil },
+					func(string, string) (net.Listener, error) { return rawLn, nil },
+					slog.New(logHandler),
+					3*time.Second,
+				)
+			}()
+
+			type respRes struct {
+				status int
+				body   string
+				err    error
+			}
+			sendReq := func(content string) <-chan respRes {
+				ch := make(chan respRes, 1)
+				go func() {
+					hc := &http.Client{Timeout: 5 * time.Second}
+					defer hc.CloseIdleConnections()
+					req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+						strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"`+content+`"}]}`))
+					if err != nil {
+						ch <- respRes{err: err}
+						return
+					}
+					req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+					resp, err := hc.Do(req)
+					if err != nil {
+						ch <- respRes{err: err}
+						return
+					}
+					raw, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					ch <- respRes{status: resp.StatusCode, body: string(raw)}
+				}()
+				return ch
+			}
+
+			resACh := sendReq("in-flight-A")
+			select {
+			case <-enteredA:
+			case r := <-resACh:
+				t.Fatalf("request A exited prematurely: %+v", r)
+			case <-time.After(2 * time.Second):
+				t.Fatal("request A did not enter workerClient")
+			}
+
+			resBCh := sendReq("queued-B")
 			select {
 			case <-queuedB:
-			default:
-				close(queuedB)
+			case r := <-resBCh:
+				t.Fatalf("request B exited before queueing: %+v", r)
+			case <-time.After(2 * time.Second):
+				t.Fatal("request B did not enter scheduler queue")
 			}
-		},
-	}
 
-	srvCtx, cancelSrv := context.WithCancel(context.Background())
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- runWithDeps(
-			srvCtx,
-			cfg,
-			func(string) (closableWorkerClient, error) { return client, nil },
-			func(string, string) (net.Listener, error) { return rawLn, nil },
-			slog.New(logHandler),
-			3*time.Second,
-		)
-	}()
-
-	type respRes struct {
-		status int
-		body   string
-		err    error
-	}
-	sendReq := func(content string) <-chan respRes {
-		ch := make(chan respRes, 1)
-		go func() {
-			hc := &http.Client{Timeout: 5 * time.Second}
-			defer hc.CloseIdleConnections()
-			req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
-				strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"`+content+`"}]}`))
-			if err != nil {
-				ch <- respRes{err: err}
-				return
+			cancelSrv()
+			select {
+			case resB := <-resBCh:
+				if resB.err != nil || resB.status != http.StatusServiceUnavailable || !strings.Contains(resB.body, `"code":"service_shutting_down"`) {
+					t.Fatalf("queued B on shutdown = %+v, want 503 service_shutting_down", resB)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("queued B did not fail fast on shutdown")
 			}
-			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
-			resp, err := hc.Do(req)
-			if err != nil {
-				ch <- respRes{err: err}
-				return
+
+			close(releaseA)
+			select {
+			case resA := <-resACh:
+				if resA.err != nil || resA.status != http.StatusOK {
+					t.Fatalf("in-flight A after release = %+v, want 200", resA)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight A did not drain")
 			}
-			raw, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			ch <- respRes{status: resp.StatusCode, body: string(raw)}
-		}()
-		return ch
-	}
 
-	resACh := sendReq("in-flight-A")
-	select {
-	case <-enteredA:
-	case r := <-resACh:
-		t.Fatalf("request A exited prematurely: %+v", r)
-	case <-time.After(2 * time.Second):
-		t.Fatal("request A did not enter workerClient")
-	}
-
-	resBCh := sendReq("queued-B")
-	select {
-	case <-queuedB:
-	case r := <-resBCh:
-		t.Fatalf("request B exited before queueing: %+v", r)
-	case <-time.After(2 * time.Second):
-		t.Fatal("request B did not enter scheduler queue")
-	}
-
-	// 触发停机：B 必须立刻收到 503 service_shutting_down，而不是等到 5s 队列超时。
-	cancelSrv()
-	select {
-	case resB := <-resBCh:
-		if resB.err != nil || resB.status != http.StatusServiceUnavailable || !strings.Contains(resB.body, `"code":"service_shutting_down"`) {
-			t.Fatalf("queued B on shutdown = %+v, want 503 service_shutting_down", resB)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("queued B did not fail fast on shutdown")
-	}
-
-	// 放行在途 A：必须成功排空返回 200。
-	close(releaseA)
-	select {
-	case resA := <-resACh:
-		if resA.err != nil || resA.status != http.StatusOK {
-			t.Fatalf("in-flight A after release = %+v, want 200", resA)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight A did not drain")
-	}
-
-	select {
-	case err := <-serveErrCh:
-		if err != nil {
-			t.Fatalf("runWithDeps returned error: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("runWithDeps did not exit")
-	}
-	if got := client.closeCount.Load(); got != 1 {
-		t.Fatalf("workerClient.Close() call count = %d, want 1", got)
+			unblockLog()
+			select {
+			case err := <-serveErrCh:
+				if err != nil {
+					t.Fatalf("runWithDeps returned error: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("runWithDeps did not exit")
+			}
+			if got := client.closeCount.Load(); got != 1 {
+				t.Fatalf("workerClient.Close() call count = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -606,143 +622,3 @@ func (h *enqueueNotifyHandler) Handle(_ context.Context, r slog.Record) error {
 }
 func (h *enqueueNotifyHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *enqueueNotifyHandler) WithGroup(string) slog.Handler      { return h }
-
-func TestRunWithDepsBlockedEnqueueLogNeverBlocksShutdownOrDrain(t *testing.T) {
-	// C1-02 网关装配回归：即使入队日志输出被慢/堵塞接收端卡住，
-	// 调度器仍不受阻塞，SIGTERM 能立即以 503 唤醒排队等待者并优雅排空在途请求。
-	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
-	enteredA := make(chan struct{})
-	releaseA := make(chan struct{})
-	queuedB := make(chan struct{})
-	logBlock := make(chan struct{})
-	var unblockLogOnce sync.Once
-	unblockLog := func() { unblockLogOnce.Do(func() { close(logBlock) }) }
-	defer unblockLog()
-
-	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
-	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
-		close(enteredA)
-		select {
-		case <-releaseA:
-			out := "drained-under-blocked-log"
-			return &inferencev1.GenerateResponse{
-				Model:        req.GetModel(),
-				Message:      &inferencev1.Message{Role: "assistant", Content: &out},
-				FinishReason: "stop",
-			}, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-
-	cfg := testGatewayConfig(rawLn.Addr().String())
-	cfg.LocalMaxConcurrency = 1
-	cfg.WorkerCapacity = 1
-	cfg.LocalQueueCapacity = 2
-	cfg.LocalMaxQueueWait = 5 * time.Second
-
-	logHandler := &enqueueNotifyHandler{
-		onQueued: func() {
-			select {
-			case <-queuedB:
-			default:
-				close(queuedB)
-			}
-		},
-		blockCh: logBlock,
-	}
-
-	srvCtx, cancelSrv := context.WithCancel(context.Background())
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- runWithDeps(
-			srvCtx,
-			cfg,
-			func(string) (closableWorkerClient, error) { return client, nil },
-			func(string, string) (net.Listener, error) { return rawLn, nil },
-			slog.New(logHandler),
-			3*time.Second,
-		)
-	}()
-
-	type respRes struct {
-		status int
-		body   string
-		err    error
-	}
-	sendReq := func(content string) <-chan respRes {
-		ch := make(chan respRes, 1)
-		go func() {
-			hc := &http.Client{Timeout: 5 * time.Second}
-			defer hc.CloseIdleConnections()
-			req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
-				strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"`+content+`"}]}`))
-			if err != nil {
-				ch <- respRes{err: err}
-				return
-			}
-			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
-			resp, err := hc.Do(req)
-			if err != nil {
-				ch <- respRes{err: err}
-				return
-			}
-			raw, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			ch <- respRes{status: resp.StatusCode, body: string(raw)}
-		}()
-		return ch
-	}
-
-	resA := sendReq("inflight")
-	select {
-	case <-enteredA:
-	case <-time.After(2 * time.Second):
-		t.Fatal("A did not enter workerClient")
-	}
-
-	resB := sendReq("queued")
-	select {
-	case <-queuedB:
-	case <-time.After(2 * time.Second):
-		t.Fatal("enqueue log handler not entered")
-	}
-
-	// 日志协程此刻正阻塞在 logBlock 上；触发停机后 B 仍须立即返回 503 且 A 正常排空返回 200。
-	cancelSrv()
-	select {
-	case rb := <-resB:
-		if rb.err != nil || rb.status != http.StatusServiceUnavailable || !strings.Contains(rb.body, `"code":"service_shutting_down"`) {
-			t.Fatalf("queued B under blocked log = %+v, want 503 service_shutting_down", rb)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("queued B blocked on stalled enqueue log during shutdown")
-	}
-
-	close(releaseA)
-	select {
-	case ra := <-resA:
-		if ra.err != nil || ra.status != http.StatusOK {
-			t.Fatalf("in-flight A under blocked log = %+v, want 200", ra)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight A did not drain under blocked log")
-	}
-
-	// 放行受阻日志，验证 runWithDeps 完整退出且共享 workerClient 仅关闭 1 次。
-	unblockLog()
-	select {
-	case err := <-serveErrCh:
-		if err != nil {
-			t.Fatalf("runWithDeps returned error: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("runWithDeps did not exit after unblocking logger")
-	}
-	if got := client.closeCount.Load(); got != 1 {
-		t.Fatalf("workerClient.Close() call count = %d, want 1", got)
-	}
-}
