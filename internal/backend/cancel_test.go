@@ -29,13 +29,143 @@ func (r *trackedReadCloser) Close() error {
 	return nil
 }
 
-func TestOpenAICompatStreamRecvPrefersContextErrorOnBufferedAndEOFRace(t *testing.T) {
-	// B3-01 回归测试：
-	//   1. 当上下文在两次 Recv() 之间已取消或超时，即便 bufio.Reader 内存缓冲区已有预读事件，
-	//      下一次 Recv() 必须立即关闭响应体并返回上下文错误，不得继续向外吐帧或返回成功终态；
-	//   2. 当上下文已超时/取消且上游流在未发 [DONE] 时提前闭合返回干净 io.EOF，
-	//      Recv() 必须优先返回上下文错误（使 Gateway 映射为 504/cancelled），而非误报 UpstreamErrProtocol（502）。
-	t.Run("上下文已取消且 bufio 已缓存后续帧时立即停止并关闭响应体", func(t *testing.T) {
+// callbackReader 允许在 Reader.Read 被实际调用时精确触发上下文取消或超时，
+// 用于确定性覆盖“入口 ctx 有效 -> 进入 Read -> Read 期间取消/到期 -> 返回 EOF 或完整帧”的边界顺序。
+type callbackReader struct {
+	mu        sync.Mutex
+	readCalls int
+	onRead    func(call int, p []byte) (int, error)
+}
+
+func (r *callbackReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.readCalls++
+	call := r.readCalls
+	fn := r.onRead
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(call, p)
+	}
+	return 0, io.EOF
+}
+
+func (r *callbackReader) calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readCalls
+}
+
+// awaitSignalOrErr 等待目标信号到达，同时观察错误通道与超时上界；
+// 若错误通道先返回，直接返回带诊断信息的错误，由调用方立刻中止而绝不重复消费 errCh。
+func awaitSignalOrErr(label string, sig <-chan struct{}, errCh <-chan error, timeout time.Duration) error {
+	select {
+	case <-sig:
+		return nil
+	case err := <-errCh:
+		return fmt.Errorf("%s: request exited before signal (err=%v)", label, err)
+	case <-time.After(timeout):
+		return fmt.Errorf("%s: timed out after %v waiting for signal", label, timeout)
+	}
+}
+
+func waitSignalOrErr(t *testing.T, label string, sig <-chan struct{}, errCh <-chan error, timeout time.Duration) {
+	t.Helper()
+	if err := awaitSignalOrErr(label, sig, errCh, timeout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestB3BoundedWaitFailsFastOnEarlyExitAndTimeout(t *testing.T) {
+	// P1-01 负向自证：验证有界等待辅助函数在请求提前失败或信号永不触发时迅速报错退出，
+	// 不会退化为等待 go test 全局 10 分钟超时。
+	t.Run("请求提前失败时立即返回且不挂死", func(t *testing.T) {
+		neverSig := make(chan struct{})
+		errCh := make(chan error, 1)
+		errCh <- errors.New("early transport failure")
+
+		start := time.Now()
+		err := awaitSignalOrErr("early-fail", neverSig, errCh, 2*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "early transport failure") {
+			t.Fatalf("awaitSignalOrErr = %v, want early transport failure", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("early-fail took %v, expected immediate return", elapsed)
+		}
+	})
+
+	t.Run("信号永不触发时在有界超时内报错返回", func(t *testing.T) {
+		neverSig := make(chan struct{})
+		neverErr := make(chan error, 1)
+
+		start := time.Now()
+		err := awaitSignalOrErr("stuck-signal", neverSig, neverErr, 30*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("awaitSignalOrErr = %v, want timeout error", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("bounded timeout took %v, expected prompt return", elapsed)
+		}
+	})
+}
+
+func waitErrBounded(t *testing.T, label string, errCh <-chan error, timeout time.Duration) error {
+	t.Helper()
+	select {
+	case err := <-errCh:
+		return err
+	case <-time.After(timeout):
+		t.Fatalf("%s: timed out after %v waiting for result", label, timeout)
+		return nil
+	}
+}
+
+func waitSignalBounded(t *testing.T, label string, sig <-chan struct{}, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-sig:
+		return
+	case <-time.After(timeout):
+		t.Fatalf("%s: timed out after %v", label, timeout)
+	}
+}
+
+func TestOpenAICompatStreamRecvContextEntryBufferedAndEOFRace(t *testing.T) {
+	// B3-01（含 P1-02 补强）回归测试：
+	//   1. 入口取消：上下文在 Recv 入口已过期时直接关闭响应体并返回上下文错误，不触发底层 Reader.Read；
+	//   2. 缓冲取消：上下文在两次 Recv 之间取消时，即便 bufio.Reader 已有预读事件也立即停止并关闭响应体；
+	//   3. 读取期间取消/到期后返回干净 io.EOF：入口时 ctx 有效 -> 实际进入 Reader.Read() -> Read 期间取消/到期 ->
+	//      Reader 返回干净 io.EOF -> 命中 if eof 分支并返回 context.Canceled / context.DeadlineExceeded（非 UpstreamErrProtocol）；
+	//   4. 对照组：ctx 正常有效但 Reader 返回非法提前 io.EOF，必须返回 UpstreamErrProtocol 并关闭响应体。
+	t.Run("入口取消：Recv 入口上下文已过期时直接返回且不触发 Reader.Read", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+		defer cancel()
+
+		cr := &callbackReader{
+			onRead: func(call int, p []byte) (int, error) {
+				return 0, io.EOF
+			},
+		}
+		body := &trackedReadCloser{Reader: cr}
+		st := &OpenAICompatStream{
+			ctx:           ctx,
+			resp:          &http.Response{Body: body},
+			reader:        bufio.NewReader(body),
+			maxEventBytes: DefaultMaxUpstreamEventBytes,
+		}
+
+		ch, err := st.Recv()
+		if ch != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Recv on pre-expired ctx = (%+v, %v), want (nil, context.DeadlineExceeded)", ch, err)
+		}
+		if cr.calls() != 0 {
+			t.Fatalf("Reader.Read calls = %d on pre-expired ctx, want 0", cr.calls())
+		}
+		if !body.closed.Load() {
+			t.Fatal("response body was not closed on pre-expired ctx")
+		}
+	})
+
+	t.Run("缓冲取消：上下文已取消且 bufio 已缓存后续帧时立即停止并关闭响应体", func(t *testing.T) {
 		rawSSE := strings.Join([]string{
 			`data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"first"},"finish_reason":null}]}`,
 			"",
@@ -47,6 +177,7 @@ func TestOpenAICompatStreamRecvPrefersContextErrorOnBufferedAndEOFRace(t *testin
 		}, "\n")
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		body := &trackedReadCloser{Reader: strings.NewReader(rawSSE)}
 		st := &OpenAICompatStream{
 			ctx:           ctx,
@@ -55,30 +186,36 @@ func TestOpenAICompatStreamRecvPrefersContextErrorOnBufferedAndEOFRace(t *testin
 			maxEventBytes: DefaultMaxUpstreamEventBytes,
 		}
 
-		// 首帧正常读取（同时 bufio.Reader 已把剩余事件预读入内存缓冲）。
 		ch, err := st.Recv()
 		if err != nil || ch.GetDelta().GetContent() != "first" {
 			t.Fatalf("first Recv = (%+v, %v), want delta first", ch, err)
 		}
 
-		// 取消上下文后再调用 Recv：绝不能继续吐出缓存的 buffered-second 或 FinalChunk。
 		cancel()
 		ch2, err2 := st.Recv()
-		if !errors.Is(err2, context.Canceled) {
-			t.Fatalf("second Recv after cancel = (%+v, %v), want context.Canceled", ch2, err2)
+		if ch2 != nil || !errors.Is(err2, context.Canceled) {
+			t.Fatalf("second Recv after cancel = (%+v, %v), want (nil, context.Canceled)", ch2, err2)
 		}
 		if !body.closed.Load() {
 			t.Fatal("response body was not closed when Recv observed context cancellation")
 		}
 	})
 
-	t.Run("上游提前干净 EOF 与上下文超时竞态时优先返回 DeadlineExceeded 而非 UpstreamErrProtocol", func(t *testing.T) {
-		// 模拟上游发出首帧后因感知取消而干净结束 Handler（输出 chunked 结束块产生 io.EOF），
-		// 客户端侧此时上下文已经 DeadlineExceeded。
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+	t.Run("EOF 竞态（Canceled）：入口 ctx 有效 -> 进入 Read -> Read 期间取消并返回干净 EOF", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		body := &trackedReadCloser{Reader: strings.NewReader("")}
+		cr := &callbackReader{
+			onRead: func(call int, p []byte) (int, error) {
+				// 确认 Recv 入口时 ctx 有效，在 Read 内部才触发取消随后返回干净 io.EOF。
+				if ctx.Err() != nil {
+					t.Errorf("ctx unexpectedly done before Read call %d: %v", call, ctx.Err())
+				}
+				cancel()
+				return 0, io.EOF
+			},
+		}
+		body := &trackedReadCloser{Reader: cr}
 		st := &OpenAICompatStream{
 			ctx:           ctx,
 			resp:          &http.Response{Body: body},
@@ -86,15 +223,224 @@ func TestOpenAICompatStreamRecvPrefersContextErrorOnBufferedAndEOFRace(t *testin
 			maxEventBytes: DefaultMaxUpstreamEventBytes,
 		}
 
-		_, err := st.Recv()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Recv on EOF with expired ctx = %v, want context.DeadlineExceeded", err)
+		ch, err := st.Recv()
+		if ch != nil {
+			t.Fatalf("expected nil chunk on cancel+EOF race, got %+v", ch)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Recv err = %v, want context.Canceled (must not return UpstreamErrProtocol)", err)
+		}
+		var ue *UpstreamError
+		if errors.As(err, &ue) {
+			t.Fatalf("Recv must not wrap as *UpstreamError, got %+v", ue)
+		}
+		if cr.calls() < 1 {
+			t.Fatalf("Reader.Read calls = %d, want >= 1 (must actually enter Read)", cr.calls())
 		}
 		if !body.closed.Load() {
-			t.Fatal("response body was not closed on EOF + expired ctx")
+			t.Fatal("response body was not closed on Read cancel+EOF")
+		}
+	})
+
+	t.Run("EOF 竞态（DeadlineExceeded）：入口 ctx 有效 -> 进入 Read -> Read 期间到期并返回干净 EOF", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		cr := &callbackReader{
+			onRead: func(call int, p []byte) (int, error) {
+				// 等待真实 deadline 在 Read 期间到期后再返回干净 io.EOF。
+				<-ctx.Done()
+				return 0, io.EOF
+			},
+		}
+		body := &trackedReadCloser{Reader: cr}
+		st := &OpenAICompatStream{
+			ctx:           ctx,
+			resp:          &http.Response{Body: body},
+			reader:        bufio.NewReader(body),
+			maxEventBytes: DefaultMaxUpstreamEventBytes,
+		}
+
+		ch, err := st.Recv()
+		if ch != nil {
+			t.Fatalf("expected nil chunk on deadline+EOF race, got %+v", ch)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Recv err = %v, want context.DeadlineExceeded", err)
+		}
+		var ue *UpstreamError
+		if errors.As(err, &ue) {
+			t.Fatalf("Recv must not wrap as *UpstreamError, got %+v", ue)
+		}
+		if cr.calls() < 1 {
+			t.Fatalf("Reader.Read calls = %d, want >= 1 (must actually enter Read)", cr.calls())
+		}
+		if !body.closed.Load() {
+			t.Fatal("response body was not closed on Read deadline+EOF")
+		}
+	})
+
+	t.Run("对照组：ctx 正常但上游非法提前干净 EOF 仍返回 UpstreamErrProtocol", func(t *testing.T) {
+		ctx := context.Background()
+		cr := &callbackReader{
+			onRead: func(call int, p []byte) (int, error) {
+				return 0, io.EOF
+			},
+		}
+		body := &trackedReadCloser{Reader: cr}
+		st := &OpenAICompatStream{
+			ctx:           ctx,
+			resp:          &http.Response{Body: body},
+			reader:        bufio.NewReader(body),
+			maxEventBytes: DefaultMaxUpstreamEventBytes,
+		}
+
+		ch, err := st.Recv()
+		if ch != nil {
+			t.Fatalf("expected nil chunk on premature EOF, got %+v", ch)
+		}
+		var ue *UpstreamError
+		if !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+			t.Fatalf("Recv err = %v, want *UpstreamError(Protocol)", err)
+		}
+		if cr.calls() < 1 {
+			t.Fatalf("Reader.Read calls = %d, want >= 1", cr.calls())
+		}
+		if !body.closed.Load() {
+			t.Fatal("response body was not closed on premature EOF")
 		}
 	})
 }
+
+func TestStreamPostReadCancellationWindowClosesStaleFrames(t *testing.T) {
+	// P2-02 回归测试：
+	// 验证“读取前 ctx 有效 -> 进入 Reader.Read() -> Read 期间 ctx 取消 -> Read 仍返回完整合法 SSE/NDJSON”时，
+	// 读取完成后与输出前检查 ctx.Err()，立即关闭响应体并返回上下文错误，不向外吐出过期 delta 或伪成功终态。
+	t.Run("OpenAICompatStream Read 期间取消后仍返回完整 delta SSE -> 返回 Canceled 且不吐帧", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		event := `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"stale-after-cancel"},"finish_reason":null}]}` + "\n\n"
+		cr := &callbackReader{
+			onRead: func(call int, p []byte) (int, error) {
+				if call == 1 {
+					cancel()
+					return copy(p, event), nil
+				}
+				return 0, io.EOF
+			},
+		}
+		body := &trackedReadCloser{Reader: cr}
+		st := &OpenAICompatStream{
+			ctx:           ctx,
+			resp:          &http.Response{Body: body},
+			reader:        bufio.NewReader(body),
+			maxEventBytes: DefaultMaxUpstreamEventBytes,
+		}
+
+		ch, err := st.Recv()
+		if ch != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Recv after cancel-during-Read = (%+v, %v), want (nil, context.Canceled)", ch, err)
+		}
+		if cr.calls() < 1 {
+			t.Fatalf("Reader.Read calls = %d, want >= 1", cr.calls())
+		}
+		if !body.closed.Load() {
+			t.Fatal("response body was not closed after cancel-during-Read")
+		}
+	})
+
+	t.Run("OpenAICompatStream Read 期间取消后仍返回 [DONE] -> 返回 Canceled 且不发 FinalChunk", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		donePayload := "data: [DONE]\n\n"
+		cr := &callbackReader{
+			onRead: func(call int, p []byte) (int, error) {
+				if call == 1 {
+					cancel()
+					return copy(p, donePayload), nil
+				}
+				return 0, io.EOF
+			},
+		}
+		body := &trackedReadCloser{Reader: cr}
+		st := &OpenAICompatStream{
+			ctx:           ctx,
+			resp:          &http.Response{Body: body},
+			reader:        bufio.NewReader(body),
+			maxEventBytes: DefaultMaxUpstreamEventBytes,
+			finalSeen:     true,
+			pendingFinal:  &inferencev1.FinalChunk{FinishReason: "stop"},
+		}
+
+		ch, err := st.Recv()
+		if ch != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Recv on [DONE] after cancel-during-Read = (%+v, %v), want (nil, context.Canceled)", ch, err)
+		}
+		if !body.closed.Load() {
+			t.Fatal("response body was not closed")
+		}
+	})
+
+	t.Run("OllamaExecutor Read 期间取消后仍返回完整 NDJSON -> 返回 Canceled 且 0 次 emit", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		line := `{"model":"qwen","message":{"role":"assistant","content":"stale-ollama"},"done":false}` + "\n"
+		cr := &callbackReader{
+			onRead: func(call int, p []byte) (int, error) {
+				if call == 1 {
+					cancel()
+					return copy(p, line), nil
+				}
+				return 0, io.EOF
+			},
+		}
+		body := &trackedReadCloser{Reader: cr}
+
+		exec := &OllamaExecutor{
+			endpoint: "http://ollama.test/api/chat",
+			client: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/x-ndjson"}},
+						Body:       body,
+					}, nil
+				}),
+			},
+			maxResponseBytes: DefaultMaxUpstreamResponseBytes,
+			maxEventBytes:    DefaultMaxUpstreamEventBytes,
+		}
+
+		var emitted int
+		err := exec.GenerateStream(ctx, &inferencev1.GenerateRequest{
+			Model:     "qwen",
+			MaxTokens: 32,
+			Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+		}, func(chunk *inferencev1.GenerateChunk) error {
+			emitted++
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Ollama GenerateStream err = %v, want context.Canceled", err)
+		}
+		if emitted != 0 {
+			t.Fatalf("Ollama emitted %d stale frames after cancel-during-Read, want 0", emitted)
+		}
+		if cr.calls() < 1 {
+			t.Fatalf("Reader.Read calls = %d, want >= 1", cr.calls())
+		}
+		if !body.closed.Load() {
+			t.Fatal("Ollama response body was not closed")
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestOllamaExecutorStreamStopsBufferedFramesAfterCancel(t *testing.T) {
 	// 当上游单次 TCP 写入包含多条 NDJSON 行且回调内取消了 ctx（即便回调返回 nil），
@@ -126,7 +472,6 @@ func TestOllamaExecutorStreamStopsBufferedFramesAfterCancel(t *testing.T) {
 		Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
 	}, func(chunk *inferencev1.GenerateChunk) error {
 		emitted++
-		// 首帧到达后取消 ctx（模拟取消在两次 emit 间隙发生）。
 		cancel()
 		return nil
 	})
@@ -166,7 +511,6 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 				releaseCleanup := make(chan struct{})
 				var cleanupOnce sync.Once
 				unblock := func() { cleanupOnce.Do(func() { close(releaseCleanup) }) }
-				defer unblock()
 
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer close(exited)
@@ -183,6 +527,7 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 					case <-releaseCleanup:
 					}
 				}))
+				// 确保先放行阻塞 Handler 再关闭 httptest.Server，避免异常退出时 srv.Close 挂死。
 				defer func() {
 					unblock()
 					srv.Close()
@@ -194,40 +539,22 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 				}
 				defer exec.Close()
 
-				ctx, cancel := context.WithCancel(context.Background())
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
 				errCh := make(chan error, 1)
 				go func() {
 					_, gErr := exec.Generate(ctx, sampleReq("qwen"))
 					errCh <- gErr
 				}()
 
-				select {
-				case <-entered:
-				case <-time.After(2 * time.Second):
-					t.Fatal("timed out waiting for upstream entry")
-				}
-
+				waitSignalOrErr(t, "ollama-unary-entered", entered, errCh, 2*time.Second)
 				cancel()
 
-				select {
-				case err := <-errCh:
-					if !errors.Is(err, context.Canceled) {
-						t.Fatalf("Generate err = %v, want context.Canceled", err)
-					}
-				case <-time.After(2 * time.Second):
-					t.Fatal("Ollama Generate did not exit after cancel")
+				if err := waitErrBounded(t, "ollama-unary-exit", errCh, 2*time.Second); !errors.Is(err, context.Canceled) {
+					t.Fatalf("Generate err = %v, want context.Canceled", err)
 				}
-
-				select {
-				case <-canceled:
-				case <-time.After(2 * time.Second):
-					t.Fatal("Ollama upstream did not observe request cancel")
-				}
-				select {
-				case <-exited:
-				case <-time.After(2 * time.Second):
-					t.Fatal("Ollama upstream handler did not exit")
-				}
+				waitSignalBounded(t, "ollama-upstream-canceled", canceled, 2*time.Second)
+				waitSignalBounded(t, "ollama-upstream-exited", exited, 2*time.Second)
 			})
 		}
 	})
@@ -252,7 +579,6 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 				releaseCleanup := make(chan struct{})
 				var cleanupOnce sync.Once
 				unblock := func() { cleanupOnce.Do(func() { close(releaseCleanup) }) }
-				defer unblock()
 
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer close(exited)
@@ -287,7 +613,8 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 				}
 				defer client.Close()
 
-				ctx, cancel := context.WithCancel(context.Background())
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
 				errCh := make(chan error, 1)
 				firstGot := make(chan struct{})
 				go func() {
@@ -318,40 +645,18 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 					errCh <- rErr
 				}()
 
-				select {
-				case <-entered:
-				case <-time.After(2 * time.Second):
-					t.Fatal("timed out waiting for remote upstream entry")
-				}
+				waitSignalOrErr(t, "remote-upstream-entered", entered, errCh, 2*time.Second)
 				if tc.sendFirstDelta {
-					select {
-					case <-firstGot:
-					case <-time.After(2 * time.Second):
-						t.Fatal("timed out waiting for first delta before cancel")
-					}
+					waitSignalOrErr(t, "remote-first-delta", firstGot, errCh, 2*time.Second)
 				}
 
 				cancel()
 
-				select {
-				case err := <-errCh:
-					if !errors.Is(err, context.Canceled) {
-						t.Fatalf("remote call err = %v, want context.Canceled", err)
-					}
-				case <-time.After(2 * time.Second):
-					t.Fatal("remote client did not exit after cancel")
+				if err := waitErrBounded(t, "remote-call-exit", errCh, 2*time.Second); !errors.Is(err, context.Canceled) {
+					t.Fatalf("remote call err = %v, want context.Canceled", err)
 				}
-
-				select {
-				case <-canceled:
-				case <-time.After(2 * time.Second):
-					t.Fatal("remote upstream did not observe request cancel")
-				}
-				select {
-				case <-exited:
-				case <-time.After(2 * time.Second):
-					t.Fatal("remote upstream handler did not exit")
-				}
+				waitSignalBounded(t, "remote-upstream-canceled", canceled, 2*time.Second)
+				waitSignalBounded(t, "remote-upstream-exited", exited, 2*time.Second)
 			})
 		}
 
@@ -362,7 +667,6 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 			releaseB := make(chan struct{})
 			var releaseOnce sync.Once
 			unblockB := func() { releaseOnce.Do(func() { close(releaseB) }) }
-			defer unblockB()
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
@@ -395,7 +699,8 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 			}
 			defer client.Close()
 
-			ctxA, cancelA := context.WithCancel(context.Background())
+			ctxA, cancelA := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelA()
 			errACh := make(chan error, 1)
 			go func() {
 				_, gErr := client.Generate(ctxA, &inferencev1.GenerateRequest{
@@ -406,50 +711,53 @@ func TestBackendHTTPCancellationStagesAndSharedTransportIsolation(t *testing.T) 
 				errACh <- gErr
 			}()
 
-			resBCh := make(chan string, 1)
-			errBCh := make(chan error, 1)
+			ctxB, cancelB := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelB()
+			type resB struct {
+				content string
+				err     error
+			}
+			resBCh := make(chan resB, 1)
 			go func() {
-				resp, gErr := client.Generate(context.Background(), &inferencev1.GenerateRequest{
+				resp, gErr := client.Generate(ctxB, &inferencev1.GenerateRequest{
 					Model:     "remote-m",
 					MaxTokens: 32,
 					Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("req-b")}},
 				})
 				if gErr != nil {
-					errBCh <- gErr
+					resBCh <- resB{err: gErr}
 					return
 				}
-				resBCh <- resp.GetMessage().GetContent()
+				resBCh <- resB{content: resp.GetMessage().GetContent()}
 			}()
 
-			<-aEntered
-			<-bEntered
+			// 有界等待 A/B 均进入上游，同时监控任一请求提前退出避免无界阻塞。
+			waitSignalOrErr(t, "req-a-entered", aEntered, errACh, 2*time.Second)
+			select {
+			case <-bEntered:
+			case rb := <-resBCh:
+				t.Fatalf("req-b exited before entering upstream: %+v", rb)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for req-b entry")
+			}
 
 			cancelA()
-			select {
-			case errA := <-errACh:
-				if !errors.Is(errA, context.Canceled) {
-					t.Fatalf("req-a err = %v, want context.Canceled", errA)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("req-a did not return after cancel")
+			if errA := waitErrBounded(t, "req-a-exit", errACh, 2*time.Second); !errors.Is(errA, context.Canceled) {
+				t.Fatalf("req-a err = %v, want context.Canceled", errA)
 			}
-			select {
-			case <-aCanceled:
-			case <-time.After(2 * time.Second):
-				t.Fatal("upstream did not observe req-a cancel")
-			}
+			waitSignalBounded(t, "req-a-upstream-canceled", aCanceled, 2*time.Second)
 
-			// 放行兄弟请求 B，验证其不受 req-a 取消影响并正常完成。
 			unblockB()
 			select {
-			case errB := <-errBCh:
-				t.Fatalf("sibling req-b failed after req-a cancel: %v", errB)
-			case content := <-resBCh:
-				if content != "sibling-ok" {
-					t.Fatalf("sibling req-b content = %q, want sibling-ok", content)
+			case rb := <-resBCh:
+				if rb.err != nil {
+					t.Fatalf("sibling req-b failed after req-a cancel: %v", rb.err)
+				}
+				if rb.content != "sibling-ok" {
+					t.Fatalf("sibling req-b content = %q, want sibling-ok", rb.content)
 				}
 			case <-time.After(2 * time.Second):
-				t.Fatal("sibling req-b did not complete")
+				t.Fatal("sibling req-b did not complete within timeout")
 			}
 		})
 	})

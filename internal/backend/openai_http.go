@@ -424,6 +424,14 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 			return fail(&UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse stream ended before [DONE]"})
 		}
 
+		// 读取完成后、解析或返回任何帧（含 [DONE]）前再次检查上下文：
+		// 若 Read 期间上下文已取消或超时但底层恰好返回了完整事件，立即关闭响应体并停止输出过期帧。
+		if s.ctx != nil {
+			if ctxErr := s.ctx.Err(); ctxErr != nil {
+				return fail(ctxErr)
+			}
+		}
+
 		if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
 			_ = s.Close()
 			if !s.finalSeen || s.pendingFinal == nil {

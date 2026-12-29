@@ -303,6 +303,12 @@ func (e *OllamaExecutor) GenerateStream(ctx context.Context, req *inferencev1.Ge
 			return fmt.Errorf("%w: read ollama stream failed", worker.ErrUpstreamProtocol)
 		}
 
+		// 读取完成后、解析并 emit 之前再次检查上下文：
+		// 若 Read 期间上下文已取消或超时但底层仍返回完整 NDJSON 行，立即退出避免输出过期帧。
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 {
 			continue
