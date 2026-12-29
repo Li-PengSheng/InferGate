@@ -153,6 +153,24 @@ func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
 				wantField: EnvGatewayRemoteAPIKey,
 			},
 			{
+				name: "远程 API Key 复用 Gateway 对外 API Key 被拒绝且不泄露密钥",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:        testSyntheticAPIKey,
+					EnvGatewayRemoteUpstreamModel: "m1",
+				},
+				wantField: EnvGatewayRemoteAPIKey,
+			},
+			{
+				name: "远程 URL 含非法百分号转义与敏感凭据/查询参数时错误必须脱敏",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "https://user:" + leakedSecret + "@api.example.com/%zz?token=" + leakedSecret,
+					EnvGatewayRemoteAPIKey:        "distinct-remote-key",
+					EnvGatewayRemoteUpstreamModel: "m1",
+				},
+				wantField: EnvGatewayRemoteBaseURL,
+			},
+			{
 				name: "远程并发上限为零",
 				env: map[string]string{
 					EnvGatewayRemoteBaseURL:        "http://127.0.0.1:18080/v1",

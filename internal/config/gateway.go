@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"math"
 	"os"
@@ -248,7 +249,7 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayMaxSSEEventBytes, math.MaxInt32)
 	}
 
-	remoteCfg, err := loadOptionalRemotePool(modelAlias)
+	remoteCfg, err := loadOptionalRemotePool(modelAlias, apiKey)
 	if err != nil {
 		return GatewayConfig{}, err
 	}
@@ -271,8 +272,8 @@ func LoadGateway() (GatewayConfig, error) {
 
 // loadOptionalRemotePool 加载并校验可选的远程 OpenAI 兼容池配置。
 // 只要任一 INFERGATE_GATEWAY_REMOTE_* 环境变量存在，即视为启用远程池并强制校验全部必填与边界项，
-// 防止因遗漏 BASE_URL 或 API_KEY 导致配置被静默忽略；同时拒绝与本地池别名冲突。
-func loadOptionalRemotePool(localAlias string) (*RemotePoolConfig, error) {
+// 防止因遗漏 BASE_URL 或 API_KEY 导致配置被静默忽略；同时拒绝与本地池别名冲突或复用 Gateway 对外密钥。
+func loadOptionalRemotePool(localAlias, gatewayAPIKey string) (*RemotePoolConfig, error) {
 	remoteKeys := []string{
 		EnvGatewayRemoteBaseURL,
 		EnvGatewayRemoteAPIKey,
@@ -309,6 +310,11 @@ func loadOptionalRemotePool(localAlias string) (*RemotePoolConfig, error) {
 	}
 	if err := validateAPIKey(EnvGatewayRemoteAPIKey, apiKey); err != nil {
 		return nil, err
+	}
+	// 严格执行网关对外密钥与远程上游密钥分离：禁止把 Gateway 客户端 API Key 复用为远程上游凭据，
+	// 比较过程使用常量时间比较且报错绝不回显任意密钥原文。
+	if subtle.ConstantTimeCompare([]byte(apiKey), []byte(gatewayAPIKey)) == 1 {
+		return nil, fmt.Errorf("%s must not reuse %s", EnvGatewayRemoteAPIKey, EnvGatewayAPIKey)
 	}
 
 	alias, err := lookupOrDefault(EnvGatewayRemoteModelAlias, DefaultGatewayRemoteModelAlias)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -391,4 +392,49 @@ func TestRunWithDepsSingleRequestCancelDoesNotCloseSharedClient(t *testing.T) {
 	if got := client.closeCount.Load(); got != 1 {
 		t.Fatalf("final workerClient.Close() call count = %d, want 1", got)
 	}
+}
+
+func TestGatewayRunConfigErrorsNeverLeakSecretsToLogs(t *testing.T) {
+	// 触发条件：远程 URL 含非法百分号转义与敏感凭据/查询参数，或远程密钥复用 Gateway API Key。
+	// 可观察结果：返回错误与结构化启动日志均指出字段名，且绝不包含任何模拟敏感标记。
+	const gwKey = "synthetic-gw-secret-marker-01"
+	const urlSecret = "synthetic-url-secret-marker-02"
+
+	t.Run("非法远程 URL 含凭据与查询参数不泄露至错误或日志", func(t *testing.T) {
+		t.Setenv(config.EnvGatewayAPIKey, gwKey)
+		t.Setenv(config.EnvGatewayRemoteBaseURL, "https://user:"+urlSecret+"@api.example.com/%zz?api_key="+urlSecret)
+		t.Setenv(config.EnvGatewayRemoteAPIKey, "distinct-remote-key")
+		t.Setenv(config.EnvGatewayRemoteUpstreamModel, "remote-m")
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		err := run(context.Background(), logger, time.Second)
+		if err == nil || !strings.Contains(err.Error(), config.EnvGatewayRemoteBaseURL) {
+			t.Fatalf("run() err = %v, want mentioning %s", err, config.EnvGatewayRemoteBaseURL)
+		}
+		logger.Error("gateway exited with error", "err", err)
+		combined := err.Error() + "\n" + logBuf.String()
+		if strings.Contains(combined, urlSecret) || strings.Contains(combined, gwKey) {
+			t.Fatalf("error/log leaked secret: %s", combined)
+		}
+	})
+
+	t.Run("远程密钥与 Gateway 密钥相同时启动失败且不泄露密钥", func(t *testing.T) {
+		t.Setenv(config.EnvGatewayAPIKey, gwKey)
+		t.Setenv(config.EnvGatewayRemoteBaseURL, "http://127.0.0.1:18080/v1")
+		t.Setenv(config.EnvGatewayRemoteAPIKey, gwKey)
+		t.Setenv(config.EnvGatewayRemoteUpstreamModel, "remote-m")
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		err := run(context.Background(), logger, time.Second)
+		if err == nil || !strings.Contains(err.Error(), config.EnvGatewayRemoteAPIKey) {
+			t.Fatalf("run() err = %v, want mentioning %s", err, config.EnvGatewayRemoteAPIKey)
+		}
+		logger.Error("gateway exited with error", "err", err)
+		combined := err.Error() + "\n" + logBuf.String()
+		if strings.Contains(combined, gwKey) {
+			t.Fatalf("error/log leaked gateway/remote key: %s", combined)
+		}
+	})
 }

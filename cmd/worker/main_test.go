@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -42,6 +43,26 @@ func TestWorkerRunInvalidConfig(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), config.EnvWorkerAdminAddr) {
 		t.Fatalf("error %q should mention %s", err.Error(), config.EnvWorkerAdminAddr)
+	}
+}
+
+func TestWorkerRunInvalidOllamaURLNeverLeaksSecretsToLogs(t *testing.T) {
+	// 触发条件：Worker Ollama BaseURL 包含非法百分号转义及敏感凭据/查询参数。
+	// 可观察结果：run 返回的错误及结构化日志仅指出环境变量名，绝不输出敏感标记。
+	const secretMarker = "synthetic-ollama-url-secret-marker"
+	t.Setenv(config.EnvWorkerBackend, config.WorkerBackendOllama)
+	t.Setenv(config.EnvWorkerOllamaBaseURL, "http://user:"+secretMarker+"@127.0.0.1:11434/%zz?token="+secretMarker)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	err := run(context.Background(), logger)
+	if err == nil || !strings.Contains(err.Error(), config.EnvWorkerOllamaBaseURL) {
+		t.Fatalf("run() err = %v, want mentioning %s", err, config.EnvWorkerOllamaBaseURL)
+	}
+	logger.Error("worker exited with error", "err", err)
+	combined := err.Error() + "\n" + logBuf.String()
+	if strings.Contains(combined, secretMarker) {
+		t.Fatalf("worker error/log leaked sensitive URL marker: %s", combined)
 	}
 }
 

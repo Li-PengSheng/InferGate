@@ -103,7 +103,7 @@ func validateDialAddr(envKey, addr string) error {
 
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("%s: invalid target address format: %w", envKey, err)
+		return fmt.Errorf("%s: invalid target address format", envKey)
 	}
 	if host == "" {
 		return fmt.Errorf("%s: target address must include an explicit host", envKey)
@@ -134,7 +134,7 @@ func validateListenAddr(envKey, addr string) error {
 
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("%s: invalid listen address format: %w", envKey, err)
+		return fmt.Errorf("%s: invalid listen address format", envKey)
 	}
 
 	if err := validateHost(envKey, addr, host); err != nil {
@@ -289,7 +289,8 @@ func validateHTTPBaseURL(envKey, raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("%s: invalid HTTP base URL: %w", envKey, err)
+		// 严禁使用 %w 包装 *url.Error：标准库 url.Error.Error() 会把原始 URL 全文（含内嵌凭据或查询参数）拼入错误串并落入启动日志。
+		return "", fmt.Errorf("%s: invalid HTTP base URL", envKey)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {

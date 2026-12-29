@@ -226,6 +226,11 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://0.0.0.0:11434"},
 				wantField: EnvWorkerOllamaBaseURL,
 			},
+			{
+				name:      "Ollama URL 含非法百分号转义与敏感凭据/查询参数时错误必须脱敏",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://user:ollama-secret-tok@127.0.0.1:11434/%zz?key=ollama-secret-tok"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -233,8 +238,12 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				for k, v := range tc.env {
 					t.Setenv(k, v)
 				}
-				if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), tc.wantField) {
+				_, err := LoadWorker()
+				if err == nil || !strings.Contains(err.Error(), tc.wantField) {
 					t.Fatalf("LoadWorker() err = %v, want error mentioning %s", err, tc.wantField)
+				}
+				if strings.Contains(err.Error(), "ollama-secret-tok") {
+					t.Fatalf("LoadWorker() error leaked sensitive URL token: %v", err)
 				}
 			})
 		}
