@@ -85,6 +85,7 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 
 - **共享准入与串行推送**：Worker 侧 `GenerateStream` 与 `Generate` 共享同一个本地 `*worker.Admission` 硬上限，校验先于准入，执行器分片生成与 `stream.Send` 严格串行；Mock 流式执行器按 Unicode 码点（rune）切分文本以保护 UTF-8 多字节字符，不伪造 `usage`，并在取消或 `Send` 失败时立即退出归还名额。
 - **SSE 状态机与首帧前后边界**：Gateway 串行执行 `Recv → SSE Write → Flush`，绝不因 `GenerateStream` 建流成功就提前提交 `HTTP 200`；首帧前错误映射为统一非流式 JSON 错误；收到唯一合法 `FinalChunk` 后暂存，直到下一次 `Recv()` 确认正常 `io.EOF` 才依次输出 `finish_reason`、按需 `usage` 尾帧及唯一 `data: [DONE]`；已提交后出错若下游可写则以有界短宽限（`min(StreamWriteTimeout, 500ms)`）写出一条 `data: {"error":...}` 后立即终止，严禁补发 `[DONE]` 或自动重试。
+- **SSE 写保护与错误传播边界**：每帧写出前强制经 `http.ResponseController.SetWriteDeadline` 施加写截止时间，底层 `ResponseWriter` 必须支持 `SetWriteDeadline`（如标准 `net/http.Server` 经 Gin `Unwrap()` 暴露），不支持或设置失败按 fail-closed 立即拒绝或中止流，严禁静默降级为无界写入；Flush 阶段须沿 `Unwrap()` 链优先调用底层 `FlushError() error` 以可靠感知刷出错误；写入前请求总预算耗尽与真实套接字写失败分开处理（首帧前返回 `504` JSON，已提交后在下游可写时以有界短宽限写出 SSE `request_timeout` 错误且不补发 `[DONE]`）。
 
 ## 2. HTTP 与 gRPC 契约
 

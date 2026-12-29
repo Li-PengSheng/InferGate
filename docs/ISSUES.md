@@ -8,6 +8,46 @@
 
 ## B1 · 流式推理与 SSE 背压
 
+### B1-05 · P2 · Worker GenerateStream emit 缺少载荷完整性防线且未防御执行器吞错
+
+**状态**　已在单测中实际复现并修复（`a26ad02`），待 GPT 复审。
+
+**触发与复现**　在 `d818511` 上不修改生产代码运行 `TestGenerateStreamEmitProtocolGuardsAndSwallowedError`（6 组子用例）：执行器发出 `nil payload`、`nil delta`、`nil final`、空白 `finish_reason` 均被 `emit` 放行并使客户端收到 `OK`；执行器在 `final` 后继续发帧或 `stream.Send` 在 `final` 帧失败后故意吞掉 `emit` 返回值并返回 `nil` 时，旧实现分别向客户端返回正常 `io.EOF` 与 `OK`（因旧逻辑在 `stream.Send` 前即置 `finalSent=true` 且未持久化 `emit` 错误）。
+
+**根因**　[GenerateStream](../internal/grpcserver/server.go) 的 `emit` 仅检查 `chunk == nil` 与 `finalSent`，既未校验 `Payload` / `Delta` / `Final` / `FinishReason` 的最小合法性，又在 `stream.Send` 成功前提前置位 `finalSent`，且未记录 `emit` 返回过的错误，导致有缺陷的执行器吞错返回 `nil` 时以正常 EOF 掩盖故障。
+
+**修复与回归**　`a26ad02` 在 [server.go](../internal/grpcserver/server.go) 新增 `validateWorkerStreamChunk` 对 `nil payload`、`nil delta`、`nil final`、空白 `finish_reason` 及 `final` 后发帧前置拦截；仅在 `stream.Send` 成功后才置 `finalSent = true`；引入 `emitErr` 持久记录首个校验/取消/发送错误，后续误调用立即短路并在 `GenerateStream` 返回 `nil` 时兜底映射为错误，同时在 [executor.go](../internal/worker/executor.go) 明确 `StreamEmitter` 接口契约（与 Gateway 侧独立校验互为纵深防御）。回归用例见 [stream_test.go](../internal/grpcserver/stream_test.go) 的 `TestGenerateStreamEmitProtocolGuardsAndSwallowedError`。
+
+### B1-04 · P2 · SetWriteDeadline 失败时静默降级为无写超时保护
+
+**状态**　已在单测中实际复现并修复（`d818511`），待 GPT 复审。
+
+**触发与复现**　在 `a68ebbe` 上不修改生产代码运行 `TestStreamSetWriteDeadlineFailureFailsClosed`：1）底层为不支持 `SetWriteDeadline` 的原生 `httptest.ResponseRecorder` 时，SSE 链路静默忽略 `http.ErrNotSupported` 并返回 HTTP 200；2）底层 `SetWriteDeadline` 在首帧前返回真实错误时，旧逻辑仅记 Warn 并继续执行 4 次 `Write` 写出完整流与 `[DONE]`；3）首帧后 `SetWriteDeadline` 返回错误时，仍继续写出第二帧与 `[DONE]`。
+
+**根因**　[writeFrameWithDeadline](../internal/gateway/stream.go) 对 `http.ErrNotSupported` 直接忽略、对其他错误仅打印 Warn，未采用 fail-closed 策略，一旦代理或自定义中间层破坏 `Unwrap()` 链或套接字异常，生产路径将静默失去慢客户端写超时保护。
+
+**修复与回归**　`d818511` 在 [stream.go](../internal/gateway/stream.go) 将 `SetWriteDeadline` 改为严格 fail-closed：返回 `http.ErrNotSupported` 时映射为 `errWriteDeadlineUnsupported`（首帧前返回 500 JSON `sse_write_deadline_unsupported`，已提交后立即取消上游 RPC 并中止流）；返回其他真实错误时标记 `writeFailed=true` 立即取消上游 RPC，不再继续 `Write`。单测通过模拟 `net/http.response` 能力契约的 `deadlineResponseRecorder` 运行常规场景，不以放松生产路径保护换取测试便利。回归用例见 [stream_test.go](../internal/gateway/stream_test.go) 的 `TestStreamSetWriteDeadlineFailureFailsClosed`。
+
+### B1-03 · P1 · SSE 写入前请求总预算耗尽被误判为下游套接字写失败
+
+**状态**　已在可控时钟单测中实际复现并修复（`a68ebbe`），待 GPT 复审。
+
+**触发与复现**　在 `b4acf13` 上不修改生产代码，通过注入可控时钟 `RouterConfig.Now` 运行 `TestStreamPreWriteDeadlineExhaustionErrorBoundaries`：1）首次 `Recv` 返回合法 delta 但写前总预算已耗尽（以及零 delta 仅 final 场景）时，返回空 HTTP 200 而非 504 JSON；2）已提交首帧后，后续 delta、`finish_reason`、`usage` 或 `[DONE]` 写入前预算耗尽时，未发出 SSE `request_timeout` 错误帧；3）客户端在写前已取消时仍向响应体写入。
+
+**根因**　[sseStreamWriter.writeFrame](../internal/gateway/stream.go) 在 `!now.Before(writeDeadline)` 尚未尝试任何套接字写入时就将 `writeFailed` 置为 `true` 并返回 `context.DeadlineExceeded`，调用方随即将所有写错误统一当作“下游已损坏”直接返回，既吞掉了首帧前的 504 JSON，也阻断了首帧后的有界 SSE `request_timeout` 错误帧。
+
+**修复与回归**　`a68ebbe` 在 [router.go](../internal/gateway/router.go) 为 `RouterConfig` 增加可选时钟 `Now`（默认 `time.Now`），并在 [stream.go](../internal/gateway/stream.go) 引入 `errStreamBudgetExhausted` 与统一 `handleWriteError` 明确区分写入前总预算耗尽、HTTP 客户端主动取消与真实套接字 `Write/Flush` 失败：前者不污染 `writeFailed`，复用 `failStream` 在首帧前返回 504 JSON、首帧后经 `writeErrorFrame` 有界短宽限写出 SSE `request_timeout` 错误（绝不补发 `[DONE]`），真实写失败则仍立即取消 RPC 且不向损坏连接补写。回归用例见 [stream_test.go](../internal/gateway/stream_test.go) 的 `TestStreamPreWriteDeadlineExhaustionErrorBoundaries`（全可控时钟、零 `time.Sleep`）。
+
+### B1-02 · P1 · Gin v1.13 包装导致 http.ResponseController.Flush 吞掉底层 FlushError
+
+**状态**　已在源码核验与真实 Gin 包装单测中实际复现并修复（`b4acf13`），待 GPT 复审。
+
+**触发与复现**　核验 Go 1.27.5 标准库 `net/http/responsecontroller.go` 与 Gin v1.13.0 `response_writer.go`，并在 `b5744b4` 上运行 `TestStreamFlushErrorPropagatesThroughGinWrapper`（底层 Writer `Write` 成功、`FlushError()` 返回指定网络错误、经真实 Gin 包装执行 delta / `finish_reason` / `[DONE]` 三阶段）：三组子用例均失败，Gin 的 `Flush()` 被命中 3–4 次且 `FlushError()` 从未被调用，网关将失败流当作正常 200 SSE 完成并输出 `[DONE]`。
+
+**根因**　Go 1.27.5 `ResponseController.Flush()` 按 `FlushError() error` → `http.Flusher` → `Unwrap() http.ResponseWriter` 顺序探测。Gin `responseWriter` 实现了无返回值的 `http.Flusher`（`Flush()`）但未实现 `FlushError()`，导致 `ResponseController.Flush()` 在第二步短路返回 `nil`，完全绕过底层的 `net/http` `FlushError()`。
+
+**修复与回归**　`b4acf13` 在 [stream.go](../internal/gateway/stream.go) 新增 `flushResponseWriter`，保持响应头与 `Write` 仍经 Gin `c.Writer`（维持 Gin 的 `Written`/`Status`/响应头状态一致，并在未写头前先调用 `WriteHeaderNow()`），随后显式沿 `Unwrap() http.ResponseWriter` 链优先查找并调用底层 `FlushError() error`，仅当整条链均无 `FlushError()` 时才退回 `http.Flusher`。一旦 Flush 返回错误，立即标记 `writeFailed=true`、取消上游 RPC、停止后续 `Recv`、禁止补发 `[DONE]` 并归还 `HandlerLimiter` 名额。回归用例见 [stream_test.go](../internal/gateway/stream_test.go) 的 `TestStreamFlushErrorPropagatesThroughGinWrapper`。
+
 ### B1-01 · P1 · 已提交 SSE 流在请求总超时后无法写出尾错误帧与 chunked 终止块
 
 **状态**　已在真实 TCP 回归测试中实际复现并修复（`5c38b51`），待 GPT 审查。
