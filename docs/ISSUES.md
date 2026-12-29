@@ -8,9 +8,35 @@
 
 ## B2 · 模型后端接入（Ollama 与远程兼容 HTTP）
 
+### B2-10 · 已知限制 · 真实模型延迟高于本地与远程默认超时初值
+
+**状态**　已知限制，已补充真实模型超时配置说明（`19b2e65`），保留现有默认初值。
+
+**观察事实**　Gateway 默认端到端超时初值为本地池 `10s`（`INFERGATE_GATEWAY_REQUEST_TIMEOUT`）与远程池 `14s`（`INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT`）。在 `80aff7b` 真实模型验收（[docs/verification/B2.md](verification/B2.md)）中，CPU 推理 `qwen2.5:0.5b` 单次耗时 `12.475936s`–`13.255345s`，DeepSeek 单次耗时 `1.964258s`–`44.869708s`，超过默认初值；实际验收通过显式配置 `180s` 与 `120s` 完成。
+
+**取舍与说明**　保留既有 `10s`/`14s` 工程初值，不据少量单次验收样本推导统一生产超时策略；已在 [SPEC.md](SPEC.md) 与 [README.md](../README.md) 明确说明在真实 CPU 推理或高延迟远程模型场景下需显式覆盖超时环境变量。
+
+### B2-09 · 观察项 · 远程模型默认思考模式与可见输出 Token 差异
+
+**状态**　已知现象，原因待确认；当前暂不引入厂商专有参数。
+
+**观察事实**　在 `80aff7b` 真实 DeepSeek Stream 验收（`deepseek-flash`，[docs/verification/B2.md](verification/B2.md)）中，响应返回 `prompt_tokens=40`、`completion_tokens=393`、`total_tokens=433`、`finish_reason=stop`，耗时 `44.869708s`，但客户端看到的可见输出文本较短。
+
+**边界与取舍**　本次验收未检查上游原始 `reasoning_tokens` 明细，因此差异原因保持待确认；当前不添加 DeepSeek 专有请求参数，维持通用 OpenAI 兼容协议不变。
+
+### B2-08 · P2 · Ollama CPU 推理线程数敏感性
+
+**状态**　配置能力已实现并通过离线/受控双进程测试（`19b2e65`），尚待真实 Ollama 链路复测。
+
+**实验环境与短样本**　Debian WSL、Intel Core Ultra 5 225H（14 个可用逻辑 CPU）、WSL 内存 `15 GiB`、Ollama `0.40.26`、`qwen2.5:0.5b`（CPU 推理、`num_predict=8`、`temperature=0`）。用户通过 Ollama API `options.num_thread` 实测单次短样本速率：`1` 线程 `39.12 tokens/s`、`2` 线程 `60.58 tokens/s`、`4` 线程 `98.37 tokens/s`、`6` 线程 `118.79 tokens/s`、`8` 线程 `133.58 tokens/s`、`14` 线程 `0.70 tokens/s`。
+
+**边界说明**　上述短样本仅表明当前机器存在显著线程数敏感性，尚未证实具体硬件/大小核或 WSL 调度根因；不能断言 `8` 线程为通用最优值，也不得将短样本速率表述为项目通用性能提升结论。
+
+**实现与回归**　`19b2e65` 在 [worker.go](../internal/config/worker.go)、[ollama.go](../internal/backend/ollama.go) 与 [cmd/worker/main.go](../cmd/worker/main.go) 新增可选启动变量 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`（单位：线程数，范围 `[1, math.MaxInt32]`）：未设置时不在 Ollama 请求 JSON `options` 中写入 `num_thread`（不硬编码默认值、不按 CPU 数自动猜测）；显式设置时仅作用于 Ollama Unary 与 Stream 路径，不影响 Mock/远程池及 `INFERGATE_WORKER_MAX_CONCURRENCY` 并发上限，并禁止外部 OpenAI 请求覆盖。离线与双进程受控回归见 [worker_test.go](../internal/config/worker_test.go)、[ollama_test.go](../internal/backend/ollama_test.go) 与 [b2_backends_test.go](../tests/integration/b2_backends_test.go)（`TestGatewayWorkerOllamaNumThreadPropagation`）。
+
 ### B2-07 · P1 · Ollama 流式终帧在 usage 校验前提前发送文本增量
 
-**状态**　已在单测中实际复现并修复（`53131e2`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`53131e2`）。
 
 **触发与复现**　在 `3d052d4` 上不修改生产代码运行 `TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta`：1）单帧 `done=true` 同时携带合法 `assistant` 文本与负数 token（`-1`）或 `MaxInt64+1` 溢出时，旧逻辑在报错前提前发射 `emitted = 1` 条 delta（会导致 Gateway 提前提交 HTTP 200，将首帧前 502 JSON 退化为首帧后错误）；2）已有合法首帧后，非法终帧携带的尾文本仍被提前发出（`deltas=2 text="合法首片非法尾文本"`）。
 
@@ -20,7 +46,7 @@
 
 ### B2-06 · P1 · 远程单候选 choice.index 非零、非法 SSE 媒体类型与空 choice 未被严格拦截
 
-**状态**　已在单测中实际复现并修复（`852d95a`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`852d95a`）。
 
 **触发与复现**　在 `2dea088` 上运行 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME`：1）Unary 与 Streaming 返回 `choices[0].index = 1`（或流中途从 `0` 切换为 `1`）时均返回 `err = nil`；2）流式响应头为 `Content-Type: text/event-stream-evil` 时被 `strings.HasPrefix` 放行建流；3）`{"choices":[{"index":0}]}`（缺失 `delta`/`finish_reason`/`usage`）被静默跳过。
 
@@ -30,7 +56,7 @@
 
 ### B2-05 · P1 · 远程流式 ToolCallDelta 缺失 index 时误用事件内数组下标推断
 
-**状态**　已在单测中实际复现并修复（`852d95a`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`852d95a`）。
 
 **触发与复现**　在 `2dea088` 上运行 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME/P1-04...`：当流式 `tool_calls` 分片省略 `index` 字段时，`convertRemoteStreamDelta` 使用当前帧内的切片下标 `i`（即 `0`）替代跨事件的 `tool_call index`，导致后续仅含第 2 个工具调用的分片被静默拼接到 `index=0`。
 
@@ -40,7 +66,7 @@
 
 ### B2-04 · P1 · 远程 SSE 在 EOF 分支派发未由空行终止的事件且按载荷计数易受短行放大
 
-**状态**　已在单测中实际复现并修复（`852d95a`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`852d95a`）。
 
 **触发与复现**　在 `2dea088` 上运行 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME/P1-03...`：1）`finish_reason` 后收到无尾空行的 `data: [DONE]` 或 `data: [DONE]\n` 直接 EOF 时，旧逻辑在 `io.EOF` 分支仍将缓存的 `dataLines` 作为合法事件返回，错误吐出 `FinalChunk` 伪造成功；2）`event: error\ndata: [DONE]` 无空行 EOF 时绕过了 `eventError` 校验；3）`[][]byte` 按载荷计数时，大量极短 `data:\n` 行可造成切片头内存放大并逃避 `maxEventBytes`。
 
@@ -50,7 +76,7 @@
 
 ### B2-03 · P1 · Ollama 流式非法事件被自动补全为合法 assistant 首帧及 usage 求和溢出
 
-**状态**　已在单测中实际复现并修复（`350c743`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`350c743`）。
 
 **触发与复现**　在 `2dea088` 上运行 `TestOllamaExecutorStrictStreamValidationAndUsageOverflow`：1）上游返回 `{}`、`{"done":false}`、缺失 `done`、`message` 缺失 `role` 或 `content` 时，旧实现自动合成 1 条 `DeltaChunk{Role:"assistant"}` 首帧，甚至对 `{}\n{"done":true}` 返回 `nil` 伪造成功；2）`prompt_eval_count = math.MaxInt64` 且 `eval_count = 1` 时 `buildOllamaUsage` 静默发生 `int64` 有符号加法溢出得到负数 `total_tokens`。
 
@@ -60,7 +86,7 @@
 
 ### B2-02 · P1 · 远程池启用时未禁止复用 Gateway 对外 API Key
 
-**状态**　已在单测中实际复现并修复（`11e3d87`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`11e3d87`）。
 
 **触发与复现**　在 `2dea088` 上将 `INFERGATE_GATEWAY_REMOTE_API_KEY` 设为与 `INFERGATE_GATEWAY_API_KEY` 相同值运行 `LoadGateway()`，旧实现返回 `err = nil` 放行启动，违背 SPEC 网关对外凭据与上游凭据严格隔离的要求。
 
@@ -70,7 +96,7 @@
 
 ### B2-01 · P0 · 配置 URL 解析失败经 `%w` 输出原始 URL 导致凭据或查询参数泄露
 
-**状态**　已在单测中实际复现并修复（`11e3d87`），待 GPT 复审。
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`11e3d87`）。
 
 **触发与复现**　在 `2dea088` 上为 `INFERGATE_GATEWAY_REMOTE_BASE_URL` 或 `INFERGATE_WORKER_OLLAMA_BASE_URL` 传入包含非法百分号转义与模拟凭据/查询参数的 URL（如 `https://user:<marker>@api.example.com/%zz?token=<marker>`），`LoadGateway()` 与 `LoadWorker()` 返回的错误及启动错误日志均完整打印出原始 URL 与 `<marker>`。
 
