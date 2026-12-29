@@ -500,6 +500,12 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 				Payload: &inferencev1.GenerateChunk_Delta{Delta: deltaChunk},
 			}, nil
 		}
+		// 兼容策略说明（P2-01）：当上游发送合法 JSON 对象 delta: {}（无 content/role/tool_calls，
+		// 也无 finish_reason/usage，常见于 Azure 内容过滤预热帧、提供方心跳或 v1 未透传的扩展字段帧）时，
+		// 作为无操作帧跳过且绝不发射虚假 DeltaChunk：
+		//   - 不会提前触发 Gateway 提交 HTTP 200；
+		//   - 不会置位 finalSeen，若整条流仅含空 delta 随后 [DONE] 或 EOF，仍会严格报 UpstreamErrProtocol；
+		//   - 同时缺失/null delta 且无 finish_reason/usage 的异常 choice 已在上方拒绝。
 	}
 }
 

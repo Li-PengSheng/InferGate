@@ -810,4 +810,107 @@ func TestOpenAICompatStrictSSEBoundariesIndexesAndMIME(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("P2-01 远程无操作空 delta 兼容边界：合法流容忍跳过，单独出现仍零帧拒绝", func(t *testing.T) {
+		t.Run("合法流中夹带无操作 delta:{} 与显式空串及 finish_reason 均正常完成", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				_, _ = w.Write([]byte(
+					`data: {"choices":[{"index":0,"delta":{},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, false)
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			defer st.Close()
+
+			var deltas []*inferencev1.DeltaChunk
+			var final *inferencev1.FinalChunk
+			for {
+				ch, err := st.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("Recv: %v", err)
+				}
+				switch p := ch.Payload.(type) {
+				case *inferencev1.GenerateChunk_Delta:
+					deltas = append(deltas, p.Delta)
+				case *inferencev1.GenerateChunk_Final:
+					final = p.Final
+				}
+			}
+			// 仅 2 条有效 delta（显式空串 + "ok"），无操作 delta:{} 不产生虚假帧。
+			if len(deltas) != 2 || deltas[0].Content == nil || *deltas[0].Content != "" || deltas[1].GetContent() != "ok" {
+				t.Fatalf("deltas = %+v, want [\"\", \"ok\"]", deltas)
+			}
+			if final == nil || final.FinishReason != "stop" {
+				t.Fatalf("final = %+v", final)
+			}
+		})
+
+		t.Run("仅含无操作 delta:{} 后直接 [DONE] 或 EOF -> 零帧拒绝", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				body string
+			}{
+				{
+					name: "空 delta 后直接 [DONE]",
+					body: `data: {"choices":[{"index":0,"delta":{}}]}` + "\n\ndata: [DONE]\n\n",
+				},
+				{
+					name: "空 delta 后直接 EOF",
+					body: `data: {"choices":[{"index":0,"delta":{}}]}` + "\n\n",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+						_, _ = w.Write([]byte(tc.body))
+					}))
+					defer srv.Close()
+
+					client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+					if err != nil {
+						t.Fatalf("NewOpenAICompatClient: %v", err)
+					}
+					defer client.Close()
+
+					st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+						Model:     "m",
+						MaxTokens: 32,
+						Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+					}, false)
+					if err != nil {
+						t.Fatalf("GenerateStream: %v", err)
+					}
+					defer st.Close()
+
+					ch, err := st.Recv()
+					var ue *UpstreamError
+					if ch != nil || !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+						t.Fatalf("Recv = (%+v, %v), want (nil, *UpstreamError(Protocol))", ch, err)
+					}
+				})
+			}
+		})
+	})
 }
