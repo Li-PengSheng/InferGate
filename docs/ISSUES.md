@@ -6,6 +6,18 @@
 
 暂无。
 
+## B3 · 取消传播与跨层资源回收
+
+### B3-01 · P1 · 流式读取器在已缓存多帧或上游提前 EOF 时未优先返回上下文取消/超时错误
+
+**状态**　已在包级单测中实际复现并修复（`82f1be1`），待 GPT 审查。
+
+**触发与复现**　在基线 `a0e45ab` 上不修改生产代码运行 `TestOpenAICompatStreamRecvPrefersContextErrorOnBufferedAndEOFRace` 与 `TestOllamaExecutorStreamStopsBufferedFramesAfterCancel`：1）当 `bufio.Reader` 已预读后续 SSE 事件且上下文在两次 `Recv()` 之间取消时，`OpenAICompatStream.Recv()` 仍返回 `delta:{content:"buffered-second"}` 与 `err=nil` 且未关闭响应体；2）当上下文已 `DeadlineExceeded` 且上游响应取消提前结束 Handler 写入干净 `io.EOF`（无 `[DONE]`）时，`OpenAICompatStream.Recv()` 返回 `UpstreamErrProtocol`（`upstream sse stream ended before [DONE]`），会导致 Gateway 将真实请求超时误映射为 `502 upstream_protocol_error` 而非 `504 request_timeout`；3）当单次 TCP 读入多行 Ollama NDJSON 且在首帧回调后取消 `ctx` 时，`OllamaExecutor.GenerateStream` 仍继续发射缓存的第 2 帧（`emitted = 2`）。
+
+**根因**　[OpenAICompatStream.Recv](../internal/backend/openai_http.go) 循环入口未在调用 `readNextSSEData()` 前检查 `s.ctx.Err()`，且在 `if eof` 分支直接返回 `UpstreamErrProtocol` 而未先检查 `s.ctx.Err()`；[OllamaExecutor.GenerateStream](../internal/backend/ollama.go) 循环入口同样未在调用 `readBoundedLine` 前检查 `ctx.Err()`。
+
+**修复与回归**　`82f1be1` 在 `OpenAICompatStream.Recv()` 每轮读取前与 `if eof` 分支优先检查 `s.ctx.Err()` 并经 `fail(ctxErr)` 关闭响应体返回上下文错误；在 `OllamaExecutor.GenerateStream()` 每轮读取前检查 `ctx.Err()`。回归用例见 [cancel_test.go](../internal/backend/cancel_test.go) 的 `TestOpenAICompatStreamRecvPrefersContextErrorOnBufferedAndEOFRace` 与 `TestOllamaExecutorStreamStopsBufferedFramesAfterCancel`。
+
 ## B2 · 模型后端接入（Ollama 与远程兼容 HTTP）
 
 ### B2-10 · 已知限制 · 真实模型延迟高于本地与远程默认超时初值
