@@ -8,15 +8,13 @@
 
 ## C1 · Gateway 单层有界 FIFO 队列与容量原子预留
 
-### C1-02 · P1 · 同步 OnEnqueue 回调与独立日志消费协程的阻塞及停机等待风险
+### C1-02 · P1 · 逐请求入队观测回调/消费协程导致的调度阻塞、停机挂起与 Lease 滞留
 
-**状态**　已分两轮实际复现并修复（`8d949f4`、`e2881af`、`e965d75`、`08cd61b`），待 GPT 第三轮针对性复核确认关闭。
+**状态**　历经三轮复现与方案演进，最终于 `9366961` 彻底移除生产逐请求入队日志回调机制，待 GPT 最终复核确认关闭。
 
-**触发与复现**　1）第一轮在 `fd836c7` 上向 `Config.OnEnqueue` 注入阻塞回调，实测 `Submit(B)` 与 `Scheduler.Close()` 均超过 `200ms` 无法返回。2）第二轮复审指出 `8d949f4` 在 `cmd/gateway/main.go` 引入的独立日志消费协程及 `defer { close(eventStop); eventWG.Wait() }` 存在两重问题；在 `5868f99` 上使用真实 `slog.NewJSONHandler` 配合精确阻塞入队日志的受控 `io.Writer` 复现实测：共享 `slog.JSONHandler` 内部互斥锁阻塞了其他并发日志调用、排队请求 B 超过 `300ms` 无法返回、且 `runWithDeps` 超过 `800ms` 卡在 `httpserver.Serve` / `eventWG.Wait()` 无法退出。
+**三轮触发与复现演变**　1）第一轮（`fd836c7`）：`runLoop` 内同步调用 `Config.OnEnqueue` 执行 `logger.Info`，注入阻塞回调后实测 `Submit(B)` 与 `Scheduler.Close()` 均超过 `200ms` 无法返回。2）第二轮（`5868f99`）：拆出 `cmd/gateway/main.go` 独立日志消费协程及 `defer { close(eventStop); eventWG.Wait() }`，在真实 `slog.NewJSONHandler` + 阻塞 Writer 下实测共享 Handler 互斥锁阻塞其他日志、B 超时未返回、`runWithDeps` 卡在 `httpserver.Serve` / `eventWG.Wait()`。3）第三轮（`baf64ad`）：改由 `SubmitWithEnqueueNotify` 在 HTTP 请求协程同步触发 `onEnqueued` 日志后，独立复现 `TestSchedulerR3P1BlockedOnEnqueuedStallsLeaseReleaseRepro`：A 释放后 `runLoop` 向 B 的 `resultCh` 颁发唯一 Lease（`Running=1, Queued=0`），但 B 卡在阻塞 Writer 上既无法接收 Lease 也无法响应 `ctx.Done()` 归还，导致取消 B 后请求 C 在 `200ms` 内失败（`after cancel, C err=scheduler: request deadline exceeded running=1 queued=0`；放行日志后 `running=0`）。
 
-**根因**　1）调度循环内执行外部回调会卡死整个池的释放、取消与退出。2）在 `cmd/gateway/main.go` 另起后台消费协程并 `eventWG.Wait()` 增加了额外的无界停机等待点；同时生产日志使用共享 `slog.NewJSONHandler(os.Stderr)`，任一阻塞在底层共享 Writer 的同步日志都会持有 Handler 互斥锁并阻塞 `httpserver.Serve` 等其他共享日志调用。
-
-**修复与保证范围**　`e965d75` 与 `08cd61b` 彻底移除 `cmd/gateway/main.go` 的独立日志消费协程、缓冲通道与 `eventWG.Wait()`；调度器 `runLoop` 仅保留非阻塞 `Config.EnqueueEvents` 通道与单请求 `SubmitWithEnqueueNotify`（容量 `1` 非阻塞通知通道），由 [router.go](../internal/gateway/router.go) 在既有 HTTP 请求协程上直接复用 `cfg.Logger` 输出脱敏入队日志（带 `request_id`/`pool`/`queue_depth`）。**严格区分两层保证**：1）调度核心（`runLoop`、容量释放、其他请求取消与 `Scheduler.Close()`）完全不接触日志 I/O，始终有界退出；Gateway 不再引入独立后台协程或 `eventWG.Wait()`，孤立入队日志持续阻塞时 `runWithDeps` 无需放行即可在 `shutdownTimeout` 上界内退出。2）对于共享 `slog.NewJSONHandler(os.Stderr)` 下 OS `stderr` 系统调用永久阻塞的场景，受共享 Handler 互斥锁与 Go 无法抢占阻塞系统调用的既有进程级限制影响，其他同步日志（含 `httpserver.Serve` 停机日志）会等待至底层 I/O 恢复，不作超出实际能力的承诺。回归见 [scheduler_test.go](../internal/scheduler/scheduler_test.go) 的 `TestSchedulerP1_02UnconsumedEnqueueEventsNeverBlockCoreOperations`（含未消费通道与阻塞 `onEnqueued`）及 [main_test.go](../cmd/gateway/main_test.go) 的 `TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight`（含未放行退出与真实 `slog.NewJSONHandler` 阻塞观测）。
+**根因与最终处理**　三轮问题的共同根源在于为测试观测强行在调度入队热路径引入逐请求同步日志/回调机制。`9366961` 彻底删除 `SubmitWithEnqueueNotify`、`waiter.enqueuedCh`、`EnqueueEvent`、`Config.EnqueueEvents` 及 Gateway 的 `gateway request queued` 同步入队日志，恢复单一简洁的 `Scheduler.Submit(ctx, poolName, reqDeadline)` 路径——调度循环与 `Submit` 等待路径均不执行任何日志 I/O 或外部回调，从根源消除入队日志阻塞调度循环、停机收口或滞留已颁发 `Lease` 的风险。测试职责重新明确分层：包级严格 FIFO 与取消/预留验证由 [scheduler_test.go](../internal/scheduler/scheduler_test.go)（含 `TestSchedulerC1_02CancelAfterQueuedLeaseDispatchImmediatelyFreesForNext`）负责；Gateway 真实 TCP 队列深度、严格 FIFO 与 `429 queue_full` 由 [scheduler_c1_test.go](../internal/gateway/scheduler_c1_test.go) 直接通过 `Scheduler.PoolSnapshot` 验证；跨进程 [c1_scheduler_test.go](../tests/integration/c1_scheduler_test.go) 改用超额并发提交（容量 `1`、队列 `2` 下并发提交 B/C/D，放行 A 前必有恰好 1 条快速返回 `429 queue_full`）完成无 sleep、无入队日志的确定性双进程背压、取消、超时、停机与恢复验收。
 
 ### C1-01 · P1 · 调度循环过期时间快照与锁前检查至原子预留之间的窗口
 
