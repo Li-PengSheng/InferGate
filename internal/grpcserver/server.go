@@ -396,6 +396,9 @@ func (s *InferenceServer) mapExecutorError(rpcCtx context.Context, err error) er
 	if errors.Is(err, worker.ErrInvalidRequest) {
 		return status.Error(codes.InvalidArgument, "invalid generate request")
 	}
+	if errors.Is(err, worker.ErrModelNotFound) {
+		return status.Error(codes.NotFound, "model not found")
+	}
 	if rpcCtxErr := rpcCtx.Err(); rpcCtxErr != nil {
 		return mapContextError(rpcCtxErr)
 	}
@@ -407,6 +410,12 @@ func (s *InferenceServer) mapExecutorError(rpcCtx context.Context, err error) er
 			return status.Error(codes.Unavailable, "worker shutting down")
 		}
 		return status.Error(codes.Canceled, "request canceled")
+	}
+	if errors.Is(err, worker.ErrUpstreamUnavailable) {
+		return status.Error(codes.Unavailable, "backend service unavailable")
+	}
+	if errors.Is(err, worker.ErrUpstreamProtocol) {
+		return status.Error(codes.DataLoss, "invalid backend response")
 	}
 	return status.Error(codes.Internal, "inference execution failed")
 }

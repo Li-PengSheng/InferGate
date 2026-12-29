@@ -22,6 +22,7 @@ import (
 	"time"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/backend"
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
@@ -42,6 +43,12 @@ type closableWorkerClient interface {
 	io.Closer
 }
 
+// closableRemoteClient 统一管理远程 OpenAI 兼容 HTTP 客户端的创建与排空后空闲连接清理。
+type closableRemoteClient interface {
+	gateway.RemotePoolClient
+	io.Closer
+}
+
 // workerClientAdapter 在装配层桥接 workerclient.Client 与 gateway.StreamWorkerClient，
 // 保持 internal/workerclient 与 internal/gateway 互不依赖。
 type workerClientAdapter struct {
@@ -50,6 +57,16 @@ type workerClientAdapter struct {
 
 func (a workerClientAdapter) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error) {
 	return a.Client.GenerateStream(ctx, req)
+}
+
+// remoteClientAdapter 在装配层桥接 backend.OpenAICompatClient 与 gateway.RemotePoolClient，
+// 保持 internal/backend 不反向依赖 internal/gateway。
+type remoteClientAdapter struct {
+	*backend.OpenAICompatClient
+}
+
+func (a remoteClientAdapter) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest, includeUsage bool) (gateway.GenerateChunkStream, error) {
+	return a.OpenAICompatClient.GenerateStream(ctx, req, includeUsage)
 }
 
 type workerClientFactory func(target string) (closableWorkerClient, error)
@@ -125,23 +142,39 @@ func runWithDeps(
 		}
 	}()
 
+	// 阶段 2b：若配置了可选远程兼容池，创建复用的远程 HTTP 客户端并登记排空后唯一清理入口。
+	var remoteClient closableRemoteClient
+	if cfg.Remote != nil {
+		rc, err := backend.NewOpenAICompatClient(cfg.Remote.BaseURL, cfg.Remote.APIKey)
+		if err != nil {
+			return fmt.Errorf("init remote pool client: %w", err)
+		}
+		remoteClient = remoteClientAdapter{OpenAICompatClient: rc}
+		defer func() {
+			if closeErr := remoteClient.Close(); closeErr != nil {
+				logger.Warn("close remote pool client failed", "err", closeErr)
+			}
+		}()
+	}
+
 	// 阶段 3：同步绑定 TCP 监听端口。
-	// 先显式 listen 再移交 httpserver.Serve，可在端口被占用时立即同步失败并触发上方 defer 关闭 ClientConn。
+	// 先显式 listen 再移交 httpserver.Serve，可在端口被占用时立即同步失败并触发上方 defer 关闭连接资源。
 	ln, err := listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen gateway http on %s: %w", cfg.HTTPAddr, err)
 	}
 
-	// 阶段 4：运行 HTTP 服务并等待排空退出；返回后由本函数唯一 defer 关闭共享 ClientConn。
-	return serveGateway(ctx, cfg, workerClient, ln, logger, shutdownTimeout)
+	// 阶段 4：运行 HTTP 服务并等待排空退出；返回后由本函数唯一 defer 关闭共享 ClientConn 与远程空闲连接。
+	return serveGateway(ctx, cfg, workerClient, remoteClient, ln, logger, shutdownTimeout)
 }
 
-// serveGateway 借用只读的 readonlyWorkerClient 装配 Gin Router 并运行 HTTP 生命周期。
-// 本函数不持有也不关闭 workerClient，确保连接释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
+// serveGateway 借用只读的本地与远程后端客户端装配 Gin Router 并运行 HTTP 生命周期。
+// 本函数不持有也不关闭后端客户端，确保连接释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
 func serveGateway(
 	ctx context.Context,
 	cfg config.GatewayConfig,
 	workerClient readonlyWorkerClient,
+	remoteClient gateway.RemotePoolClient,
 	ln net.Listener,
 	logger *slog.Logger,
 	shutdownTimeout time.Duration,
@@ -152,7 +185,7 @@ func serveGateway(
 		return fmt.Errorf("init handler limiter: %w", err)
 	}
 
-	router, err := gateway.NewRouter(gateway.RouterConfig{
+	routerCfg := gateway.RouterConfig{
 		ServiceName: serviceName,
 		APIKey:      cfg.APIKey,
 		Pool: gateway.StaticPoolConfig{
@@ -168,14 +201,9 @@ func serveGateway(
 		WorkerClient:       workerClient,
 		StreamClient:       workerClient,
 		Logger:             logger,
-	})
-	if err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("init gateway router: %w", err)
 	}
 
-	// 启动日志仅记录脱敏后的运行参数，严禁打印 cfg.APIKey 或整个 cfg 结构体。
-	logger.Info("gateway listening",
+	logFields := []any{
 		"service", serviceName,
 		"addr", ln.Addr().String(),
 		"worker_addr", cfg.WorkerAddr,
@@ -187,7 +215,41 @@ func serveGateway(
 		"request_timeout", cfg.RequestTimeout.String(),
 		"stream_write_timeout", cfg.StreamWriteTimeout.String(),
 		"max_sse_event_bytes", cfg.MaxSSEEventBytes,
-	)
+	}
+
+	if cfg.Remote != nil {
+		remoteLimiter, err := gateway.NewHandlerLimiter(cfg.Remote.MaxConcurrency)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("init remote pool limiter: %w", err)
+		}
+		routerCfg.RemotePool = &gateway.StaticPoolConfig{
+			ModelAlias:       cfg.Remote.ModelAlias,
+			UpstreamModel:    cfg.Remote.UpstreamModel,
+			DefaultMaxTokens: cfg.Remote.DefaultMaxTokens,
+			MaxOutputTokens:  cfg.Remote.MaxOutputTokens,
+		}
+		routerCfg.RemoteRequestTimeout = cfg.Remote.RequestTimeout
+		routerCfg.RemoteClient = remoteClient
+		routerCfg.RemoteLimiter = remoteLimiter
+		// 仅记录脱敏后的远程池运行参数，严禁打印 cfg.Remote.APIKey。
+		logFields = append(logFields,
+			"remote_base_url", cfg.Remote.BaseURL,
+			"remote_model_alias", cfg.Remote.ModelAlias,
+			"remote_upstream_model", cfg.Remote.UpstreamModel,
+			"remote_max_concurrency", cfg.Remote.MaxConcurrency,
+			"remote_request_timeout", cfg.Remote.RequestTimeout.String(),
+		)
+	}
+
+	router, err := gateway.NewRouter(routerCfg)
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("init gateway router: %w", err)
+	}
+
+	// 启动日志仅记录脱敏后的运行参数，严禁打印 cfg.APIKey、cfg.Remote.APIKey 或整个 cfg 结构体。
+	logger.Info("gateway listening", logFields...)
 
 	return httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
 }

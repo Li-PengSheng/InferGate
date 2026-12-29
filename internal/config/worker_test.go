@@ -160,11 +160,157 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 				}
 				tc.want.WorkerID = got.WorkerID
 			}
+			if tc.want.Backend == "" {
+				tc.want.Backend = DefaultWorkerBackend
+			}
+			if tc.want.OllamaBaseURL == "" {
+				tc.want.OllamaBaseURL = DefaultWorkerOllamaBaseURL
+			}
 			if got != tc.want {
 				t.Fatalf("LoadWorker() = %+v, want %+v", got, tc.want)
 			}
 		})
 	}
+	t.Run("合法 Ollama 后端与规范化去除末尾斜杠", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		t.Setenv(EnvWorkerBackend, WorkerBackendOllama)
+		t.Setenv(EnvWorkerOllamaBaseURL, "http://127.0.0.1:11434/")
+
+		got, err := LoadWorker()
+		if err != nil {
+			t.Fatalf("LoadWorker() unexpected error: %v", err)
+		}
+		if got.Backend != WorkerBackendOllama || got.OllamaBaseURL != "http://127.0.0.1:11434" {
+			t.Fatalf("got backend=%q url=%q, want ollama + http://127.0.0.1:11434", got.Backend, got.OllamaBaseURL)
+		}
+	})
+
+	t.Run("非法 Worker 后端与 Ollama URL 校验拒绝启动", func(t *testing.T) {
+		badCases := []struct {
+			name      string
+			env       map[string]string
+			wantField string
+		}{
+			{
+				name:      "后端类型显式空值",
+				env:       map[string]string{EnvWorkerBackend: ""},
+				wantField: EnvWorkerBackend,
+			},
+			{
+				name:      "未知后端类型",
+				env:       map[string]string{EnvWorkerBackend: "vllm"},
+				wantField: EnvWorkerBackend,
+			},
+			{
+				name:      "Ollama URL 显式空值",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: ""},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 非 http/https 协议",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "ftp://127.0.0.1:11434"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 内嵌凭据",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://user:pass@127.0.0.1:11434"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 携带查询串",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://127.0.0.1:11434?x=1"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 使用通配 IP",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://0.0.0.0:11434"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+			{
+				name:      "Ollama URL 含非法百分号转义与敏感凭据/查询参数时错误必须脱敏",
+				env:       map[string]string{EnvWorkerOllamaBaseURL: "http://user:ollama-secret-tok@127.0.0.1:11434/%zz?key=ollama-secret-tok"},
+				wantField: EnvWorkerOllamaBaseURL,
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				_, err := LoadWorker()
+				if err == nil || !strings.Contains(err.Error(), tc.wantField) {
+					t.Fatalf("LoadWorker() err = %v, want error mentioning %s", err, tc.wantField)
+				}
+				if strings.Contains(err.Error(), "ollama-secret-tok") {
+					t.Fatalf("LoadWorker() error leaked sensitive URL token: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("可选 Ollama CPU 线程数配置与边界校验", func(t *testing.T) {
+		t.Run("未设置时默认为 0（不写入 num_thread）", func(t *testing.T) {
+			clearEnvVars(t, allConfigEnvKeys...)
+			got, err := LoadWorker()
+			if err != nil {
+				t.Fatalf("LoadWorker() unexpected error: %v", err)
+			}
+			if got.OllamaNumThread != 0 {
+				t.Fatalf("OllamaNumThread = %d, want 0 when unset", got.OllamaNumThread)
+			}
+		})
+
+		for _, tc := range []struct {
+			raw  string
+			want int
+		}{
+			{raw: "1", want: 1},
+			{raw: "8", want: 8},
+			{raw: "14", want: 14},
+		} {
+			t.Run("合法值 "+tc.raw, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				t.Setenv(EnvWorkerBackend, WorkerBackendOllama)
+				t.Setenv(EnvWorkerOllamaNumThread, tc.raw)
+				got, err := LoadWorker()
+				if err != nil {
+					t.Fatalf("LoadWorker() unexpected error: %v", err)
+				}
+				if got.OllamaNumThread != tc.want {
+					t.Fatalf("OllamaNumThread = %d, want %d", got.OllamaNumThread, tc.want)
+				}
+			})
+		}
+
+		overflowInt := strconv.FormatUint(uint64(math.MaxInt)+1, 10)
+		overflowInt32 := strconv.FormatInt(int64(math.MaxInt32)+1, 10)
+		badValues := []struct {
+			name string
+			raw  string
+		}{
+			{name: "显式空串", raw: ""},
+			{name: "零值", raw: "0"},
+			{name: "负数", raw: "-4"},
+			{name: "小数", raw: "8.0"},
+			{name: "非数字", raw: "eight"},
+			{name: "带加号", raw: "+8"},
+			{name: "含空白", raw: " 8 "},
+			{name: "超过 MaxInt32", raw: overflowInt32},
+			{name: "超过 MaxInt 溢出", raw: overflowInt},
+		}
+		for _, tc := range badValues {
+			t.Run("非法值/"+tc.name, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				t.Setenv(EnvWorkerBackend, WorkerBackendOllama)
+				t.Setenv(EnvWorkerOllamaNumThread, tc.raw)
+				_, err := LoadWorker()
+				if err == nil || !strings.Contains(err.Error(), EnvWorkerOllamaNumThread) {
+					t.Fatalf("LoadWorker() err = %v, want error mentioning %s", err, EnvWorkerOllamaNumThread)
+				}
+			})
+		}
+	})
 }
 
 func TestLoadWorkerValidationErrors(t *testing.T) {

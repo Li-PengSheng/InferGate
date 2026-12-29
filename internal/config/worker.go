@@ -25,6 +25,18 @@ const (
 	EnvWorkerID = "INFERGATE_WORKER_ID"
 	// EnvWorkerShutdownTimeout 指定收到 SIGINT/SIGTERM 后 HTTP 与 gRPC 共享的排空停机预算。
 	EnvWorkerShutdownTimeout = "INFERGATE_WORKER_SHUTDOWN_TIMEOUT"
+	// EnvWorkerBackend 指定当前 Worker 进程启用的执行器类型（"mock" 或 "ollama"，单进程仅启用一种）。
+	EnvWorkerBackend = "INFERGATE_WORKER_BACKEND"
+	// EnvWorkerOllamaBaseURL 指定 Ollama 本地模型服务的 HTTP 基础地址（如 "http://127.0.0.1:11434"）。
+	EnvWorkerOllamaBaseURL = "INFERGATE_WORKER_OLLAMA_BASE_URL"
+	// EnvWorkerOllamaNumThread 指定 Ollama 单次 CPU 推理请求的线程数（options.num_thread，单位：线程数；未设置时省略该字段）。
+	// 注意：该项控制 Ollama 内部单次推理的 CPU 计算线程数，与 Worker 并发请求上限（INFERGATE_WORKER_MAX_CONCURRENCY）含义完全不同。
+	EnvWorkerOllamaNumThread = "INFERGATE_WORKER_OLLAMA_NUM_THREAD"
+
+	// WorkerBackendMock 表示确定性回显 Mock 执行器模式（默认）。
+	WorkerBackendMock = "mock"
+	// WorkerBackendOllama 表示本地 Ollama HTTP API 执行器模式。
+	WorkerBackendOllama = "ollama"
 
 	// DefaultWorkerAdminAddr 是 Worker 管理 HTTP 的默认监听地址。
 	DefaultWorkerAdminAddr = ":9091"
@@ -36,6 +48,10 @@ const (
 	DefaultWorkerMockDelay = time.Second
 	// DefaultWorkerShutdownTimeout 是 Worker 优雅停机的默认共享排空预算（默认 5s）。
 	DefaultWorkerShutdownTimeout = 5 * time.Second
+	// DefaultWorkerBackend 是 Worker 默认执行器模式（保留 A1–B1 默认离线可运行行为）。
+	DefaultWorkerBackend = WorkerBackendMock
+	// DefaultWorkerOllamaBaseURL 是 Ollama 本地服务的默认 HTTP 地址（B2 工程初值）。
+	DefaultWorkerOllamaBaseURL = "http://127.0.0.1:11434"
 )
 
 // WorkerConfig 保存 Worker 进程的启动配置。
@@ -55,6 +71,12 @@ type WorkerConfig struct {
 	WorkerID string
 	// ShutdownTimeout 为收到停机信号后排空 HTTP 与 gRPC 在途请求的共享时间上限（默认 5s，必须 > 0）。
 	ShutdownTimeout time.Duration
+	// Backend 为当前 Worker 实例启用的唯一执行器类型（"mock" 或 "ollama"，默认 "mock"）。
+	Backend string
+	// OllamaBaseURL 为 Ollama HTTP API 基础地址（默认 "http://127.0.0.1:11434"，规范化去除尾斜杠）。
+	OllamaBaseURL string
+	// OllamaNumThread 为可选的 Ollama CPU 推理线程数（单位：线程数；0 表示未配置，不向 Ollama 写入 options.num_thread）。
+	OllamaNumThread int
 }
 
 // LoadWorker 从环境变量加载并校验 Worker 配置。
@@ -117,6 +139,28 @@ func LoadWorker() (WorkerConfig, error) {
 		return WorkerConfig{}, err
 	}
 
+	backendRaw, err := lookupOrDefault(EnvWorkerBackend, DefaultWorkerBackend)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	if backendRaw != WorkerBackendMock && backendRaw != WorkerBackendOllama {
+		return WorkerConfig{}, fmt.Errorf("%s: must be %q or %q", EnvWorkerBackend, WorkerBackendMock, WorkerBackendOllama)
+	}
+
+	ollamaBaseURLRaw, err := lookupOrDefault(EnvWorkerOllamaBaseURL, DefaultWorkerOllamaBaseURL)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	ollamaBaseURL, err := validateHTTPBaseURL(EnvWorkerOllamaBaseURL, ollamaBaseURLRaw)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
+	ollamaNumThread, err := loadOptionalOllamaNumThread()
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
 	return WorkerConfig{
 		AdminAddr:       adminAddr,
 		GRPCAddr:        grpcAddr,
@@ -124,7 +168,31 @@ func LoadWorker() (WorkerConfig, error) {
 		MockDelay:       mockDelay,
 		WorkerID:        workerID,
 		ShutdownTimeout: shutdownTimeout,
+		Backend:         backendRaw,
+		OllamaBaseURL:   ollamaBaseURL,
+		OllamaNumThread: ollamaNumThread,
 	}, nil
+}
+
+// loadOptionalOllamaNumThread 解析可选的 INFERGATE_WORKER_OLLAMA_NUM_THREAD。
+// 未设置时返回 0（表示保持 Ollama 默认行为，不向 options 写入 num_thread）；
+// 显式设置时必须是 [1, math.MaxInt32] 内的十进制正整数，拒绝空串、0、负数、非整数与溢出。
+func loadOptionalOllamaNumThread() (int, error) {
+	raw, ok := os.LookupEnv(EnvWorkerOllamaNumThread)
+	if !ok {
+		return 0, nil
+	}
+	if raw == "" {
+		return 0, fmt.Errorf("%s: must not be empty", EnvWorkerOllamaNumThread)
+	}
+	v, err := parsePositiveInt(EnvWorkerOllamaNumThread, raw)
+	if err != nil {
+		return 0, err
+	}
+	if v > math.MaxInt32 {
+		return 0, fmt.Errorf("%s: must not exceed %d", EnvWorkerOllamaNumThread, math.MaxInt32)
+	}
+	return v, nil
 }
 
 // loadWorkerID 解析可选的 INFERGATE_WORKER_ID；未设置时在启动期生成一次带主机名、PID 与随机后缀的

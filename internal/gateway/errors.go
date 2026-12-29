@@ -12,6 +12,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/Li-PengSheng/InferGate/internal/backend"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -95,6 +96,15 @@ func newMaxHandlersError() *APIError {
 		Message: "gateway handler concurrency limit reached",
 		Type:    "overload",
 		Code:    "max_handlers_reached",
+	}
+}
+
+func newRemoteCapacityFullError() *APIError {
+	return &APIError{
+		Status:  http.StatusTooManyRequests,
+		Message: "remote model pool concurrency limit reached",
+		Type:    "overload",
+		Code:    "remote_capacity_full",
 	}
 }
 
@@ -234,6 +244,51 @@ func mapResourceExhausted(st *status.Status) APIError {
 		Message: "worker temporarily unavailable",
 		Type:    "service_unavailable",
 		Code:    "resource_exhausted",
+	}
+}
+
+// MapUpstreamError 将远程 OpenAI 兼容 HTTP 上游返回的结构化 *backend.UpstreamError 或上下文错误
+// 映射为符合 docs/SPEC.md 的受控对外 HTTP 错误，绝不泄露上游原始响应正文或上游密钥。
+func MapUpstreamError(reqCtx, rpcCtx context.Context, err error) (apiErr APIError, clientCanceled bool) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return *newRequestTimeoutError("inference request timed out"), false
+	}
+	if errors.Is(err, context.Canceled) {
+		return classifyCanceled(reqCtx, rpcCtx)
+	}
+
+	var ue *backend.UpstreamError
+	if !errors.As(err, &ue) {
+		return *newBadGatewayError("upstream_error", "upstream provider error"), false
+	}
+
+	switch ue.Kind {
+	case backend.UpstreamErrInvalidRequest:
+		return *newBadRequestError("upstream_invalid_request", "upstream rejected inference request"), false
+	case backend.UpstreamErrAuth:
+		// 上游 401/403 属于网关与提供方之间的凭据配置错误，对外统一映射为 502，
+		// 严禁返回 401 误导调用方以为自身 Gateway API Key 无效。
+		return *newBadGatewayError("upstream_auth_error", "upstream provider authentication failed"), false
+	case backend.UpstreamErrModelNotFound:
+		return *newNotFoundError("model not found"), false
+	case backend.UpstreamErrRateLimited:
+		return APIError{
+			Status:  http.StatusTooManyRequests,
+			Message: "upstream rate limit reached",
+			Type:    "overload",
+			Code:    "upstream_rate_limited",
+		}, false
+	case backend.UpstreamErrTimeout:
+		return *newRequestTimeoutError("upstream inference request timed out"), false
+	case backend.UpstreamErrUnavailable:
+		return APIError{
+			Status:  http.StatusServiceUnavailable,
+			Message: "upstream provider unavailable",
+			Type:    "service_unavailable",
+			Code:    "upstream_unavailable",
+		}, false
+	default:
+		return *newBadGatewayError("upstream_protocol_error", "invalid response from upstream provider"), false
 	}
 }
 

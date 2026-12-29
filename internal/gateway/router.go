@@ -24,6 +24,7 @@ const (
 	HeaderRequestID = "X-Request-ID"
 
 	ctxKeyRequestID     = "infergate.request_id"
+	ctxKeyEntryTime     = "infergate.entry_time"
 	ctxKeyEntryDeadline = "infergate.entry_deadline"
 	ctxKeyIdentity      = "infergate.client_identity"
 )
@@ -41,7 +42,14 @@ type UnaryWorkerClient interface {
 	Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
 }
 
-// RouterConfig 装配 Gateway Gin HTTP 路由所需的依赖与静态池配置。
+// RemotePoolClient 抽象 Gateway 直连远程 OpenAI 兼容 HTTP 模型池的客户端能力，
+// 不依赖 Worker 健康状态或 Worker Admission，由远程池独立限流保护。
+type RemotePoolClient interface {
+	Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest, includeUsage bool) (GenerateChunkStream, error)
+}
+
+// RouterConfig 装配 Gateway Gin HTTP 路由所需的依赖与静态模型池配置。
 type RouterConfig struct {
 	ServiceName        string
 	APIKey             string
@@ -53,6 +61,12 @@ type RouterConfig struct {
 	WorkerClient       UnaryWorkerClient
 	// StreamClient 可选；未单独注入时若 WorkerClient 同时实现了 StreamWorkerClient 则自动复用。
 	StreamClient StreamWorkerClient
+	// RemotePool 可选远程 OpenAI 兼容池配置；非 nil 时必须同时提供 RemoteClient 与 RemoteLimiter，
+	// 且 RemotePool.ModelAlias 不得与本地 Pool.ModelAlias 冲突。
+	RemotePool           *StaticPoolConfig
+	RemoteRequestTimeout time.Duration
+	RemoteClient         RemotePoolClient
+	RemoteLimiter        *HandlerLimiter
 	// Now 可选时钟注入（默认 time.Now），供单元测试以可控时钟确定性验证截止时间边界。
 	Now    func() time.Time
 	Logger *slog.Logger
@@ -111,6 +125,45 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		cfg.Logger = slog.Default()
 	}
 
+	pools := map[string]ModelPoolConfig{
+		cfg.Pool.ModelAlias: {
+			StaticPoolConfig: cfg.Pool,
+			Kind:             PoolKindLocal,
+			RequestTimeout:   cfg.RequestTimeout,
+		},
+	}
+	maxBodyTimeout := cfg.RequestTimeout
+
+	if cfg.RemotePool != nil {
+		if cfg.RemotePool.ModelAlias == "" || cfg.RemotePool.UpstreamModel == "" {
+			return nil, errors.New("gateway: remote pool model alias and upstream model are required")
+		}
+		if cfg.RemotePool.ModelAlias == cfg.Pool.ModelAlias {
+			return nil, errors.New("gateway: remote pool model alias must not duplicate local pool alias")
+		}
+		if cfg.RemotePool.DefaultMaxTokens <= 0 || cfg.RemotePool.MaxOutputTokens < cfg.RemotePool.DefaultMaxTokens {
+			return nil, errors.New("gateway: remote pool max_tokens bounds are invalid")
+		}
+		if cfg.RemoteClient == nil {
+			return nil, errors.New("gateway: remote client is required when remote pool is configured")
+		}
+		if cfg.RemoteLimiter == nil {
+			return nil, errors.New("gateway: remote limiter is required when remote pool is configured")
+		}
+		remoteTimeout := cfg.RemoteRequestTimeout
+		if remoteTimeout <= 0 {
+			remoteTimeout = cfg.RequestTimeout
+		}
+		if remoteTimeout > maxBodyTimeout {
+			maxBodyTimeout = remoteTimeout
+		}
+		pools[cfg.RemotePool.ModelAlias] = ModelPoolConfig{
+			StaticPoolConfig: *cfg.RemotePool,
+			Kind:             PoolKindRemote,
+			RequestTimeout:   remoteTimeout,
+		}
+	}
+
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	// 显式关闭 Gin 默认的尾斜杠重定向与路径自动修正：
@@ -126,7 +179,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		return nil, fmt.Errorf("gateway: disable trusted proxies: %w", err)
 	}
 
-	engine.Use(requestIDAndEntryDeadlineMiddleware(cfg.RequestTimeout, cfg.Now))
+	engine.Use(requestIDAndEntryDeadlineMiddleware(maxBodyTimeout, cfg.Now))
 	engine.Use(safeRecoveryMiddleware(cfg.Logger))
 
 	engine.NoRoute(func(c *gin.Context) {
@@ -149,7 +202,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	})
 
 	// /healthz 仅表示进程存活（与 A1 契约一致），不校验 Bearer，也不消耗业务入口 Handler 名额。
-	// A4 暂不提供 /readyz，避免在调度器尚未实现时伪造业务就绪状态。
+	// B2 暂不提供 /readyz，避免在调度器尚未实现时伪造业务就绪状态。
 	engine.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "ok",
@@ -160,21 +213,23 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	v1 := engine.Group("/v1")
 	v1.Use(staticBearerAuthMiddleware(cfg.APIKey, cfg.Logger))
 	v1.Use(entryHandlerLimitMiddleware(cfg.Limiter, cfg.Logger))
-	v1.POST("/chat/completions", chatCompletionsHandler(cfg))
+	v1.POST("/chat/completions", chatCompletionsHandler(cfg, pools, maxBodyTimeout))
 
 	return engine, nil
 }
 
 // requestIDAndEntryDeadlineMiddleware 为每个请求生成独立的网关内部 Request ID，
-// 并从 HTTP 入口时刻锚定总超时截止时间。
+// 并从 HTTP 入口时刻锚定入口时间与默认读体超时截止时间。
 //
 // 绝不信任客户端发来的 X-Request-ID，防止日志伪造或跨请求碰撞；
 // 同时把响应头提前写入，确保后续 400/401/404/413/429/5xx 均携带一致的 X-Request-ID。
-func requestIDAndEntryDeadlineMiddleware(requestTimeout time.Duration, nowFn func() time.Time) gin.HandlerFunc {
+func requestIDAndEntryDeadlineMiddleware(maxBodyTimeout time.Duration, nowFn func() time.Time) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		reqID := newRequestID()
+		now := nowFn()
 		c.Set(ctxKeyRequestID, reqID)
-		c.Set(ctxKeyEntryDeadline, nowFn().Add(requestTimeout))
+		c.Set(ctxKeyEntryTime, now)
+		c.Set(ctxKeyEntryDeadline, now.Add(maxBodyTimeout))
 		c.Writer.Header().Set(HeaderRequestID, reqID)
 		c.Next()
 	}
@@ -262,17 +317,17 @@ func entryHandlerLimitMiddleware(limiter *HandlerLimiter, logger *slog.Logger) g
 	}
 }
 
-func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
+func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, maxBodyTimeout time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		reqID := requestIDFromContext(c)
 		reqCtx := c.Request.Context()
+		entryTime := entryTimeFromContext(c, cfg.Now)
 
-		// 计算端到端有效截止时间：取入口锚定时间（entryDeadline）与调用方 reqCtx 已有截止时间中较早者。
-		// 该截止时间同时约束后续的“请求体读取阶段”和“Worker gRPC 调用阶段”，
-		// 避免慢速请求体在进入 RPC 之前绕过总超时预算长期占用入口 Handler 名额。
-		effectiveDeadline := entryDeadlineFromContext(c, cfg.RequestTimeout, cfg.Now)
-		if ctxDeadline, ok := reqCtx.Deadline(); ok && ctxDeadline.Before(effectiveDeadline) {
-			effectiveDeadline = ctxDeadline
+		// 读体阶段的有效截止时间：取所有已配置池最大超时与调用方 reqCtx.Deadline 的较早者，
+		// 避免慢速请求体在解析目标池之前长期占用入口 Handler 名额。
+		bodyReadDeadline := entryDeadlineFromContext(c, maxBodyTimeout, cfg.Now)
+		if ctxDeadline, ok := reqCtx.Deadline(); ok && ctxDeadline.Before(bodyReadDeadline) {
+			bodyReadDeadline = ctxDeadline
 		}
 
 		if err := reqCtx.Err(); err != nil {
@@ -287,7 +342,7 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
 		}
-		if !cfg.Now().Before(effectiveDeadline) {
+		if !cfg.Now().Before(bodyReadDeadline) {
 			closeHTTP1ConnIfUnreadBody(c)
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
@@ -306,11 +361,11 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 		// 使用标准库 http.ResponseController.SetReadDeadline 直接作用于底层 net.Conn 的读截止时间：
 		//   - Gin v1.13 的 ResponseWriter 实现了 Unwrap() http.ResponseWriter，可穿透至 net/http 连接；
 		//   - 直接在底层套接字中断阻塞的 Body.Read，无需派生无法回收的后台读取 goroutine；
-		//   - 不依赖全局短 WriteTimeout，避免影响后续 B1 长时 SSE 流式输出；
+		//   - 不依赖全局短 WriteTimeout，避免影响后续长时 SSE 流式输出；
 		//   - 在 httptest.ResponseRecorder 等无真实连接环境下会返回 http.ErrNotSupported，按预期静默降级。
 		rc := http.NewResponseController(c.Writer)
 		readDeadlineSet := false
-		if err := rc.SetReadDeadline(effectiveDeadline); err == nil {
+		if err := rc.SetReadDeadline(bodyReadDeadline); err == nil {
 			readDeadlineSet = true
 		} else if !errors.Is(err, http.ErrNotSupported) {
 			cfg.Logger.Warn("gateway failed to set request body read deadline",
@@ -319,11 +374,11 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			)
 		}
 
-		// 阶段 2：严格解码外部 JSON、校验参数、映射静态模型别名并一次性解析 max_tokens 与流式选项。
-		parsed, apiErr := DecodeAndParseRequest(c.Request.Body, reqID, cfg.Pool)
+		// 阶段 2：严格解码外部 JSON、校验参数、按静态别名选择目标池并一次性解析 max_tokens 与流式选项。
+		parsed, apiErr := DecodeAndParseRequestWithPools(c.Request.Body, reqID, pools)
 		if readDeadlineSet {
 			// 请求体读取结束后立即清除读截止时间，避免残留截止时间污染：
-			//   1) net/http 在 RPC 期间的后台客户端断连探测；
+			//   1) net/http 在上游调用期间的后台客户端断连探测；
 			//   2) 同一 Keep-Alive TCP 连接上的后续正常请求。
 			_ = rc.SetReadDeadline(time.Time{})
 		}
@@ -351,16 +406,29 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			return
 		}
 
-		// 阶段 3：从 HTTP Request Context 派生 RPC Context，并沿用同一个端到端 effectiveDeadline。
-		// 绝不使用 context.Background 切断取消传播：当 HTTP 客户端断开连接时，
-		// reqCtx 取消会立即传递到 rpcCtx，从而向 Worker 发送 gRPC CANCEL 帧触发执行器退出。
+		// 阶段 3：按已选定目标池的端到端超时预算计算最终 effectiveDeadline（扣除请求体读取耗时）。
+		poolTimeout := parsed.Pool.RequestTimeout
+		if poolTimeout <= 0 {
+			poolTimeout = cfg.RequestTimeout
+		}
+		effectiveDeadline := entryTime.Add(poolTimeout)
+		if ctxDeadline, ok := reqCtx.Deadline(); ok && ctxDeadline.Before(effectiveDeadline) {
+			effectiveDeadline = ctxDeadline
+		}
+		if !cfg.Now().Before(effectiveDeadline) {
+			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
+			return
+		}
+
+		// 从 HTTP Request Context 派生上游调用 Context，绝不使用 context.Background 切断取消传播：
+		// 当 HTTP 客户端断开连接时，reqCtx 取消会立即传递到 rpcCtx，触发 Worker gRPC 或远程 HTTP 取消。
 		rpcCtx, cancel := context.WithDeadline(reqCtx, effectiveDeadline)
 		defer cancel()
 
 		if err := rpcCtx.Err(); err != nil {
 			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
 			if clientCanceled {
-				cfg.Logger.Info("gateway request cancelled before rpc",
+				cfg.Logger.Info("gateway request cancelled before upstream call",
 					"request_id", reqID,
 					"outcome", "cancelled",
 				)
@@ -370,13 +438,73 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			return
 		}
 
-		// 阶段 4（流式分支）：通过复用的共享 ClientConn 调用 Worker GenerateStream，并按 SSE 状态机串行交付。
-		if parsed.Stream {
-			serveStreamCompletion(c, cfg, cfg.StreamClient, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+		// 阶段 4（远程池直连 HTTP 分支）：完全独立于 Worker 健康状态与 Worker Admission，
+		// 由远程池自有 RemoteLimiter 实施非阻塞有界并发保护，流式与非流式复用统一转换与 SSE 状态机。
+		if parsed.Pool.Kind == PoolKindRemote {
+			releaseRemote, ok := cfg.RemoteLimiter.TryAcquire()
+			if !ok {
+				cfg.Logger.Warn("gateway remote pool concurrency limit reached",
+					"request_id", reqID,
+					"model_alias", parsed.Pool.ModelAlias,
+				)
+				writeAPIError(c, *newRemoteCapacityFullError())
+				return
+			}
+			// 唯一释放路径：覆盖整个远程 Unary 或 SSE 流式生命周期直到函数返回。
+			defer releaseRemote()
+
+			if parsed.Stream {
+				openRemote := func(ctx context.Context) (GenerateChunkStream, error) {
+					return cfg.RemoteClient.GenerateStream(ctx, parsed.Generate, parsed.IncludeUsage)
+				}
+				serveStreamCompletion(c, cfg, openRemote, MapUpstreamError, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+				return
+			}
+
+			pbResp, err := cfg.RemoteClient.Generate(rpcCtx, parsed.Generate)
+			if err != nil {
+				mappedErr, clientCanceled := MapUpstreamError(reqCtx, rpcCtx, err)
+				if clientCanceled {
+					cfg.Logger.Info("gateway remote request cancelled",
+						"request_id", reqID,
+						"outcome", "cancelled",
+					)
+					return
+				}
+				cfg.Logger.Warn("gateway remote upstream call failed",
+					"request_id", reqID,
+					"http_status", mappedErr.Status,
+					"error_code", mappedErr.Code,
+				)
+				writeAPIError(c, mappedErr)
+				return
+			}
+
+			httpResp, apiErr := FromGenerateResponse(reqID, parsed.Pool.ModelAlias, pbResp)
+			if apiErr != nil {
+				cfg.Logger.Warn("gateway invalid remote upstream response",
+					"request_id", reqID,
+					"error_code", apiErr.Code,
+				)
+				writeAPIError(c, *apiErr)
+				return
+			}
+			c.JSON(http.StatusOK, httpResp)
 			return
 		}
 
-		// 阶段 4（非流式分支）：通过复用的共享 ClientConn 调用 Worker Generate Unary RPC。
+		// 阶段 4（本地池 gRPC 分支）：通过复用的共享 ClientConn 调用 Worker GenerateStream / Generate。
+		if parsed.Stream {
+			var openLocal func(ctx context.Context) (GenerateChunkStream, error)
+			if cfg.StreamClient != nil {
+				openLocal = func(ctx context.Context) (GenerateChunkStream, error) {
+					return cfg.StreamClient.GenerateStream(ctx, parsed.Generate)
+				}
+			}
+			serveStreamCompletion(c, cfg, openLocal, MapGRPCError, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+			return
+		}
+
 		pbResp, err := cfg.WorkerClient.Generate(rpcCtx, parsed.Generate)
 		if err != nil {
 			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
@@ -398,7 +526,7 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 		}
 
 		// 阶段 5：将内部 GenerateResponse 转换回对外 HTTP JSON 响应（恢复配置别名、null content 与可选 usage）。
-		httpResp, apiErr := FromGenerateResponse(reqID, cfg.Pool.ModelAlias, pbResp)
+		httpResp, apiErr := FromGenerateResponse(reqID, parsed.Pool.ModelAlias, pbResp)
 		if apiErr != nil {
 			cfg.Logger.Warn("gateway invalid upstream response",
 				"request_id", reqID,
@@ -474,6 +602,15 @@ func requestIDFromContext(c *gin.Context) string {
 		}
 	}
 	return ""
+}
+
+func entryTimeFromContext(c *gin.Context, nowFn func() time.Time) time.Time {
+	if v, ok := c.Get(ctxKeyEntryTime); ok {
+		if t, ok := v.(time.Time); ok {
+			return t
+		}
+	}
+	return nowFn()
 }
 
 func entryDeadlineFromContext(c *gin.Context, fallback time.Duration, nowFn func() time.Time) time.Time {

@@ -6,6 +6,104 @@
 
 暂无。
 
+## B2 · 模型后端接入（Ollama 与远程兼容 HTTP）
+
+### B2-10 · 已知限制 · 真实模型延迟高于本地与远程默认超时初值
+
+**状态**　已知限制，已补充真实模型超时配置说明（`19b2e65`），保留现有默认初值。
+
+**观察事实**　Gateway 默认端到端超时初值为本地池 `10s`（`INFERGATE_GATEWAY_REQUEST_TIMEOUT`）与远程池 `14s`（`INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT`）。在 `80aff7b` 真实模型验收（[docs/verification/B2.md](verification/B2.md)）中，CPU 推理 `qwen2.5:0.5b` 单次耗时 `12.475936s`–`13.255345s`，DeepSeek 单次耗时 `1.964258s`–`44.869708s`，超过默认初值；实际验收通过显式配置 `180s` 与 `120s` 完成。
+
+**取舍与说明**　保留既有 `10s`/`14s` 工程初值，不据少量单次验收样本推导统一生产超时策略；已在 [SPEC.md](SPEC.md) 与 [README.md](../README.md) 明确说明在真实 CPU 推理或高延迟远程模型场景下需显式覆盖超时环境变量。
+
+### B2-09 · 观察项 · 远程模型默认思考模式与可见输出 Token 差异
+
+**状态**　已知现象，原因待确认；当前暂不引入厂商专有参数。
+
+**观察事实**　在 `80aff7b` 真实 DeepSeek Stream 验收（`deepseek-flash`，[docs/verification/B2.md](verification/B2.md)）中，响应返回 `prompt_tokens=40`、`completion_tokens=393`、`total_tokens=433`、`finish_reason=stop`，耗时 `44.869708s`，但客户端看到的可见输出文本较短。
+
+**边界与取舍**　本次验收未检查上游原始 `reasoning_tokens` 明细，因此差异原因保持待确认；当前不添加 DeepSeek 专有请求参数，维持通用 OpenAI 兼容协议不变。
+
+### B2-08 · P2 · Ollama CPU 推理线程数敏感性
+
+**状态**　配置实现（`19b2e65`）、离线与受控双进程验证、用户真实 Ollama 链路复测（`74d6425`）及 GPT 审核均已完成。
+
+**实验环境与短样本**　Debian WSL、Intel Core Ultra 5 225H（14 个可用逻辑 CPU）、WSL 内存 `15 GiB`、Ollama `0.40.26`、`qwen2.5:0.5b`（CPU 推理、`num_predict=8`、`temperature=0`）。用户通过 Ollama API `options.num_thread` 实测单次短样本速率：`1` 线程 `39.12 tokens/s`、`2` 线程 `60.58 tokens/s`、`4` 线程 `98.37 tokens/s`、`6` 线程 `118.79 tokens/s`、`8` 线程 `133.58 tokens/s`、`14` 线程 `0.70 tokens/s`。
+
+**边界说明**　上述短样本仅表明当前机器存在显著线程数敏感性，尚未证实具体硬件/大小核或 WSL 调度根因；不能断言 `8` 线程为所有机器的最佳配置，也不得将短样本速率或不同缓存/输入条件下的复测耗时换算为正式性能提升倍数。
+
+**实现与回归**　`19b2e65` 在 [worker.go](../internal/config/worker.go)、[ollama.go](../internal/backend/ollama.go) 与 [cmd/worker/main.go](../cmd/worker/main.go) 新增可选启动变量 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`（单位：线程数，范围 `[1, math.MaxInt32]`）：未设置时不在 Ollama 请求 JSON `options` 中写入 `num_thread`（不硬编码默认值、不按 CPU 数自动猜测）；显式设置时仅作用于 Ollama Unary 与 Stream 路径，不影响 Mock/远程池及 `INFERGATE_WORKER_MAX_CONCURRENCY` 并发上限，并禁止外部 OpenAI 请求覆盖。离线与双进程受控回归见 [worker_test.go](../internal/config/worker_test.go)、[ollama_test.go](../internal/backend/ollama_test.go) 与 [b2_backends_test.go](../tests/integration/b2_backends_test.go)（`TestGatewayWorkerOllamaNumThreadPropagation`）；用户于 `74d6425` 以 `INFERGATE_WORKER_OLLAMA_NUM_THREAD=8`、`max_tokens=8`、本地超时 `60s` 完成真实链路功能复测（Unary HTTP `200` `total_tokens=38` `finish_reason=stop` `1.151303s`；Stream `8` 增量 `total_tokens=44` `finish_reason=length` 独立 `usage` + 唯一 `[DONE]` `0.098497s`，详见 [docs/verification/B2.md](verification/B2.md)）。
+
+### B2-07 · P1 · Ollama 流式终帧在 usage 校验前提前发送文本增量
+
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`53131e2`）。
+
+**触发与复现**　在 `3d052d4` 上不修改生产代码运行 `TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta`：1）单帧 `done=true` 同时携带合法 `assistant` 文本与负数 token（`-1`）或 `MaxInt64+1` 溢出时，旧逻辑在报错前提前发射 `emitted = 1` 条 delta（会导致 Gateway 提前提交 HTTP 200，将首帧前 502 JSON 退化为首帧后错误）；2）已有合法首帧后，非法终帧携带的尾文本仍被提前发出（`deltas=2 text="合法首片非法尾文本"`）。
+
+**根因**　[OllamaExecutor.GenerateStream](../internal/backend/ollama.go) 在 `done=true` 分支先调用 `emit` 发送 `chunk.Message.Content`，之后才调用 `buildOllamaUsage` 校验负数与 `int64` 求和溢出。
+
+**修复与回归**　`53131e2` 将 `done=true` 分支调整为先完整校验 `message.role`、单帧内容存在性与 `buildOllamaUsage`，全部通过后再按需 `emit` 文本增量并暂存 `FinalChunk` 等待正常 EOF；保留单帧正常文本、单帧显式空串、已有增量后的合法尾文本、`usage` 缺失与 `MaxInt64+0` 等全部合法行为。回归用例见 [ollama_test.go](../internal/backend/ollama_test.go) 的 `TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta` 及真实双进程集成测试 [b2_backends_test.go](../tests/integration/b2_backends_test.go) 的 `TestGatewayWorkerOllamaStreamInvalidFinalUsageBoundaries`。
+
+### B2-06 · P1 · 远程单候选 choice.index 非零、非法 SSE 媒体类型与空 choice 未被严格拦截
+
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`852d95a`）。
+
+**触发与复现**　在 `2dea088` 上运行 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME`：1）Unary 与 Streaming 返回 `choices[0].index = 1`（或流中途从 `0` 切换为 `1`）时均返回 `err = nil`；2）流式响应头为 `Content-Type: text/event-stream-evil` 时被 `strings.HasPrefix` 放行建流；3）`{"choices":[{"index":0}]}`（缺失 `delta`/`finish_reason`/`usage`）被静默跳过。
+
+**根因**　[openai_http.go](../internal/backend/openai_http.go) 原先仅检查 `len(choices)` 而未校验 `choice.Index`，建流头检查采用前缀匹配而非 `mime.ParseMediaType`，且流式循环在 `choice.Delta == nil` 时直接继续读取下一帧。
+
+**修复与回归**　`852d95a` 将 `openAIRespChoice.Index` 与 `openAIStreamChoice.Index` 改为 `*int`，显式非零索引一律返回 `UpstreamErrProtocol`（兼容单候选省略 `index` 按 `0` 处理，并保留 `choices:[]` 尾 `usage` 事件）；建流头改用 `mime.ParseMediaType` 精确比对 `text/event-stream`；拒绝缺失 `delta`/`finish_reason`/`usage` 的空 choice 帧。回归见 [openai_http_test.go](../internal/backend/openai_http_test.go) 的 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME`。
+
+### B2-05 · P1 · 远程流式 ToolCallDelta 缺失 index 时误用事件内数组下标推断
+
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`852d95a`）。
+
+**触发与复现**　在 `2dea088` 上运行 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME/P1-04...`：当流式 `tool_calls` 分片省略 `index` 字段时，`convertRemoteStreamDelta` 使用当前帧内的切片下标 `i`（即 `0`）替代跨事件的 `tool_call index`，导致后续仅含第 2 个工具调用的分片被静默拼接到 `index=0`。
+
+**根因**　[convertRemoteStreamDelta](../internal/backend/openai_http.go) 对 `tc.Index == nil` 默认回退为 `int32(i)`，违反多工具调用跨帧按显式 `index` 归并的契约。
+
+**修复与回归**　`852d95a` 强制要求每条流式 `tool_calls` 分片提供非负显式 `index`（`tc.Index != nil && *tc.Index >= 0`），缺失或负数立即返回 `UpstreamErrProtocol`；同时将 `arguments` 改为严格字符串/null 解析并兼容合法空参数分片。回归见 [openai_http_test.go](../internal/backend/openai_http_test.go) 的 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME`。
+
+### B2-04 · P1 · 远程 SSE 在 EOF 分支派发未由空行终止的事件且按载荷计数易受短行放大
+
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`852d95a`）。
+
+**触发与复现**　在 `2dea088` 上运行 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME/P1-03...`：1）`finish_reason` 后收到无尾空行的 `data: [DONE]` 或 `data: [DONE]\n` 直接 EOF 时，旧逻辑在 `io.EOF` 分支仍将缓存的 `dataLines` 作为合法事件返回，错误吐出 `FinalChunk` 伪造成功；2）`event: error\ndata: [DONE]` 无空行 EOF 时绕过了 `eventError` 校验；3）`[][]byte` 按载荷计数时，大量极短 `data:\n` 行可造成切片头内存放大并逃避 `maxEventBytes`。
+
+**根因**　[readNextSSEData](../internal/backend/openai_http.go) 在 `io.EOF` 分支直接返回 `bytes.Join(dataLines, "\n")` 而未要求空行结束事件，且未在 EOF 分支检查 `eventError`。
+
+**修复与回归**　`852d95a` 严格遵守 SSE 事件空行边界：在 `io.EOF` 时若存在未结束的 `hasData` 或 `eventError` 立即返回 `UpstreamErrProtocol`；改用单一 `bytes.Buffer` 并按原始行总字节数（`eventRawBytes`）施加 `maxEventBytes` 硬上限。回归见 [openai_http_test.go](../internal/backend/openai_http_test.go) 的 `TestOpenAICompatStrictSSEBoundariesIndexesAndMIME` 与 [remote_pool_test.go](../internal/gateway/remote_pool_test.go) 的 `TestGatewayRemoteSSETruncatedDoneEmitsSSEErrorNotDone`。
+
+### B2-03 · P1 · Ollama 流式非法事件被自动补全为合法 assistant 首帧及 usage 求和溢出
+
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`350c743`）。
+
+**触发与复现**　在 `2dea088` 上运行 `TestOllamaExecutorStrictStreamValidationAndUsageOverflow`：1）上游返回 `{}`、`{"done":false}`、缺失 `done`、`message` 缺失 `role` 或 `content` 时，旧实现自动合成 1 条 `DeltaChunk{Role:"assistant"}` 首帧，甚至对 `{}\n{"done":true}` 返回 `nil` 伪造成功；2）`prompt_eval_count = math.MaxInt64` 且 `eval_count = 1` 时 `buildOllamaUsage` 静默发生 `int64` 有符号加法溢出得到负数 `total_tokens`。
+
+**根因**　[ollama.go](../internal/backend/ollama.go) 中 `ollamaChatResponse.Done` 使用普通 `bool` 无法区分缺失与 `false`，且 `!roleSent` 在未校验 `Message` 合法性前就自动填补 `Role="assistant"`；`buildOllamaUsage` 未检查 `math.MaxInt64 - *evalCount` 上界。
+
+**修复与回归**　`350c743` 将 `Done` 改为 `*bool` 强制校验每条帧显式携带 `done`；非终态（`done=false`）必须包含 `message.role == "assistant"` 与非 nil `content`（保留合法空串 `""`）；终态（`done=true`）首帧流同样须携带合法 `assistant` 消息，严禁自动合成角色帧；`buildOllamaUsage` 增加 `int64` 溢出检查。回归见 [ollama_test.go](../internal/backend/ollama_test.go) 的 `TestOllamaExecutorStrictStreamValidationAndUsageOverflow`。
+
+### B2-02 · P1 · 远程池启用时未禁止复用 Gateway 对外 API Key
+
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`11e3d87`）。
+
+**触发与复现**　在 `2dea088` 上将 `INFERGATE_GATEWAY_REMOTE_API_KEY` 设为与 `INFERGATE_GATEWAY_API_KEY` 相同值运行 `LoadGateway()`，旧实现返回 `err = nil` 放行启动，违背 SPEC 网关对外凭据与上游凭据严格隔离的要求。
+
+**根因**　[loadOptionalRemotePool](../internal/config/gateway.go) 未传入网关对外密钥进行相等性拒绝校验。
+
+**修复与回归**　`11e3d87` 将 `gatewayAPIKey` 传入 `loadOptionalRemotePool`，使用 `subtle.ConstantTimeCompare` 拒绝两密钥相同并仅报错字段名（绝不输出密钥原文）。回归见 [gateway_test.go](../internal/config/gateway_test.go) 的 `TestLoadGatewayRemotePoolConfigAndConflicts` 与 [cmd/gateway/main_test.go](../cmd/gateway/main_test.go) 的 `TestGatewayRunConfigErrorsNeverLeakSecretsToLogs`。
+
+### B2-01 · P0 · 配置 URL 解析失败经 `%w` 输出原始 URL 导致凭据或查询参数泄露
+
+**状态**　已在单测中实际复现、修复并经 GPT 第三轮复核关闭（`11e3d87`）。
+
+**触发与复现**　在 `2dea088` 上为 `INFERGATE_GATEWAY_REMOTE_BASE_URL` 或 `INFERGATE_WORKER_OLLAMA_BASE_URL` 传入包含非法百分号转义与模拟凭据/查询参数的 URL（如 `https://user:<marker>@api.example.com/%zz?token=<marker>`），`LoadGateway()` 与 `LoadWorker()` 返回的错误及启动错误日志均完整打印出原始 URL 与 `<marker>`。
+
+**根因**　[validateHTTPBaseURL](../internal/config/validate.go) 在 `url.Parse(raw)` 失败时使用 `%w` 包装 `*url.Error`，而 Go 标准库 `url.Error.Error()` 会原样拼接整个原始 URL 字符串。
+
+**修复与回归**　`11e3d87` 移除 `validateHTTPBaseURL`（以及 `validateDialAddr` / `validateListenAddr`）中对底层原始地址/URL 错误的 `%w` 透传，仅返回包含环境变量名的脱敏错误说明。回归见 [gateway_test.go](../internal/config/gateway_test.go)、[worker_test.go](../internal/config/worker_test.go)、[cmd/gateway/main_test.go](../cmd/gateway/main_test.go) 与 [cmd/worker/main_test.go](../cmd/worker/main_test.go) 的敏感标记防泄露测试。
+
 ## B1 · 流式推理与 SSE 背压
 
 ### B1-06 · P1 · 首帧前 SetWriteDeadline 返回普通错误导致 Gin 默认提交空 HTTP 200

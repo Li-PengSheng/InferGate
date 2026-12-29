@@ -1,8 +1,10 @@
 package config
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"time"
 )
@@ -32,6 +34,25 @@ const (
 	// EnvGatewayMaxSSEEventBytes 指定单个 SSE 事件（含 "data: " 与 "\n\n"）允许的最大字节数（单位：字节）。
 	EnvGatewayMaxSSEEventBytes = "INFERGATE_GATEWAY_MAX_SSE_EVENT_BYTES"
 
+	// 以下为 B2 可选远程 OpenAI 兼容模型池环境变量：未设置任何项时远程池关闭；
+	// 若设置了其中任意一项，则必须完整且合法地提供必填项（基础地址、独立上游密钥与上游模型名）。
+	// EnvGatewayRemoteBaseURL 指定远程 OpenAI 兼容 API 基础地址（如 "https://api.example.com/v1"）。
+	EnvGatewayRemoteBaseURL = "INFERGATE_GATEWAY_REMOTE_BASE_URL"
+	// EnvGatewayRemoteAPIKey 指定远程上游独立 Bearer 密钥（严禁复用或透传 Gateway 对外 API Key）。
+	EnvGatewayRemoteAPIKey = "INFERGATE_GATEWAY_REMOTE_API_KEY"
+	// EnvGatewayRemoteModelAlias 指定远程池对外暴露的模型别名（默认 "remote-chat"，不得与本地池重复）。
+	EnvGatewayRemoteModelAlias = "INFERGATE_GATEWAY_REMOTE_MODEL_ALIAS"
+	// EnvGatewayRemoteUpstreamModel 指定发往远程兼容 API 的实际模型名称。
+	EnvGatewayRemoteUpstreamModel = "INFERGATE_GATEWAY_REMOTE_UPSTREAM_MODEL"
+	// EnvGatewayRemoteMaxConcurrency 指定远程池独立的有界并发上限（单位：请求数，不占用 Worker 名额）。
+	EnvGatewayRemoteMaxConcurrency = "INFERGATE_GATEWAY_REMOTE_MAX_CONCURRENCY"
+	// EnvGatewayRemoteDefaultMaxTokens 指定远程池省略 max_tokens 时的默认输出上限。
+	EnvGatewayRemoteDefaultMaxTokens = "INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS"
+	// EnvGatewayRemoteMaxOutputTokens 指定远程池显式 max_tokens 的允许上限。
+	EnvGatewayRemoteMaxOutputTokens = "INFERGATE_GATEWAY_REMOTE_MAX_OUTPUT_TOKENS"
+	// EnvGatewayRemoteRequestTimeout 指定远程池请求的端到端总超时预算（Go duration 格式）。
+	EnvGatewayRemoteRequestTimeout = "INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT"
+
 	// DefaultGatewayHTTPAddr 是 Gateway HTTP 服务的默认监听地址。
 	DefaultGatewayHTTPAddr = ":8080"
 	// DefaultGatewayMaxHandlers 是 Gateway 入口并发 Handler 的默认上限（单位：个）。
@@ -52,7 +73,39 @@ const (
 	DefaultGatewayStreamWriteTimeout = 5 * time.Second
 	// DefaultGatewayMaxSSEEventBytes 是单个 SSE 事件的默认最大字节数（64 KiB，B1 工程初值，非压测结论）。
 	DefaultGatewayMaxSSEEventBytes = 64 << 10
+
+	// DefaultGatewayRemoteModelAlias 是远程池的默认对外模型别名（B2 工程初值）。
+	DefaultGatewayRemoteModelAlias = "remote-chat"
+	// DefaultGatewayRemoteMaxConcurrency 是远程池独立的默认并发上限（B2 工程初值，非压测结论）。
+	DefaultGatewayRemoteMaxConcurrency = 8
+	// DefaultGatewayRemoteDefaultMaxTokens 是远程池省略 max_tokens 时的默认生效值（SPEC 第 3 节初值）。
+	DefaultGatewayRemoteDefaultMaxTokens = 2048
+	// DefaultGatewayRemoteMaxOutputTokens 是远程池允许的最大输出上限（B2 工程初值）。
+	DefaultGatewayRemoteMaxOutputTokens = 4096
+	// DefaultGatewayRemoteRequestTimeout 是远程池默认的端到端请求总超时预算（SPEC 第 3 节初值 14s）。
+	DefaultGatewayRemoteRequestTimeout = 14 * time.Second
 )
+
+// RemotePoolConfig 保存 Gateway 直连远程 OpenAI 兼容 HTTP 模型池的启动配置。
+// 注意：包含敏感字段 APIKey，禁止直接打印整个结构体到日志或错误输出。
+type RemotePoolConfig struct {
+	// BaseURL 为远程兼容 API 基础地址（规范化去除末尾 '/'，拼接 "/chat/completions"）。
+	BaseURL string
+	// APIKey 为远程上游独立 Bearer 密钥（绝不复用或透传调用方密钥）。
+	APIKey string
+	// ModelAlias 为远程池对外模型别名（须与本地池 ModelAlias 严格区分）。
+	ModelAlias string
+	// UpstreamModel 为写入远程请求体 model 字段的实际模型名。
+	UpstreamModel string
+	// MaxConcurrency 为远程池独立的有界并发上限（范围 [1, math.MaxInt32]，不依赖 Worker Admission）。
+	MaxConcurrency int
+	// DefaultMaxTokens 为远程池省略 max_tokens 时的默认输出上限。
+	DefaultMaxTokens int
+	// MaxOutputTokens 为远程池显式 max_tokens 的允许上限。
+	MaxOutputTokens int
+	// RequestTimeout 为远程池请求的端到端总超时预算（默认 14s，必须 > 0）。
+	RequestTimeout time.Duration
+}
 
 // GatewayConfig 保存 Gateway 进程的启动配置。
 // 零值结构体不合法，必须通过 LoadGateway 加载并校验后使用。
@@ -80,6 +133,8 @@ type GatewayConfig struct {
 	StreamWriteTimeout time.Duration
 	// MaxSSEEventBytes 为单个 SSE 事件允许的最大字节数（默认 65536 字节，范围 [1, math.MaxInt32]）。
 	MaxSSEEventBytes int
+	// Remote 为可选远程兼容 HTTP 模型池配置；为 nil 表示仅启用本地 gRPC 池。
+	Remote *RemotePoolConfig
 }
 
 // LoadGateway 从环境变量加载并校验 Gateway 配置。
@@ -194,6 +249,11 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayMaxSSEEventBytes, math.MaxInt32)
 	}
 
+	remoteCfg, err := loadOptionalRemotePool(modelAlias, apiKey)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+
 	return GatewayConfig{
 		HTTPAddr:           httpAddr,
 		MaxHandlers:        maxHandlers,
@@ -206,5 +266,132 @@ func LoadGateway() (GatewayConfig, error) {
 		RequestTimeout:     requestTimeout,
 		StreamWriteTimeout: streamWriteTimeout,
 		MaxSSEEventBytes:   maxSSEEventBytes,
+		Remote:             remoteCfg,
+	}, nil
+}
+
+// loadOptionalRemotePool 加载并校验可选的远程 OpenAI 兼容池配置。
+// 只要任一 INFERGATE_GATEWAY_REMOTE_* 环境变量存在，即视为启用远程池并强制校验全部必填与边界项，
+// 防止因遗漏 BASE_URL 或 API_KEY 导致配置被静默忽略；同时拒绝与本地池别名冲突或复用 Gateway 对外密钥。
+func loadOptionalRemotePool(localAlias, gatewayAPIKey string) (*RemotePoolConfig, error) {
+	remoteKeys := []string{
+		EnvGatewayRemoteBaseURL,
+		EnvGatewayRemoteAPIKey,
+		EnvGatewayRemoteModelAlias,
+		EnvGatewayRemoteUpstreamModel,
+		EnvGatewayRemoteMaxConcurrency,
+		EnvGatewayRemoteDefaultMaxTokens,
+		EnvGatewayRemoteMaxOutputTokens,
+		EnvGatewayRemoteRequestTimeout,
+	}
+	anySet := false
+	for _, k := range remoteKeys {
+		if _, ok := os.LookupEnv(k); ok {
+			anySet = true
+			break
+		}
+	}
+	if !anySet {
+		return nil, nil
+	}
+
+	baseURLRaw, err := lookupRequired(EnvGatewayRemoteBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	baseURL, err := validateHTTPBaseURL(EnvGatewayRemoteBaseURL, baseURLRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	apiKey, err := lookupRequired(EnvGatewayRemoteAPIKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateAPIKey(EnvGatewayRemoteAPIKey, apiKey); err != nil {
+		return nil, err
+	}
+	// 严格执行网关对外密钥与远程上游密钥分离：禁止把 Gateway 客户端 API Key 复用为远程上游凭据，
+	// 比较过程使用常量时间比较且报错绝不回显任意密钥原文。
+	if subtle.ConstantTimeCompare([]byte(apiKey), []byte(gatewayAPIKey)) == 1 {
+		return nil, fmt.Errorf("%s must not reuse %s", EnvGatewayRemoteAPIKey, EnvGatewayAPIKey)
+	}
+
+	alias, err := lookupOrDefault(EnvGatewayRemoteModelAlias, DefaultGatewayRemoteModelAlias)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateModelName(EnvGatewayRemoteModelAlias, alias); err != nil {
+		return nil, err
+	}
+	if alias == localAlias {
+		return nil, fmt.Errorf("%s must not duplicate %s", EnvGatewayRemoteModelAlias, EnvGatewayModelAlias)
+	}
+
+	upstreamModel, err := lookupRequired(EnvGatewayRemoteUpstreamModel)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateModelName(EnvGatewayRemoteUpstreamModel, upstreamModel); err != nil {
+		return nil, err
+	}
+
+	maxConcRaw, err := lookupOrDefault(EnvGatewayRemoteMaxConcurrency, strconv.Itoa(DefaultGatewayRemoteMaxConcurrency))
+	if err != nil {
+		return nil, err
+	}
+	maxConc, err := parsePositiveInt(EnvGatewayRemoteMaxConcurrency, maxConcRaw)
+	if err != nil {
+		return nil, err
+	}
+	if maxConc > math.MaxInt32 {
+		return nil, fmt.Errorf("%s: must not exceed %d", EnvGatewayRemoteMaxConcurrency, math.MaxInt32)
+	}
+
+	defaultMaxTokensRaw, err := lookupOrDefault(EnvGatewayRemoteDefaultMaxTokens, strconv.Itoa(DefaultGatewayRemoteDefaultMaxTokens))
+	if err != nil {
+		return nil, err
+	}
+	defaultMaxTokens, err := parsePositiveInt(EnvGatewayRemoteDefaultMaxTokens, defaultMaxTokensRaw)
+	if err != nil {
+		return nil, err
+	}
+	if defaultMaxTokens > math.MaxInt32 {
+		return nil, fmt.Errorf("%s: must not exceed %d", EnvGatewayRemoteDefaultMaxTokens, math.MaxInt32)
+	}
+
+	maxOutputTokensRaw, err := lookupOrDefault(EnvGatewayRemoteMaxOutputTokens, strconv.Itoa(DefaultGatewayRemoteMaxOutputTokens))
+	if err != nil {
+		return nil, err
+	}
+	maxOutputTokens, err := parsePositiveInt(EnvGatewayRemoteMaxOutputTokens, maxOutputTokensRaw)
+	if err != nil {
+		return nil, err
+	}
+	if maxOutputTokens > math.MaxInt32 {
+		return nil, fmt.Errorf("%s: must not exceed %d", EnvGatewayRemoteMaxOutputTokens, math.MaxInt32)
+	}
+	if defaultMaxTokens > maxOutputTokens {
+		return nil, fmt.Errorf("%s must not exceed %s", EnvGatewayRemoteDefaultMaxTokens, EnvGatewayRemoteMaxOutputTokens)
+	}
+
+	reqTimeoutRaw, err := lookupOrDefault(EnvGatewayRemoteRequestTimeout, DefaultGatewayRemoteRequestTimeout.String())
+	if err != nil {
+		return nil, err
+	}
+	reqTimeout, err := parsePositiveDuration(EnvGatewayRemoteRequestTimeout, reqTimeoutRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	return &RemotePoolConfig{
+		BaseURL:          baseURL,
+		APIKey:           apiKey,
+		ModelAlias:       alias,
+		UpstreamModel:    upstreamModel,
+		MaxConcurrency:   maxConc,
+		DefaultMaxTokens: defaultMaxTokens,
+		MaxOutputTokens:  maxOutputTokens,
+		RequestTimeout:   reqTimeout,
 	}, nil
 }

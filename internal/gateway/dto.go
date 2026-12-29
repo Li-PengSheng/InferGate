@@ -22,12 +22,29 @@ import (
 // MaxRequestBodyBytes 定义 POST /v1/chat/completions 允许的最大请求体字节数（1 MiB）。
 const MaxRequestBodyBytes int64 = 1 << 20
 
-// StaticPoolConfig 描述 A4 阶段单个静态 Mock 模型池的路由与 max_tokens 边界配置。
+// PoolKind 标识模型池的后端路由路径（本地 gRPC Worker 或远程直连 HTTP API）。
+type PoolKind string
+
+const (
+	// PoolKindLocal 表示经内部 gRPC Worker 路由的本地/模拟模型池。
+	PoolKindLocal PoolKind = "local"
+	// PoolKindRemote 表示由 Gateway 直连远程 OpenAI 兼容 HTTP API 的远程模型池。
+	PoolKindRemote PoolKind = "remote"
+)
+
+// StaticPoolConfig 描述单个静态模型池的路由与 max_tokens 边界配置。
 type StaticPoolConfig struct {
 	ModelAlias       string
 	UpstreamModel    string
 	DefaultMaxTokens int
 	MaxOutputTokens  int
+}
+
+// ModelPoolConfig 描述已注册到路由器的模型池完整元信息（含池类型与端到端超时预算）。
+type ModelPoolConfig struct {
+	StaticPoolConfig
+	Kind           PoolKind
+	RequestTimeout time.Duration
 }
 
 // ChatCompletionRequest 是 POST /v1/chat/completions 的外部 HTTP JSON DTO。
@@ -50,11 +67,12 @@ type StreamOptionsDTO struct {
 	IncludeUsage OptionalBool `json:"include_usage"`
 }
 
-// ParsedRequest 保存校验通过后的内部 GenerateRequest 与 HTTP 层流式控制标志。
+// ParsedRequest 保存校验通过后的内部 GenerateRequest、目标模型池与 HTTP 层流式控制标志。
 // 流式模式与 include_usage 属于外部 HTTP/SSE 语义，由 RPC 方法（Generate vs GenerateStream）与
 // Gateway SSE 状态机分别处理，不污染冻结的 GenerateRequest Protobuf 消息。
 type ParsedRequest struct {
 	Generate     *inferencev1.GenerateRequest
+	Pool         ModelPoolConfig
 	Stream       bool
 	IncludeUsage bool
 }
@@ -222,13 +240,25 @@ func DecodeAndConvertRequest(body io.Reader, requestID string, pool StaticPoolCo
 	return parsed.Generate, nil
 }
 
-// DecodeAndParseRequest 完整读取请求体、严格校验外部 JSON 并一次性解析内部请求与流式选项。
+// DecodeAndParseRequest 完整读取请求体、严格校验外部 JSON 并针对单个静态池解析请求。
+// 保留给既有单池单元测试与调用方，内部委托给 DecodeAndParseRequestWithPools。
+func DecodeAndParseRequest(body io.Reader, requestID string, pool StaticPoolConfig) (ParsedRequest, *APIError) {
+	pools := map[string]ModelPoolConfig{
+		pool.ModelAlias: {
+			StaticPoolConfig: pool,
+			Kind:             PoolKindLocal,
+		},
+	}
+	return DecodeAndParseRequestWithPools(body, requestID, pools)
+}
+
+// DecodeAndParseRequestWithPools 完整读取请求体、严格校验外部 JSON，按静态模型别名匹配目标池并一次性解析 max_tokens。
 //
 // 之所以先 io.ReadAll(body) 再解码，是因为调用方在入口会以 http.MaxBytesReader 包装 body：
 // 若直接把 body 交给 json.Decoder，Decoder 在读完首个合法 JSON 对象后就会停止读取，
 // 从而漏掉紧跟在合法 JSON 后方的超限尾部字节（无法触发 413）或第二个 JSON 文档。
 // 先读完受限流可在不超出 1 MiB 内存的前提下完整覆盖超限与尾随数据检查。
-func DecodeAndParseRequest(body io.Reader, requestID string, pool StaticPoolConfig) (ParsedRequest, *APIError) {
+func DecodeAndParseRequestWithPools(body io.Reader, requestID string, pools map[string]ModelPoolConfig) (ParsedRequest, *APIError) {
 	rawBody, err := io.ReadAll(body)
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -277,7 +307,7 @@ func DecodeAndParseRequest(body io.Reader, requestID string, pool StaticPoolConf
 		return ParsedRequest{}, newBadRequestError("invalid_request", "request body must contain a single JSON object")
 	}
 
-	return validateAndConvertDTO(&dto, requestID, pool)
+	return validateAndConvertDTO(&dto, requestID, pools)
 }
 
 // hasLoneJSONSurrogate 对已通过 UTF-8 校验的 JSON 原始字节执行单趟轻量词法扫描，
@@ -380,7 +410,7 @@ func classifyJSONDecodeError(err error) string {
 	return "invalid request JSON payload"
 }
 
-func validateAndConvertDTO(dto *ChatCompletionRequest, requestID string, pool StaticPoolConfig) (ParsedRequest, *APIError) {
+func validateAndConvertDTO(dto *ChatCompletionRequest, requestID string, pools map[string]ModelPoolConfig) (ParsedRequest, *APIError) {
 	var stream bool
 	if dto.Stream.Present {
 		if dto.Stream.IsNull {
@@ -418,14 +448,15 @@ func validateAndConvertDTO(dto *ChatCompletionRequest, requestID string, pool St
 		return ParsedRequest{}, apiErr
 	}
 
-	// 静态模型别名映射：客户端只允许提交配置中的对外别名，未知模型或误填内部模型名均返回 404。
-	if dto.Model != pool.ModelAlias {
+	// 静态模型别名映射：客户端只允许提交配置中的对外别名，未知模型或误填内部/上游模型名均返回 404。
+	matchedPool, ok := pools[dto.Model]
+	if !ok {
 		return ParsedRequest{}, newNotFoundError("requested model alias does not exist")
 	}
 
 	// 按 SPEC 约定，在确定目标模型池之后一次性解析最终生效的 max_tokens，
-	// 后续工作量预算（C3）、RPC 传输与后端执行共用该唯一值，不静默截断也不重复计算。
-	effectiveMaxTokens, apiErr := resolveMaxTokens(dto.MaxTokens, pool)
+	// 后续工作量预算（C3）、RPC/HTTP 传输与后端执行共用该唯一值，不静默截断也不重复计算。
+	effectiveMaxTokens, apiErr := resolveMaxTokens(dto.MaxTokens, matchedPool.StaticPoolConfig)
 	if apiErr != nil {
 		return ParsedRequest{}, apiErr
 	}
@@ -433,11 +464,12 @@ func validateAndConvertDTO(dto *ChatCompletionRequest, requestID string, pool St
 	return ParsedRequest{
 		Generate: &inferencev1.GenerateRequest{
 			RequestId: requestID,
-			Model:     pool.UpstreamModel,
+			Model:     matchedPool.UpstreamModel,
 			Messages:  pbMessages,
 			Tools:     pbTools,
 			MaxTokens: effectiveMaxTokens,
 		},
+		Pool:         matchedPool,
 		Stream:       stream,
 		IncludeUsage: includeUsage,
 	}, nil
