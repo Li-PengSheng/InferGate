@@ -391,6 +391,14 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 	}
 
 	for {
+		// 读取前优先检查上下文：若调用方已取消或请求总超时已到期，即便 bufio.Reader 已在内存缓冲了
+		// 后续 SSE 事件，也必须立即关闭上游响应体并停止解析，防止继续吐出过期帧或伪造成功终态。
+		if s.ctx != nil {
+			if ctxErr := s.ctx.Err(); ctxErr != nil {
+				return fail(ctxErr)
+			}
+		}
+
 		payload, eof, err := s.readNextSSEData()
 		if err != nil {
 			if ctxErr := isContextError(s.ctx, err); ctxErr != nil {
@@ -406,6 +414,13 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 			return fail(&UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse read failed"})
 		}
 		if eof {
+			// 上游观察到取消后可能直接退出 Handler 并输出 HTTP/1.1 chunked 结束块产生干净 io.EOF；
+			// 若此时请求上下文已超时或取消，优先归因为上下文错误，避免 Gateway 误映射为 502 upstream_protocol_error。
+			if s.ctx != nil {
+				if ctxErr := s.ctx.Err(); ctxErr != nil {
+					return fail(ctxErr)
+				}
+			}
 			return fail(&UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse stream ended before [DONE]"})
 		}
 

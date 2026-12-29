@@ -283,6 +283,12 @@ func (e *OllamaExecutor) GenerateStream(ctx context.Context, req *inferencev1.Ge
 	)
 
 	for {
+		// 每轮读取前先检查上下文：若单次 TCP 分包已向 bufio.Reader 预读多行 NDJSON，
+		// 在取消或超时后必须立即停止继续解析并退出，由 defer 关闭响应体。
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		line, readErr := readBoundedLine(reader, e.maxEventBytes)
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
