@@ -18,7 +18,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -161,35 +160,9 @@ func runWithDeps(
 
 	// 阶段 2c：创建 Gateway 模型池单层有界 FIFO 调度器并登记停机清理。
 	// 本地静态 Worker 实例 ID 仅在 Gateway 侧独立维护 local_reserved，不读取 Worker 进程内部配置。
-	// 入队观测通过有界非阻塞通道移交单个独立日志协程消费，确保慢日志或堵塞 stderr 绝不阻塞调度循环。
-	enqueueEvents := make(chan scheduler.EnqueueEvent, 64)
-	eventStop := make(chan struct{})
-	var eventWG sync.WaitGroup
-	eventWG.Add(1)
-	// 退出条件：sched.Close() 返回后由本函数 defer 关闭 eventStop，由 eventWG 等待该协程退出。
-	// 注：Go 运行时无法抢占卡在 OS stderr 写入系统调用中的日志输出，但调度核心与 HTTP 排空均不受其阻塞。
-	go func() {
-		defer eventWG.Done()
-		for {
-			select {
-			case <-eventStop:
-				return
-			case ev := <-enqueueEvents:
-				logger.Info("gateway request queued",
-					"pool", ev.Pool,
-					"queue_depth", ev.QueueDepth,
-				)
-			}
-		}
-	}()
-	defer func() {
-		close(eventStop)
-		eventWG.Wait()
-	}()
-
+	// 不再在 main 中额外启动独立日志消费协程或停机 WaitGroup，入队日志由 router 在请求协程上经非阻塞通知触发。
 	localInstanceID := "static-worker:" + cfg.WorkerAddr
 	schedCfg := scheduler.Config{
-		EnqueueEvents: enqueueEvents,
 		Instances: []scheduler.InstanceConfig{
 			{
 				ID:       localInstanceID,

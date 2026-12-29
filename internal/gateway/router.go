@@ -450,7 +450,19 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		// 阶段 3.5：向对应模型池调度器提交单层有界 FIFO 排队与原子容量预留申请。
 		// 仅在取得 Lease 后才允许执行后端 RPC 或远程 HTTP；排队期间绝不提交 HTTP 200，
 		// 且端到端总截止时间 effectiveDeadline 始终从入口锚定，不在出队派发时重置。
-		lease, schedErr := cfg.Scheduler.Submit(rpcCtx, parsed.Pool.ModelAlias, effectiveDeadline)
+		// 入队日志在当前请求协程上经非阻塞通知触发，绝不阻塞调度循环，也不引入额外后台消费协程。
+		lease, schedErr := cfg.Scheduler.SubmitWithEnqueueNotify(
+			rpcCtx,
+			parsed.Pool.ModelAlias,
+			effectiveDeadline,
+			func(queueDepth int) {
+				cfg.Logger.Info("gateway request queued",
+					"request_id", reqID,
+					"pool", parsed.Pool.ModelAlias,
+					"queue_depth", queueDepth,
+				)
+			},
+		)
 		if schedErr != nil {
 			mappedErr, clientCanceled := MapSchedulerError(parsed.Pool.Kind, reqCtx, rpcCtx, schedErr)
 			if clientCanceled {
