@@ -1,7 +1,8 @@
 // Package grpcserver 实现 Worker 侧的 inference.v1.InferenceService gRPC 服务端适配。
 //
 // 边界说明：
-//   - A3 阶段仅实现 Generate（Unary）与 GetStatus，GenerateStream 保持 Unimplemented。
+//   - 实现 Generate（Unary）、GenerateStream（Server Streaming）与 GetStatus；
+//   - Unary 与 Streaming 共享同一个 *worker.Admission 硬并发上限，绝不各自独立计数，也不设等待队列；
 //   - 仅做 Worker 侧的必要防错校验、非阻塞准入、Context 传播与结构化 gRPC 错误映射；
 //     不承担 Gateway 的排队、鉴权、模型别名映射或默认 max_tokens 补全职责。
 package grpcserver
@@ -16,6 +17,7 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -56,8 +58,8 @@ func WithForceStopContext(ctx context.Context) Option {
 	}
 }
 
-// InferenceServer 实现 inference.v1.InferenceServiceServer 的 A3 Unary 与状态查询能力。
-// 嵌入 UnimplementedInferenceServiceServer 确保未实现的 GenerateStream 返回标准 Unimplemented。
+// InferenceServer 实现 inference.v1.InferenceServiceServer 的 Unary、Streaming 与状态查询能力。
+// 嵌入 UnimplementedInferenceServiceServer 保持协议前向兼容。
 type InferenceServer struct {
 	inferencev1.UnimplementedInferenceServiceServer
 
@@ -156,6 +158,121 @@ func (s *InferenceServer) Generate(ctx context.Context, req *inferencev1.Generat
 		return nil, status.Error(codes.Internal, "inference executor returned empty response")
 	}
 	return resp, nil
+}
+
+// GenerateStream 执行单次服务端流式推理 RPC。
+//
+// 为什么与 Generate 共享同一个 Admission：
+//   - 流式与非流式推理共同消耗同一 Worker 实例的本地算力与显存资源；若分开计数，
+//     两类请求并发到达时会叠加突破单实例硬上限；
+//   - 整条流的完整生命周期只申请一次名额，通过 defer release() 保证执行器真正退出后才归还；
+//   - 执行器生成分片与 stream.Send 严格串行执行，不引入无界缓冲和不可回收后台 goroutine；
+//     一旦 Send 返回错误，立即返回给执行器中止后续生成并沿 defer 回收名额。
+func (s *InferenceServer) GenerateStream(req *inferencev1.GenerateRequest, stream grpc.ServerStreamingServer[inferencev1.GenerateChunk]) error {
+	ctx := stream.Context()
+	if err := ctx.Err(); err != nil {
+		return mapContextError(err)
+	}
+
+	streamExec, ok := s.executor.(worker.StreamExecutor)
+	if !ok {
+		return status.Error(codes.Unimplemented, "streaming inference is not supported by executor")
+	}
+
+	// 必要参数与执行器前置校验必须发生在 Acquire 之前：
+	// 防止非法请求在满载时误报 CAPACITY_FULL，也避免非法输入短暂占用执行名额。
+	if err := validateGenerateRequest(req); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if validator, ok := s.executor.(worker.RequestValidator); ok {
+		if err := validator.Validate(req); err != nil {
+			if errors.Is(err, worker.ErrInvalidRequest) {
+				return status.Error(codes.InvalidArgument, "invalid generate request")
+			}
+			return status.Error(codes.Internal, "request validation failed")
+		}
+	}
+
+	release, err := s.admission.Acquire()
+	if err != nil {
+		return mapAdmissionError(err)
+	}
+	// 唯一释放路径：仅在 GenerateStream 返回（即 streamExec.GenerateStream 已真正退出）时归还名额，
+	// 避免客户端取消或 Send 失败后执行器仍在运行就提前放行下一个请求。
+	defer release()
+
+	if err := ctx.Err(); err != nil {
+		return mapContextError(err)
+	}
+
+	// 挂载停机超时强停信号：优雅排空阶段不打断在途流，超预算强停时立即唤醒执行器退出。
+	execCtx := ctx
+	if s.forceStopCtx != nil && s.forceStopCtx.Done() != nil {
+		var cancelExec context.CancelFunc
+		execCtx, cancelExec = context.WithCancel(ctx)
+		defer cancelExec()
+		stopAfter := context.AfterFunc(s.forceStopCtx, cancelExec)
+		defer stopAfter()
+	}
+
+	var (
+		sendErr   error
+		finalSent bool
+	)
+	emit := func(chunk *inferencev1.GenerateChunk) error {
+		if err := execCtx.Err(); err != nil {
+			return err
+		}
+		if chunk == nil {
+			return errors.New("stream executor emitted nil chunk")
+		}
+		if finalSent {
+			return errors.New("stream executor emitted chunk after final")
+		}
+		if _, isFinal := chunk.Payload.(*inferencev1.GenerateChunk_Final); isFinal {
+			finalSent = true
+		}
+		if err := stream.Send(chunk); err != nil {
+			sendErr = err
+			return err
+		}
+		return nil
+	}
+
+	if err := streamExec.GenerateStream(execCtx, req, emit); err != nil {
+		return s.mapStreamError(ctx, sendErr, err)
+	}
+	if !finalSent {
+		return status.Error(codes.Internal, "stream executor completed without final chunk")
+	}
+	return nil
+}
+
+// mapStreamError 将流式执行或 Send 错误映射为脱敏的结构化 gRPC Status。
+func (s *InferenceServer) mapStreamError(rpcCtx context.Context, sendErr, err error) error {
+	if errors.Is(err, worker.ErrInvalidRequest) {
+		return status.Error(codes.InvalidArgument, "invalid generate request")
+	}
+	if rpcCtxErr := rpcCtx.Err(); rpcCtxErr != nil {
+		return mapContextError(rpcCtxErr)
+	}
+	if s.forceStopCtx != nil && s.forceStopCtx.Err() != nil {
+		return status.Error(codes.Unavailable, "worker shutting down")
+	}
+	if sendErr != nil && errors.Is(err, sendErr) {
+		if st, ok := status.FromError(sendErr); ok && st.Code() != codes.OK {
+			switch st.Code() {
+			case codes.Canceled:
+				return status.Error(codes.Canceled, "request canceled")
+			case codes.DeadlineExceeded:
+				return status.Error(codes.DeadlineExceeded, "request deadline exceeded")
+			case codes.Unavailable:
+				return status.Error(codes.Unavailable, "stream transport unavailable")
+			}
+		}
+		return status.Error(codes.Unavailable, "failed to send stream chunk")
+	}
+	return s.mapExecutorError(rpcCtx, err)
 }
 
 // GetStatus 返回 Worker 当前的一致性容量快照与 GPU 保护状态。

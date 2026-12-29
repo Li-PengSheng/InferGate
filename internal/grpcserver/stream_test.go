@@ -1,0 +1,563 @@
+package grpcserver
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/backend"
+	"github.com/Li-PengSheng/InferGate/internal/worker"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+// controllableDualExecutor 同时实现 UnaryExecutor 与 StreamExecutor，便于精确固定流式与 Unary 共享准入的并发时序。
+type controllableDualExecutor struct {
+	unaryFn  func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	streamFn func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error
+	validFn  func(req *inferencev1.GenerateRequest) error
+}
+
+func (e *controllableDualExecutor) Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+	if e.unaryFn != nil {
+		return e.unaryFn(ctx, req)
+	}
+	return &inferencev1.GenerateResponse{
+		Model:        req.Model,
+		Message:      &inferencev1.Message{Role: "assistant", Content: proto.String("unary-ok")},
+		FinishReason: "stop",
+	}, nil
+}
+
+func (e *controllableDualExecutor) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+	if e.streamFn != nil {
+		return e.streamFn(ctx, req, emit)
+	}
+	if err := emit(&inferencev1.GenerateChunk{
+		Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Role: proto.String("assistant")}},
+	}); err != nil {
+		return err
+	}
+	return emit(&inferencev1.GenerateChunk{
+		Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+	})
+}
+
+func (e *controllableDualExecutor) Validate(req *inferencev1.GenerateRequest) error {
+	if e.validFn != nil {
+		return e.validFn(req)
+	}
+	return nil
+}
+
+func TestGenerateStreamMockMultiFrameUTF8AndEOF(t *testing.T) {
+	// 触发条件：通过真实 loopback gRPC 调用 GenerateStream，传入中文、Emoji 与换行文本。
+	// 可观察结果：收到 role 帧、多个合法 UTF-8 内容分片、唯一 final 帧，随后读到正常 io.EOF，名额归零。
+	mockExec, err := backend.NewMockExecutor(0)
+	if err != nil {
+		t.Fatalf("NewMockExecutor: %v", err)
+	}
+	env := startTestGRPCServer(t, 2, "worker-stream-1", mockExec)
+
+	rawText := "  你好，InferGate！\n第二行 🚀🔥\r\n第三行  "
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	stream, err := env.client.GenerateStream(ctx, validGenerateRequest(rawText))
+	if err != nil {
+		t.Fatalf("GenerateStream() failed: %v", err)
+	}
+
+	var (
+		gotRole  string
+		gotText  string
+		gotFinal *inferencev1.FinalChunk
+		deltas   int
+	)
+	for {
+		chunk, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("stream.Recv() unexpected error: %v", recvErr)
+		}
+		switch p := chunk.Payload.(type) {
+		case *inferencev1.GenerateChunk_Delta:
+			if gotFinal != nil {
+				t.Fatal("received delta after final")
+			}
+			deltas++
+			if p.Delta.Role != nil {
+				gotRole = *p.Delta.Role
+			}
+			if p.Delta.Content != nil {
+				if !utf8.ValidString(*p.Delta.Content) {
+					t.Fatalf("delta content invalid UTF-8: %x", []byte(*p.Delta.Content))
+				}
+				gotText += *p.Delta.Content
+			}
+		case *inferencev1.GenerateChunk_Final:
+			if gotFinal != nil {
+				t.Fatal("received duplicate final")
+			}
+			gotFinal = p.Final
+		default:
+			t.Fatalf("unexpected chunk payload: %+v", chunk)
+		}
+	}
+
+	if gotRole != "assistant" {
+		t.Fatalf("gotRole = %q, want assistant", gotRole)
+	}
+	if deltas < 3 {
+		t.Fatalf("deltas = %d, want at least 3 (role + multi-chunk text)", deltas)
+	}
+	if gotText != rawText {
+		t.Fatalf("gotText = %q, want %q", gotText, rawText)
+	}
+	if gotFinal == nil || gotFinal.FinishReason != "stop" || gotFinal.Usage != nil {
+		t.Fatalf("gotFinal = %+v, want stop with nil usage", gotFinal)
+	}
+
+	st, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+	if err != nil || st.ActiveRequests != 0 {
+		t.Fatalf("GetStatus = (%+v, %v), want active=0", st, err)
+	}
+}
+
+func TestGenerateStreamSharesAdmissionWithUnary(t *testing.T) {
+	// 触发条件：Worker max_concurrency=2；1 个 Unary 与 1 个 GenerateStream 同时占用全部 2 个名额。
+	// 可观察结果：
+	//   - 第 3 个 Unary 与第 3 个 GenerateStream 均立即被拒（ResourceExhausted + CAPACITY_FULL）；
+	//   - 满载期间 accepting_requests 仍为 true，Health 仍为 SERVING；
+	//   - 两个在途请求放行结束后 active_requests 归零。
+	unaryEntered := make(chan struct{})
+	unaryRelease := make(chan struct{})
+	streamEntered := make(chan struct{})
+	streamRelease := make(chan struct{})
+
+	exec := &controllableDualExecutor{
+		unaryFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			close(unaryEntered)
+			select {
+			case <-unaryRelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &inferencev1.GenerateResponse{
+				Model:        req.Model,
+				Message:      &inferencev1.Message{Role: "assistant", Content: proto.String("u")},
+				FinishReason: "stop",
+			}, nil
+		},
+		streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+			close(streamEntered)
+			if err := emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Role: proto.String("assistant"), Content: proto.String("s")}},
+			}); err != nil {
+				return err
+			}
+			select {
+			case <-streamRelease:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+			})
+		},
+	}
+
+	env := startTestGRPCServer(t, 2, "worker-shared-adm", exec)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	unaryErrCh := make(chan error, 1)
+	streamErrCh := make(chan error, 1)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := env.client.Generate(ctx, validGenerateRequest("unary-1"))
+		unaryErrCh <- err
+	}()
+	go func() {
+		defer wg.Done()
+		st, err := env.client.GenerateStream(ctx, validGenerateRequest("stream-1"))
+		if err != nil {
+			streamErrCh <- err
+			return
+		}
+		for {
+			_, rErr := st.Recv()
+			if errors.Is(rErr, io.EOF) {
+				streamErrCh <- nil
+				return
+			}
+			if rErr != nil {
+				streamErrCh <- rErr
+				return
+			}
+		}
+	}()
+
+	<-unaryEntered
+	<-streamEntered
+
+	statusResp, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+	if err != nil {
+		t.Fatalf("GetStatus: %v", err)
+	}
+	if statusResp.ActiveRequests != 2 || !statusResp.AcceptingRequests {
+		t.Fatalf("saturated GetStatus = %+v, want active=2 accepting=true", statusResp)
+	}
+	hResp, err := env.healthClient.Check(ctx, &healthpb.HealthCheckRequest{Service: InferenceServiceName})
+	if err != nil || hResp.Status != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("Health = (%+v, %v), want SERVING", hResp, err)
+	}
+
+	// 第 3 个 Unary 必须立即报 CAPACITY_FULL。
+	_, uErr := env.client.Generate(ctx, validGenerateRequest("unary-overflow"))
+	if status.Code(uErr) != codes.ResourceExhausted || extractErrorInfoReason(t, uErr) != ErrorReasonCapacityFull {
+		t.Fatalf("overflow unary err = %v, want ResourceExhausted/CAPACITY_FULL", uErr)
+	}
+
+	// 第 3 个 Stream 必须在首次 Recv 时报 CAPACITY_FULL（建流本身成功不代表准入成功）。
+	overflowStream, sErr := env.client.GenerateStream(ctx, validGenerateRequest("stream-overflow"))
+	if sErr == nil {
+		_, sErr = overflowStream.Recv()
+	}
+	if status.Code(sErr) != codes.ResourceExhausted || extractErrorInfoReason(t, sErr) != ErrorReasonCapacityFull {
+		t.Fatalf("overflow stream err = %v, want ResourceExhausted/CAPACITY_FULL", sErr)
+	}
+
+	close(unaryRelease)
+	close(streamRelease)
+	wg.Wait()
+
+	if err := <-unaryErrCh; err != nil {
+		t.Fatalf("in-flight unary failed: %v", err)
+	}
+	if err := <-streamErrCh; err != nil {
+		t.Fatalf("in-flight stream failed: %v", err)
+	}
+
+	statusResp, err = env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+	if err != nil || statusResp.ActiveRequests != 0 {
+		t.Fatalf("final GetStatus = (%+v, %v), want active=0", statusResp, err)
+	}
+}
+
+func TestGenerateStreamValidationBeforeAdmission(t *testing.T) {
+	// 触发条件：Worker 容量为 1 且已满载，再发送缺 user content 的非法流式请求。
+	// 可观察结果：先于准入被拒，返回 InvalidArgument 而非 CAPACITY_FULL，不占用容量且不进入执行器。
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var streamCalls atomic.Int32
+
+	mockValidator, err := backend.NewMockExecutor(0)
+	if err != nil {
+		t.Fatalf("NewMockExecutor: %v", err)
+	}
+	exec := &controllableDualExecutor{
+		validFn: mockValidator.Validate,
+		streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+			streamCalls.Add(1)
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+			})
+		},
+	}
+
+	env := startTestGRPCServer(t, 1, "worker-val-stream", exec)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		st, err := env.client.GenerateStream(ctx, validGenerateRequest("occupy"))
+		if err != nil {
+			done <- err
+			return
+		}
+		for {
+			_, rErr := st.Recv()
+			if errors.Is(rErr, io.EOF) {
+				done <- nil
+				return
+			}
+			if rErr != nil {
+				done <- rErr
+				return
+			}
+		}
+	}()
+	<-entered
+
+	invalidReq := &inferencev1.GenerateRequest{
+		RequestId: "req-invalid-stream",
+		Model:     "mock",
+		MaxTokens: 16,
+		Messages:  []*inferencev1.Message{{Role: "system", Content: proto.String("only system")}},
+	}
+	st, err := env.client.GenerateStream(ctx, invalidReq)
+	if err == nil {
+		_, err = st.Recv()
+	}
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("invalid stream while saturated code = %v (err=%v), want InvalidArgument", status.Code(err), err)
+	}
+	if streamCalls.Load() != 1 {
+		t.Fatalf("stream executor calls = %d, want 1", streamCalls.Load())
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("occupying stream failed: %v", err)
+	}
+}
+
+func TestGenerateStreamCancellationSlotHeldUntilExecutorExits(t *testing.T) {
+	// 触发条件：流式请求已发出首帧后客户端取消 RPC，但执行器暂未退出。
+	// 可观察结果：执行器退出前 Worker active_requests 保持 1；执行器真正退出后归零。
+	firstChunkSent := make(chan struct{})
+	cancelObserved := make(chan struct{})
+	allowExit := make(chan struct{})
+
+	exec := &controllableDualExecutor{
+		streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+			if err := emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("chunk1")}},
+			}); err != nil {
+				return err
+			}
+			close(firstChunkSent)
+			<-ctx.Done()
+			close(cancelObserved)
+			<-allowExit
+			return ctx.Err()
+		},
+	}
+
+	env := startTestGRPCServer(t, 1, "worker-cancel-stream", exec)
+	callCtx, cancelCall := context.WithCancel(context.Background())
+	stream, err := env.client.GenerateStream(callCtx, validGenerateRequest("cancel"))
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("first Recv failed: %v", err)
+	}
+	<-firstChunkSent
+
+	cancelCall()
+	select {
+	case <-cancelObserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor did not observe stream cancellation")
+	}
+
+	// 执行器尚未返回，名额绝对不能提前归还。
+	st, err := env.client.GetStatus(context.Background(), &inferencev1.StatusRequest{})
+	if err != nil || st.ActiveRequests != 1 {
+		t.Fatalf("GetStatus while executor still exiting = (%+v, %v), want active=1", st, err)
+	}
+
+	close(allowExit)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := env.client.GetStatus(context.Background(), &inferencev1.StatusRequest{})
+		if err == nil && st.ActiveRequests == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("active_requests did not return to 0 after stream executor exited")
+}
+
+// failingSendServerStream 直接验证 grpcserver.GenerateStream 在 Send 失败时立即停止执行器并释放名额。
+type failingSendServerStream struct {
+	grpc.ServerStream
+	ctx       context.Context
+	failAfter int
+	sent      int
+	failErr   error
+}
+
+func (s *failingSendServerStream) Context() context.Context { return s.ctx }
+func (s *failingSendServerStream) Send(*inferencev1.GenerateChunk) error {
+	s.sent++
+	if s.sent >= s.failAfter {
+		return s.failErr
+	}
+	return nil
+}
+
+func TestGenerateStreamSendFailureStopsExecutorAndReleasesSlot(t *testing.T) {
+	// 触发条件：第 2 次 stream.Send 返回传输错误。
+	// 可观察结果：执行器立即停止后续推送并退出，GenerateStream 返回错误，Admission 名额归零。
+	adm, err := worker.NewAdmission(1)
+	if err != nil {
+		t.Fatalf("NewAdmission: %v", err)
+	}
+	var emitCalls atomic.Int32
+	exec := &controllableDualExecutor{
+		streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+			for i := 0; i < 5; i++ {
+				emitCalls.Add(1)
+				if err := emit(&inferencev1.GenerateChunk{
+					Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("x")}},
+				}); err != nil {
+					return err
+				}
+			}
+			return emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+			})
+		},
+	}
+
+	srv, err := NewInferenceServer("worker-send-fail", adm, exec)
+	if err != nil {
+		t.Fatalf("NewInferenceServer: %v", err)
+	}
+
+	fakeStream := &failingSendServerStream{
+		ctx:       context.Background(),
+		failAfter: 2,
+		failErr:   errors.New("broken pipe"),
+	}
+	err = srv.GenerateStream(validGenerateRequest("send-fail"), fakeStream)
+	if err == nil {
+		t.Fatal("expected GenerateStream error when Send fails")
+	}
+	if emitCalls.Load() != 2 {
+		t.Fatalf("emitCalls = %d, want 2 (must stop immediately on Send failure)", emitCalls.Load())
+	}
+	if snap := adm.Snapshot(); snap.ActiveRequests != 0 {
+		t.Fatalf("ActiveRequests = %d after Send failure, want 0", snap.ActiveRequests)
+	}
+}
+
+func TestGenerateStreamDrainingAndForceStop(t *testing.T) {
+	t.Run("排空时拒绝新流式请求", func(t *testing.T) {
+		var called atomic.Int32
+		exec := &controllableDualExecutor{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+				called.Add(1)
+				return nil
+			},
+		}
+		env := startTestGRPCServer(t, 2, "worker-drain-stream", exec)
+		env.admission.BeginDrain()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		st, err := env.client.GenerateStream(ctx, validGenerateRequest("drain"))
+		if err == nil {
+			_, err = st.Recv()
+		}
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("draining stream code = %v, want Unavailable", status.Code(err))
+		}
+		if called.Load() != 0 {
+			t.Fatalf("executor called %d times during drain, want 0", called.Load())
+		}
+	})
+
+	t.Run("强停上下文取消在途流式执行器并归还名额", func(t *testing.T) {
+		forceCtx, cancelForce := context.WithCancel(context.Background())
+		defer cancelForce()
+
+		entered := make(chan struct{})
+		exec := &controllableDualExecutor{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+
+		env := startTestGRPCServer(t, 1, "worker-force-stream", exec, WithForceStopContext(forceCtx))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		stream, err := env.client.GenerateStream(ctx, validGenerateRequest("force"))
+		if err != nil {
+			t.Fatalf("GenerateStream: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, rErr := stream.Recv()
+			done <- rErr
+		}()
+
+		<-entered
+		cancelForce()
+
+		select {
+		case rErr := <-done:
+			if status.Code(rErr) != codes.Unavailable {
+				t.Fatalf("force-stopped stream code = %v (err=%v), want Unavailable", status.Code(rErr), rErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("force-stopped stream did not exit promptly")
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			st, err := env.client.GetStatus(context.Background(), &inferencev1.StatusRequest{})
+			if err == nil && st.ActiveRequests == 0 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("active_requests did not return to 0 after force stop")
+	})
+}
+
+func TestGenerateStreamExecutorMissingFinalReturnsInternal(t *testing.T) {
+	exec := &controllableDualExecutor{
+		streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest, emit worker.StreamEmitter) error {
+			return emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("partial")}},
+			})
+		},
+	}
+	env := startTestGRPCServer(t, 1, "worker-no-final", exec)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	st, err := env.client.GenerateStream(ctx, validGenerateRequest("no-final"))
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	if _, err := st.Recv(); err != nil {
+		t.Fatalf("first Recv: %v", err)
+	}
+	_, err = st.Recv()
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("missing-final stream code = %v, want Internal", status.Code(err))
+	}
+	statusResp, err := env.client.GetStatus(ctx, &inferencev1.StatusRequest{})
+	if err != nil || statusResp.ActiveRequests != 0 {
+		t.Fatalf("GetStatus = (%+v, %v), want active=0", statusResp, err)
+	}
+}

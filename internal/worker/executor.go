@@ -20,10 +20,24 @@ type RequestValidator interface {
 	Validate(req *inferencev1.GenerateRequest) error
 }
 
-// UnaryExecutor 定义 A3 阶段最小的非流式推理执行器接口。
+// UnaryExecutor 定义非流式推理执行器接口。
 //
-// 边界说明：仅承担 Unary Generate 执行，不提前设计流式（B1）或 Ollama（B2）扩展方法；
 // 实现必须遵守传入的 ctx 取消与 deadline，并在 ctx 终止时及时退出返回 ctx.Err()。
 type UnaryExecutor interface {
 	Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+}
+
+// StreamEmitter 是流式执行器向传输层同步推送单个 GenerateChunk 的回调。
+//
+// 串行与失败约定：
+//   - gRPC 服务端在回调内同步执行 stream.Send，不在执行器与网络发送之间引入无界缓冲或额外 goroutine；
+//   - 若回调返回非 nil 错误（如客户端断开导致 Send 失败或上下文取消），执行器必须立即停止后续生成并返回错误。
+type StreamEmitter func(chunk *inferencev1.GenerateChunk) error
+
+// StreamExecutor 定义 Worker 侧最小流式推理执行器接口，与 UnaryExecutor 解耦。
+//
+// 边界说明：不耦合 grpc.ServerStreamingServer，便于离线单测与后续 B2 Ollama 流式实现复用；
+// 执行器必须串行调用 emit 推送若干 DeltaChunk 与唯一 FinalChunk，仅当全部帧送出成功后返回 nil。
+type StreamExecutor interface {
+	GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest, emit StreamEmitter) error
 }
