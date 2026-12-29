@@ -531,3 +531,209 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 		t.Fatalf("limiters did not drain after client disconnect: entry=%d remote=%d", lim.Active(), remoteLim.Active())
 	})
 }
+
+func TestGatewayMultiPoolDifferentTimeoutsSlowBodyBudgets(t *testing.T) {
+	// P2-03 回归：本地池 RequestTimeout=180ms、远程池 RemoteRequestTimeout=700ms。
+	// 验证真实 TCP 慢请求体下：
+	//   1. 慢体耗时 260ms（未超 maxBodyTimeout=700ms，但已超本地池 180ms）请求本地池 -> 选池后立即 504 且不调用 Worker；
+	//   2. 慢体耗时 260ms 请求远程池 -> 200 成功且远程 ctx 剩余 deadline 已扣除读体耗时；
+	//   3. 永久停滞慢体超过 maxBodyTimeout=700ms -> 读体阶段被 SetReadDeadline 截断返回 504 且名额归零；
+	//   4. 远程 SSE 遇到无尾空行的 data:[DONE] -> 首帧后仅发 SSE error，绝不补发 [DONE]。
+	var workerCalls atomic.Int32
+	workerStub := &stubStreamWorkerClient{
+		generateFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			workerCalls.Add(1)
+			return &inferencev1.GenerateResponse{
+				Model:        req.Model,
+				Message:      &inferencev1.Message{Role: "assistant", Content: proto.String("local-ok")},
+				FinishReason: "stop",
+			}, nil
+		},
+	}
+
+	var observedRemaining atomic.Int64
+	remoteStub := &stubRemotePoolClient{
+		generateFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				observedRemaining.Store(int64(time.Until(dl)))
+			}
+			return &inferencev1.GenerateResponse{
+				Model:        req.Model,
+				Message:      &inferencev1.Message{Role: "assistant", Content: proto.String("remote-ok")},
+				FinishReason: "stop",
+			}, nil
+		},
+	}
+
+	lim, err := NewHandlerLimiter(4)
+	if err != nil {
+		t.Fatalf("NewHandlerLimiter: %v", err)
+	}
+	remoteLim, err := NewHandlerLimiter(4)
+	if err != nil {
+		t.Fatalf("NewHandlerLimiter(remote): %v", err)
+	}
+	router, err := NewRouter(RouterConfig{
+		ServiceName: "gateway",
+		APIKey:      testRouterAPIKey,
+		Pool: StaticPoolConfig{
+			ModelAlias:       "mock-chat",
+			UpstreamModel:    "mock",
+			DefaultMaxTokens: 512,
+			MaxOutputTokens:  4096,
+		},
+		RequestTimeout:     180 * time.Millisecond,
+		StreamWriteTimeout: 2 * time.Second,
+		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
+		Limiter:            lim,
+		WorkerClient:       workerStub,
+		StreamClient:       workerStub,
+		RemotePool: &StaticPoolConfig{
+			ModelAlias:       "remote-chat",
+			UpstreamModel:    "upstream-chat-v1",
+			DefaultMaxTokens: 2048,
+			MaxOutputTokens:  4096,
+		},
+		RemoteRequestTimeout: 700 * time.Millisecond,
+		RemoteClient:         remoteStub,
+		RemoteLimiter:        remoteLim,
+		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	gwSrv := httptest.NewServer(router)
+	defer gwSrv.Close()
+
+	sendSlowBody := func(t *testing.T, payload string, delay time.Duration) (int, string) {
+		t.Helper()
+		pr, pw := io.Pipe()
+		go func() {
+			half := len(payload) / 2
+			_, _ = pw.Write([]byte(payload[:half]))
+			time.Sleep(delay)
+			_, _ = pw.Write([]byte(payload[half:]))
+			_ = pw.Close()
+		}()
+		req, err := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", pr)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := gwSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(raw)
+	}
+
+	t.Run("慢体耗时 260ms 超过本地池 180ms 预算 -> 选池后立即 504 且不调 Worker", func(t *testing.T) {
+		workerCalls.Store(0)
+		code, body := sendSlowBody(t, `{"model":"mock-chat","messages":[{"role":"user","content":"slow-local"}]}`, 260*time.Millisecond)
+		if code != http.StatusGatewayTimeout || !strings.Contains(body, `"code":"request_timeout"`) {
+			t.Fatalf("resp = (%d, %s), want 504 request_timeout", code, body)
+		}
+		if workerCalls.Load() != 0 {
+			t.Fatalf("workerCalls = %d, want 0 after local pool budget already exhausted", workerCalls.Load())
+		}
+	})
+
+	t.Run("慢体耗时 260ms 在远程池 700ms 预算内 -> 200 成功且扣除读体耗时", func(t *testing.T) {
+		observedRemaining.Store(0)
+		code, body := sendSlowBody(t, `{"model":"remote-chat","messages":[{"role":"user","content":"slow-remote"}]}`, 260*time.Millisecond)
+		if code != http.StatusOK {
+			t.Fatalf("resp = (%d, %s), want 200", code, body)
+		}
+		rem := time.Duration(observedRemaining.Load())
+		if rem <= 0 || rem > 520*time.Millisecond {
+			t.Fatalf("remote remaining deadline = %v, want within (0, 520ms] after ~260ms body read", rem)
+		}
+	})
+
+	t.Run("永久停滞慢体超过 maxBodyTimeout=700ms -> 504 且释放入口名额", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		go func() {
+			_, _ = pw.Write([]byte(`{"model":"remote-chat","messages":`))
+		}()
+		req, err := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", pr)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := gwSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusGatewayTimeout || !strings.Contains(string(raw), `"code":"request_timeout"`) {
+			t.Fatalf("stalled body resp = (%d, %s), want 504 request_timeout", resp.StatusCode, string(raw))
+		}
+	})
+
+	if lim.Active() != 0 || remoteLim.Active() != 0 {
+		t.Fatalf("limiters not zero: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+	}
+}
+
+type stubRemotePoolClient struct {
+	generateFn func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	streamFn   func(ctx context.Context, req *inferencev1.GenerateRequest, includeUsage bool) (GenerateChunkStream, error)
+}
+
+func (s *stubRemotePoolClient) Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+	return s.generateFn(ctx, req)
+}
+
+func (s *stubRemotePoolClient) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest, includeUsage bool) (GenerateChunkStream, error) {
+	return s.streamFn(ctx, req, includeUsage)
+}
+
+func TestGatewayRemoteSSETruncatedDoneEmitsSSEErrorNotDone(t *testing.T) {
+	// P1-03 端到端回归：远程上游在 finish_reason 后输出未以空行结束的 data: [DONE] 即 EOF，
+	// Gateway 首帧已提交后必须发出 SSE error 且绝不补发 [DONE]，同时释放两层名额。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		_, _ = w.Write([]byte(
+			`data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: [DONE]`,
+		))
+	}))
+	defer srv.Close()
+
+	rc, err := backend.NewOpenAICompatClient(srv.URL+"/v1", "synthetic-remote-key")
+	if err != nil {
+		t.Fatalf("NewOpenAICompatClient: %v", err)
+	}
+	defer rc.Close()
+
+	workerStub := &stubStreamWorkerClient{}
+	router, lim, remoteLim := newDualPoolRouterForTest(
+		t, 4, 2, workerStub, workerStub, gatewayRemoteClientAdapter{OpenAICompatClient: rc},
+	)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"remote-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+	))
+	req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+	w := newDeadlineRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after first delta committed", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "[DONE]") {
+		t.Fatalf("must not emit [DONE] on unterminated upstream [DONE]: %s", w.Body.String())
+	}
+	events := parseSSEDataEvents(t, w.Body.String())
+	if len(events) != 2 || !strings.Contains(events[1], `"code":"upstream_protocol_error"`) {
+		t.Fatalf("events = %v, want [delta, upstream_protocol_error]", events)
+	}
+	if lim.Active() != 0 || remoteLim.Active() != 0 {
+		t.Fatalf("limiters not zero: entry=%d remote=%d", lim.Active(), remoteLim.Active())
+	}
+}
