@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -778,4 +779,377 @@ func TestStreamFlushErrorPropagatesThroughGinWrapper(t *testing.T) {
 			}
 		})
 	}
+}
+
+// controllableClock 为单测提供线程安全的可控时间源，零 Sleep 确定性触发截止时间边界。
+type controllableClock struct {
+	mu  sync.Mutex
+	cur time.Time
+}
+
+func newControllableClock(start time.Time) *controllableClock {
+	return &controllableClock{cur: start}
+}
+
+func (c *controllableClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+func (c *controllableClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.cur = c.cur.Add(d)
+	c.mu.Unlock()
+}
+
+// hookableResponseWriter 允许在指定次数的 Write 完成后执行钩子（例如推进假时钟），
+// 精确复现 finish_reason 或 usage 刚写出后、下一终态事件写入前总预算耗尽的边界。
+type hookableResponseWriter struct {
+	header      http.Header
+	code        int
+	buf         bytes.Buffer
+	writeCount  int
+	afterWrite  func(writeNum int)
+	writeErrAt  int
+	writeErr    error
+	deadlineErr error
+}
+
+func (w *hookableResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *hookableResponseWriter) WriteHeader(code int) {
+	if w.code == 0 {
+		w.code = code
+	}
+}
+
+func (w *hookableResponseWriter) Write(p []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	w.writeCount++
+	if w.writeErrAt > 0 && w.writeCount == w.writeErrAt {
+		return 0, w.writeErr
+	}
+	n, err := w.buf.Write(p)
+	if w.afterWrite != nil {
+		w.afterWrite(w.writeCount)
+	}
+	return n, err
+}
+
+func (w *hookableResponseWriter) SetWriteDeadline(time.Time) error {
+	return w.deadlineErr
+}
+
+func (w *hookableResponseWriter) FlushError() error {
+	return nil
+}
+
+func TestStreamPreWriteDeadlineExhaustionErrorBoundaries(t *testing.T) {
+	// 确定性可控时钟回归测试（零 Sleep），逐项覆盖 5 类写入前预算耗尽场景及 2 类对照场景：
+	//   1. 首次 Recv 返回合法 delta，但首次写入前总预算耗尽 -> 504 JSON（绝不能返回空 200）；
+	//   2. 已提交 delta 后，下一次 Recv 返回 delta 但写入前预算耗尽 -> 有界 SSE request_timeout error，无 DONE；
+	//   3. 已提交 delta 且收到 final + EOF，准备写 finish_reason 前预算耗尽 -> SSE request_timeout error，无 finish_reason、无 DONE；
+	//   4. finish_reason（或 usage）已写出，后续终态事件写入前预算耗尽 -> SSE request_timeout error，无 DONE；
+	//   5. 零 delta 仅 final + EOF 的流在首次终态写入前超时 -> 504 JSON（绝不能返回空 200）；
+	//   6. 客户端在写入前主动取消 reqCtx -> 静默取消，不写 504 JSON 或 SSE error；
+	//   7. 真实下游 Write 失败 -> 不向损坏连接二次写 SSE error。
+	delta1 := &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("d1")}}}
+	delta2 := &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("d2")}}}
+	finalWithUsage := &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{
+		FinishReason: "stop",
+		Usage:        &inferencev1.Usage{PromptTokens: proto.Int64(10), CompletionTokens: proto.Int64(3), TotalTokens: proto.Int64(13)},
+	}}}
+
+	buildRouter := func(t *testing.T, clock *controllableClock, client *stubStreamWorkerClient) (http.Handler, *HandlerLimiter) {
+		t.Helper()
+		lim, err := NewHandlerLimiter(2)
+		if err != nil {
+			t.Fatalf("NewHandlerLimiter: %v", err)
+		}
+		r, err := NewRouter(RouterConfig{
+			ServiceName:        "gateway",
+			APIKey:             testRouterAPIKey,
+			Pool:               testPoolConfig(),
+			RequestTimeout:     10 * time.Second,
+			StreamWriteTimeout: 2 * time.Second,
+			MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
+			Limiter:            lim,
+			WorkerClient:       client,
+			StreamClient:       client,
+			Now:                clock.Now,
+			Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		return r, lim
+	}
+
+	t.Run("1. 首次 Recv 成功但首次写入前总预算耗尽 -> 返回 504 JSON 而非空 200", func(t *testing.T) {
+		clock := newControllableClock(time.Now())
+		var capturedRPCCtx context.Context
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				capturedRPCCtx = ctx
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: delta1, hook: func(context.Context) { clock.Advance(11 * time.Second) }},
+					},
+				}, nil
+			},
+		}
+		r, lim := buildRouter(t, clock, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{}
+		r.ServeHTTP(rw, req)
+
+		if rw.code != http.StatusGatewayTimeout {
+			t.Fatalf("status = %d, want 504 (body=%q)", rw.code, rw.buf.String())
+		}
+		if ct := rw.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("Content-Type = %q, want application/json", ct)
+		}
+		var env ErrorResponse
+		if err := json.Unmarshal(rw.buf.Bytes(), &env); err != nil || env.Error.Code != "request_timeout" {
+			t.Fatalf("error envelope = (%+v, %v), body=%q", env, err, rw.buf.String())
+		}
+		if capturedRPCCtx == nil || !errors.Is(capturedRPCCtx.Err(), context.Canceled) {
+			t.Fatalf("rpcCtx err = %v, want Canceled", capturedRPCCtx.Err())
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("2. 已提交 delta 后下一 delta 写入前预算耗尽 -> 发送 SSE request_timeout 且无 DONE", func(t *testing.T) {
+		clock := newControllableClock(time.Now())
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: delta1},
+						{chunk: delta2, hook: func(context.Context) { clock.Advance(11 * time.Second) }},
+					},
+				}, nil
+			},
+		}
+		r, lim := buildRouter(t, clock, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{}
+		r.ServeHTTP(rw, req)
+
+		if rw.code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rw.code)
+		}
+		raw := rw.buf.String()
+		if strings.Contains(raw, "[DONE]") {
+			t.Fatalf("must not emit [DONE]: %s", raw)
+		}
+		events := parseSSEDataEvents(t, raw)
+		if len(events) != 2 {
+			t.Fatalf("len(events) = %d, want 2 (delta1 + timeout error); events=%v", len(events), events)
+		}
+		var env ErrorResponse
+		if err := json.Unmarshal([]byte(events[1]), &env); err != nil || env.Error.Code != "request_timeout" {
+			t.Fatalf("SSE error = (%+v, %v), raw=%s", env, err, events[1])
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("3. 收到 final 与 EOF 后准备写 finish_reason 前预算耗尽 -> 发送 SSE request_timeout 且无 finish_reason/DONE", func(t *testing.T) {
+		clock := newControllableClock(time.Now())
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: delta1},
+						{chunk: finalWithUsage},
+						{err: io.EOF, hook: func(context.Context) { clock.Advance(11 * time.Second) }},
+					},
+				}, nil
+			},
+		}
+		r, lim := buildRouter(t, clock, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{}
+		r.ServeHTTP(rw, req)
+
+		raw := rw.buf.String()
+		if strings.Contains(raw, "[DONE]") || strings.Contains(raw, `"finish_reason":"stop"`) {
+			t.Fatalf("must not emit finish_reason or [DONE]: %s", raw)
+		}
+		events := parseSSEDataEvents(t, raw)
+		if len(events) != 2 {
+			t.Fatalf("len(events) = %d, want 2; events=%v", len(events), events)
+		}
+		var env ErrorResponse
+		if err := json.Unmarshal([]byte(events[1]), &env); err != nil || env.Error.Code != "request_timeout" {
+			t.Fatalf("SSE error = (%+v, %v), raw=%s", env, err, events[1])
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("4. finish_reason 写出后写 usage 前以及 usage 写出后写 DONE 前预算耗尽 -> 发送 SSE request_timeout 无 DONE", func(t *testing.T) {
+		for _, sub := range []struct {
+			name            string
+			expireAfterCall int
+			wantEvents      int
+		}{
+			{name: "finish_reason 后、usage 前超时", expireAfterCall: 2, wantEvents: 3}, // delta1 + finish + error
+			{name: "usage 后、DONE 前超时", expireAfterCall: 3, wantEvents: 4},          // delta1 + finish + usage + error
+		} {
+			t.Run(sub.name, func(t *testing.T) {
+				clock := newControllableClock(time.Now())
+				client := &stubStreamWorkerClient{
+					streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+						return &scriptedChunkStream{
+							ctx:   ctx,
+							steps: []streamStep{{chunk: delta1}, {chunk: finalWithUsage}, {err: io.EOF}},
+						}, nil
+					},
+				}
+				r, lim := buildRouter(t, clock, client)
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+					`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
+				))
+				req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+				rw := &hookableResponseWriter{
+					afterWrite: func(n int) {
+						if n == sub.expireAfterCall {
+							clock.Advance(11 * time.Second)
+						}
+					},
+				}
+				r.ServeHTTP(rw, req)
+
+				raw := rw.buf.String()
+				if strings.Contains(raw, "[DONE]") {
+					t.Fatalf("must not emit [DONE]: %s", raw)
+				}
+				events := parseSSEDataEvents(t, raw)
+				if len(events) != sub.wantEvents {
+					t.Fatalf("len(events) = %d, want %d; events=%v", len(events), sub.wantEvents, events)
+				}
+				var env ErrorResponse
+				if err := json.Unmarshal([]byte(events[len(events)-1]), &env); err != nil || env.Error.Code != "request_timeout" {
+					t.Fatalf("last SSE event = (%+v, %v), raw=%s", env, err, events[len(events)-1])
+				}
+				if lim.Active() != 0 {
+					t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+				}
+			})
+		}
+	})
+
+	t.Run("5. 零 delta 仅 final+EOF 流在首次终态写入前预算耗尽 -> 504 JSON 而非空 200", func(t *testing.T) {
+		clock := newControllableClock(time.Now())
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: finalWithUsage},
+						{err: io.EOF, hook: func(context.Context) { clock.Advance(11 * time.Second) }},
+					},
+				}, nil
+			},
+		}
+		r, lim := buildRouter(t, clock, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{}
+		r.ServeHTTP(rw, req)
+
+		if rw.code != http.StatusGatewayTimeout {
+			t.Fatalf("status = %d, want 504 (body=%q)", rw.code, rw.buf.String())
+		}
+		var env ErrorResponse
+		if err := json.Unmarshal(rw.buf.Bytes(), &env); err != nil || env.Error.Code != "request_timeout" {
+			t.Fatalf("error envelope = (%+v, %v), body=%q", env, err, rw.buf.String())
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("6. 客户端在写入前主动取消 reqCtx -> 静默取消不写 504 或 SSE error", func(t *testing.T) {
+		clock := newControllableClock(time.Now())
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: delta1, hook: func(context.Context) { cancelReq() }},
+					},
+				}, nil
+			},
+		}
+		r, lim := buildRouter(t, clock, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		)).WithContext(reqCtx)
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{}
+		r.ServeHTTP(rw, req)
+
+		if rw.writeCount != 0 {
+			t.Fatalf("canceled client before write should not receive body writes, got %d writes (%q)", rw.writeCount, rw.buf.String())
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("7. 真实下游 Write 失败后不再向损坏连接补写 SSE error", func(t *testing.T) {
+		clock := newControllableClock(time.Now())
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx:   ctx,
+					steps: []streamStep{{chunk: delta1}, {chunk: delta2}, {chunk: finalWithUsage}, {err: io.EOF}},
+				}, nil
+			},
+		}
+		r, lim := buildRouter(t, clock, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{writeErrAt: 2, writeErr: errors.New("connection reset by peer")}
+		r.ServeHTTP(rw, req)
+
+		if rw.writeCount != 2 {
+			t.Fatalf("writeCount = %d, want 2 (must not write error frame onto broken writer)", rw.writeCount)
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
 }

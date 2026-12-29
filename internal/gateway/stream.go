@@ -30,7 +30,16 @@ const (
 	sseErrorWriteGrace = 500 * time.Millisecond
 )
 
-var sseDoneFrame = []byte("data: [DONE]\n\n")
+var (
+	sseDoneFrame = []byte("data: [DONE]\n\n")
+
+	// errStreamBudgetExhausted 标识在真正执行底层套接字写入之前，请求端到端总截止时间已耗尽。
+	// 它与真实下游 Write/Flush 失败严格区分：
+	//   - 预算耗尽不意味着底层连接已损坏：未提交首帧时必须返回 504 JSON，
+	//     已提交且下游仍可写时应通过有界短宽限写出 SSE request_timeout error（绝不发 [DONE]）；
+	//   - 真实 Write/Flush 失败则标记 writeFailed=true，不再向已损坏连接写错误帧。
+	errStreamBudgetExhausted = errors.New("stream request deadline exceeded before write")
+)
 
 // GenerateChunkStream 抽象单次 Worker GenerateStream 服务端流的顺序读取句柄。
 // 与具体 grpc.ServerStreamingClient 解耦，使单元测试可构造任意协议异常帧序列；
@@ -107,10 +116,12 @@ const (
 //     底层 net.Conn 施加写截止时间（同时服从请求总截止时间），使阻塞写有界失败并立即取消上游 RPC。
 type sseStreamWriter struct {
 	c                 *gin.Context
+	reqCtx            context.Context
 	rc                *http.ResponseController
 	reqID             string
 	writeTimeout      time.Duration
 	effectiveDeadline time.Time
+	nowFn             func() time.Time
 	logger            *slog.Logger
 	committed         bool
 	writeDeadlineSet  bool
@@ -119,30 +130,41 @@ type sseStreamWriter struct {
 
 func newSSEStreamWriter(
 	c *gin.Context,
+	reqCtx context.Context,
 	reqID string,
 	writeTimeout time.Duration,
 	effectiveDeadline time.Time,
+	nowFn func() time.Time,
 	logger *slog.Logger,
 ) *sseStreamWriter {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &sseStreamWriter{
 		c:                 c,
+		reqCtx:            reqCtx,
 		rc:                http.NewResponseController(c.Writer),
 		reqID:             reqID,
 		writeTimeout:      writeTimeout,
 		effectiveDeadline: effectiveDeadline,
+		nowFn:             nowFn,
 		logger:            logger,
 	}
 }
 
 func (w *sseStreamWriter) writeFrame(frame []byte) error {
-	now := time.Now()
+	if w.reqCtx != nil && errors.Is(w.reqCtx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	now := w.nowFn()
+	if !now.Before(w.effectiveDeadline) {
+		// 仅预算耗尽、尚未触发底层写错误，绝不置 writeFailed=true，
+		// 交由调用方按首帧前后语义返回 504 JSON 或有界 SSE request_timeout error。
+		return errStreamBudgetExhausted
+	}
 	writeDeadline := now.Add(w.writeTimeout)
 	if w.effectiveDeadline.Before(writeDeadline) {
 		writeDeadline = w.effectiveDeadline
-	}
-	if !now.Before(writeDeadline) {
-		w.writeFailed = true
-		return context.DeadlineExceeded
 	}
 
 	return w.writeFrameWithDeadline(frame, writeDeadline)
@@ -289,8 +311,8 @@ func serveStreamCompletion(
 	}
 
 	completionID := "chatcmpl-" + reqID
-	created := time.Now().Unix()
-	writer := newSSEStreamWriter(c, reqID, cfg.StreamWriteTimeout, effectiveDeadline, cfg.Logger)
+	created := cfg.Now().Unix()
+	writer := newSSEStreamWriter(c, reqCtx, reqID, cfg.StreamWriteTimeout, effectiveDeadline, cfg.Now, cfg.Logger)
 	defer writer.clearWriteDeadlineOnCleanExit()
 
 	state := streamStateInit
@@ -334,6 +356,33 @@ func serveStreamCompletion(
 		}
 	}
 
+	// handleWriteError 统一区分三类写路径失败：
+	//  1. 写入前总预算耗尽（errStreamBudgetExhausted）-> 走 failStream 返回 504 JSON 或有界 SSE timeout error；
+	//  2. HTTP 客户端主动取消（reqCtx Canceled）-> 立即取消 RPC 并静默记录取消，不向已断开客户端写错误；
+	//  3. 真实下游 Write/Flush 失败（writer.writeFailed==true）-> 立即取消 RPC 并记录失败，不再向损坏连接写错误帧。
+	handleWriteError := func(wErr error, stage string) {
+		if errors.Is(wErr, errStreamBudgetExhausted) {
+			failStream(*newRequestTimeoutError("inference request timed out"), stage+"_budget_exhausted", "DeadlineExceeded")
+			return
+		}
+		cancelRPC()
+		if errors.Is(wErr, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
+			cfg.Logger.Info("gateway stream cancelled before/during write",
+				"request_id", reqID,
+				"stage", stage,
+				"committed", writer.committed,
+				"outcome", "cancelled",
+			)
+			return
+		}
+		cfg.Logger.Warn("gateway sse downstream write failed",
+			"request_id", reqID,
+			"stage", stage,
+			"outcome", "failed",
+			"err", wErr,
+		)
+	}
+
 	for {
 		chunk, recvErr := stream.Recv()
 		if recvErr != nil {
@@ -361,32 +410,17 @@ func serveStreamCompletion(
 					return
 				}
 				if wErr := writer.writeFrame(finishFrame); wErr != nil {
-					cancelRPC()
-					cfg.Logger.Warn("gateway failed to write final sse event",
-						"request_id", reqID,
-						"outcome", "failed",
-						"err", wErr,
-					)
+					handleWriteError(wErr, "final")
 					return
 				}
 				if usageFrame != nil {
 					if wErr := writer.writeFrame(usageFrame); wErr != nil {
-						cancelRPC()
-						cfg.Logger.Warn("gateway failed to write usage sse event",
-							"request_id", reqID,
-							"outcome", "failed",
-							"err", wErr,
-						)
+						handleWriteError(wErr, "usage")
 						return
 					}
 				}
 				if wErr := writer.writeFrame(sseDoneFrame); wErr != nil {
-					cancelRPC()
-					cfg.Logger.Warn("gateway failed to write sse done event",
-						"request_id", reqID,
-						"outcome", "failed",
-						"err", wErr,
-					)
+					handleWriteError(wErr, "done")
 					return
 				}
 				return
@@ -432,12 +466,7 @@ func serveStreamCompletion(
 				return
 			}
 			if wErr := writer.writeFrame(frame); wErr != nil {
-				cancelRPC()
-				cfg.Logger.Warn("gateway sse downstream write failed",
-					"request_id", reqID,
-					"outcome", "failed",
-					"err", wErr,
-				)
+				handleWriteError(wErr, "delta")
 				return
 			}
 			state = streamStateStreaming

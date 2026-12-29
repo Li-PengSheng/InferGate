@@ -53,7 +53,9 @@ type RouterConfig struct {
 	WorkerClient       UnaryWorkerClient
 	// StreamClient 可选；未单独注入时若 WorkerClient 同时实现了 StreamWorkerClient 则自动复用。
 	StreamClient StreamWorkerClient
-	Logger       *slog.Logger
+	// Now 可选时钟注入（默认 time.Now），供单元测试以可控时钟确定性验证截止时间边界。
+	Now    func() time.Time
+	Logger *slog.Logger
 }
 
 var fallbackReqSeq atomic.Uint64
@@ -102,6 +104,9 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	if cfg.MaxSSEEventBytes <= 0 {
 		cfg.MaxSSEEventBytes = DefaultMaxSSEEventBytes
 	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -121,7 +126,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		return nil, fmt.Errorf("gateway: disable trusted proxies: %w", err)
 	}
 
-	engine.Use(requestIDAndEntryDeadlineMiddleware(cfg.RequestTimeout))
+	engine.Use(requestIDAndEntryDeadlineMiddleware(cfg.RequestTimeout, cfg.Now))
 	engine.Use(safeRecoveryMiddleware(cfg.Logger))
 
 	engine.NoRoute(func(c *gin.Context) {
@@ -165,11 +170,11 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 //
 // 绝不信任客户端发来的 X-Request-ID，防止日志伪造或跨请求碰撞；
 // 同时把响应头提前写入，确保后续 400/401/404/413/429/5xx 均携带一致的 X-Request-ID。
-func requestIDAndEntryDeadlineMiddleware(requestTimeout time.Duration) gin.HandlerFunc {
+func requestIDAndEntryDeadlineMiddleware(requestTimeout time.Duration, nowFn func() time.Time) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		reqID := newRequestID()
 		c.Set(ctxKeyRequestID, reqID)
-		c.Set(ctxKeyEntryDeadline, time.Now().Add(requestTimeout))
+		c.Set(ctxKeyEntryDeadline, nowFn().Add(requestTimeout))
 		c.Writer.Header().Set(HeaderRequestID, reqID)
 		c.Next()
 	}
@@ -265,7 +270,7 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 		// 计算端到端有效截止时间：取入口锚定时间（entryDeadline）与调用方 reqCtx 已有截止时间中较早者。
 		// 该截止时间同时约束后续的“请求体读取阶段”和“Worker gRPC 调用阶段”，
 		// 避免慢速请求体在进入 RPC 之前绕过总超时预算长期占用入口 Handler 名额。
-		effectiveDeadline := entryDeadlineFromContext(c, cfg.RequestTimeout)
+		effectiveDeadline := entryDeadlineFromContext(c, cfg.RequestTimeout, cfg.Now)
 		if ctxDeadline, ok := reqCtx.Deadline(); ok && ctxDeadline.Before(effectiveDeadline) {
 			effectiveDeadline = ctxDeadline
 		}
@@ -282,7 +287,7 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
 		}
-		if !time.Now().Before(effectiveDeadline) {
+		if !cfg.Now().Before(effectiveDeadline) {
 			closeHTTP1ConnIfUnreadBody(c)
 			writeAPIError(c, *newRequestTimeoutError("inference request timed out"))
 			return
@@ -471,13 +476,13 @@ func requestIDFromContext(c *gin.Context) string {
 	return ""
 }
 
-func entryDeadlineFromContext(c *gin.Context, fallback time.Duration) time.Time {
+func entryDeadlineFromContext(c *gin.Context, fallback time.Duration, nowFn func() time.Time) time.Time {
 	if v, ok := c.Get(ctxKeyEntryDeadline); ok {
 		if t, ok := v.(time.Time); ok {
 			return t
 		}
 	}
-	return time.Now().Add(fallback)
+	return nowFn().Add(fallback)
 }
 
 func newRequestID() string {
