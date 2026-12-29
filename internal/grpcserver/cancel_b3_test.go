@@ -441,64 +441,65 @@ func TestB3WorkerRepeatedCancelAndCapacityRecovery(t *testing.T) {
 
 	shouldWait.Store(true)
 	for i := 0; i < cancelRounds; i++ {
-		ch := make(chan struct{})
-		mu.Lock()
-		enteredCh = ch
-		mu.Unlock()
+		func() {
+			ch := make(chan struct{})
+			mu.Lock()
+			enteredCh = ch
+			mu.Unlock()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
 
-		switch i % 3 {
-		case 0: // Unary 取消
-			go func() {
-				_, err := env.client.Generate(ctx, validGenerateRequest("cancel-u"))
-				done <- err
-			}()
-			<-ch
-			cancel()
-		case 1: // Stream 首帧前取消
-			emitFirst.Store(false)
-			go func() {
-				st, err := env.client.GenerateStream(ctx, validGenerateRequest("cancel-s-pre"))
-				if err != nil {
+			switch i % 3 {
+			case 0: // Unary 取消
+				go func() {
+					_, err := env.client.Generate(ctx, validGenerateRequest("cancel-u"))
 					done <- err
-					return
+				}()
+				<-ch
+				cancel()
+			case 1: // Stream 首帧前取消
+				emitFirst.Store(false)
+				go func() {
+					st, err := env.client.GenerateStream(ctx, validGenerateRequest("cancel-s-pre"))
+					if err != nil {
+						done <- err
+						return
+					}
+					_, rErr := st.Recv()
+					done <- rErr
+				}()
+				<-ch
+				cancel()
+			default: // Stream 首帧后取消
+				emitFirst.Store(true)
+				st, err := env.client.GenerateStream(ctx, validGenerateRequest("cancel-s-post"))
+				if err != nil {
+					t.Fatalf("round %d: GenerateStream: %v", i, err)
 				}
-				_, rErr := st.Recv()
-				done <- rErr
-			}()
-			<-ch
-			cancel()
-		case 2: // Stream 首帧后取消
-			emitFirst.Store(true)
-			st, err := env.client.GenerateStream(ctx, validGenerateRequest("cancel-s-post"))
-			if err != nil {
+				if _, rErr := st.Recv(); rErr != nil {
+					t.Fatalf("round %d: first Recv: %v", i, rErr)
+				}
+				<-ch
+				go func() {
+					_, rErr := st.Recv()
+					done <- rErr
+				}()
 				cancel()
-				t.Fatalf("round %d: GenerateStream: %v", i, err)
 			}
-			if _, rErr := st.Recv(); rErr != nil {
-				cancel()
-				t.Fatalf("round %d: first Recv: %v", i, rErr)
-			}
-			<-ch
-			go func() {
-				_, rErr := st.Recv()
-				done <- rErr
-			}()
-			cancel()
-		}
 
-		select {
-		case err := <-done:
-			if status.Code(err) != codes.Canceled {
-				t.Fatalf("round %d: code = %v (err=%v), want Canceled", i, status.Code(err), err)
+			select {
+			case err := <-done:
+				if status.Code(err) != codes.Canceled {
+					t.Fatalf("round %d: code = %v (err=%v), want Canceled", i, status.Code(err), err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("round %d: canceled RPC did not return", i)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("round %d: canceled RPC did not return", i)
-		}
 
-		waitWorkerStatusZero(t, env)
+			waitWorkerStatusZero(t, env)
+		}()
 	}
 
 	// 恢复正常请求：Unary 与 Stream 均必须成功且最终 active_requests == 0。
