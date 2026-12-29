@@ -788,7 +788,9 @@ func TestOllamaExecutorNumThreadOptionAndJSONPresence(t *testing.T) {
 
 	runCheck := func(t *testing.T, numThread int, wantPresent bool) {
 		t.Helper()
-		var lastOptions map[string]any
+		// 使用缓冲 channel 在 httptest 服务端协程与测试主协程间显式传递每次请求观测到的 options，
+		// 避免隐式依赖串行执行消除潜在共享变量读写歧义。
+		optionsCh := make(chan map[string]any, 2)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var raw map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
@@ -797,7 +799,7 @@ func TestOllamaExecutorNumThreadOptionAndJSONPresence(t *testing.T) {
 				return
 			}
 			opts, _ := raw["options"].(map[string]any)
-			lastOptions = opts
+			optionsCh <- opts
 			isStream, _ := raw["stream"].(bool)
 			if !isStream {
 				w.Header().Set("Content-Type", "application/json")
@@ -821,13 +823,19 @@ func TestOllamaExecutorNumThreadOptionAndJSONPresence(t *testing.T) {
 
 		assertOpts := func(mode string) {
 			t.Helper()
-			if gotPredict, ok := lastOptions["num_predict"].(float64); !ok || int32(gotPredict) != 128 {
-				t.Fatalf("%s options.num_predict = %v, want 128 (options=%v)", mode, lastOptions["num_predict"], lastOptions)
+			var gotOptions map[string]any
+			select {
+			case gotOptions = <-optionsCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s timed out waiting for captured options", mode)
 			}
-			val, exists := lastOptions["num_thread"]
+			if gotPredict, ok := gotOptions["num_predict"].(float64); !ok || int32(gotPredict) != 128 {
+				t.Fatalf("%s options.num_predict = %v, want 128 (options=%v)", mode, gotOptions["num_predict"], gotOptions)
+			}
+			val, exists := gotOptions["num_thread"]
 			if wantPresent {
 				if !exists {
-					t.Fatalf("%s options missing num_thread (options=%v)", mode, lastOptions)
+					t.Fatalf("%s options missing num_thread (options=%v)", mode, gotOptions)
 				}
 				if gotThread, ok := val.(float64); !ok || int(gotThread) != numThread {
 					t.Fatalf("%s options.num_thread = %v, want %d", mode, val, numThread)
@@ -847,7 +855,6 @@ func TestOllamaExecutorNumThreadOptionAndJSONPresence(t *testing.T) {
 		}
 		assertOpts("unary")
 
-		lastOptions = nil
 		if err := exec.GenerateStream(context.Background(), req, func(*inferencev1.GenerateChunk) error { return nil }); err != nil {
 			t.Fatalf("GenerateStream: %v", err)
 		}
