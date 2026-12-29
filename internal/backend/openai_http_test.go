@@ -436,3 +436,378 @@ func TestOpenAICompatClientGenerateStreamSSEToolChunksUsageAndErrors(t *testing.
 		}
 	})
 }
+
+func TestOpenAICompatStrictSSEBoundariesIndexesAndMIME(t *testing.T) {
+	t.Run("P1-03 未由空行结束的 SSE 事件与 EOF 边界绝不伪造成功", func(t *testing.T) {
+		badEOFStreams := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "finish_reason 后 data:[DONE] 无尾空行直接 EOF",
+				body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]",
+			},
+			{
+				name: "finish_reason 后 data:[DONE] 仅单换行无空行即 EOF",
+				body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+			},
+			{
+				name: "不完整 data 事件后直接 EOF",
+				body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0",
+			},
+			{
+				name: "event:error 在 EOF 分支无空行不得绕过错误判定",
+				body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\nevent: error\ndata: [DONE]",
+			},
+		}
+
+		for _, tc := range badEOFStreams {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+				if err != nil {
+					t.Fatalf("NewOpenAICompatClient: %v", err)
+				}
+				defer client.Close()
+
+				st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+					Model:     "m",
+					MaxTokens: 32,
+					Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+				}, false)
+				if err != nil {
+					t.Fatalf("GenerateStream: %v", err)
+				}
+				defer st.Close()
+
+				var gotErr error
+				for {
+					ch, err := st.Recv()
+					if err != nil {
+						gotErr = err
+						break
+					}
+					if _, isFinal := ch.Payload.(*inferencev1.GenerateChunk_Final); isFinal {
+						t.Fatal("must not emit FinalChunk when SSE event lacked terminating blank line")
+					}
+				}
+				var ue *UpstreamError
+				if !errors.As(gotErr, &ue) || ue.Kind != UpstreamErrProtocol {
+					t.Fatalf("gotErr = %v, want *UpstreamError(Protocol)", gotErr)
+				}
+			})
+		}
+
+		t.Run("正常 CRLF 分隔的 SSE 流与 [DONE] 成功完成", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				_, _ = w.Write([]byte(
+					"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"crlf\"},\"finish_reason\":null}]}\r\n\r\n" +
+						"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n" +
+						"data: [DONE]\r\n\r\n",
+				))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, false)
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			defer st.Close()
+
+			var sawFinal bool
+			for {
+				ch, err := st.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("Recv: %v", err)
+				}
+				if _, ok := ch.Payload.(*inferencev1.GenerateChunk_Final); ok {
+					sawFinal = true
+				}
+			}
+			if !sawFinal {
+				t.Fatal("expected FinalChunk for valid CRLF stream")
+			}
+		})
+	})
+
+	t.Run("P1-04 ToolCallDelta 禁止盲猜缺失 index 并支持多工具交错与空参数兼容", func(t *testing.T) {
+		t.Run("两个工具调用交错分片与仅剩 index=1 参数分片精确归位", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(
+					`data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"f0","arguments":""}},{"index":1,"id":"c1","type":"function","function":{"name":"f1","arguments":""}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"b\":"}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":""}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, false)
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			defer st.Close()
+
+			argsByIdx := map[int32]string{}
+			for {
+				ch, err := st.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("Recv: %v", err)
+				}
+				if d, ok := ch.Payload.(*inferencev1.GenerateChunk_Delta); ok {
+					for _, tc := range d.Delta.ToolCalls {
+						argsByIdx[tc.Index] += tc.ArgumentsDelta
+					}
+				}
+			}
+			if argsByIdx[0] != `{"a":1}` || argsByIdx[1] != `{"b":2}` {
+				t.Fatalf("argsByIdx = %+v, want 0:{\"a\":1} 1:{\"b\":2}", argsByIdx)
+			}
+		})
+
+		t.Run("缺失 index 或负数 index 必须拒绝而非推断数组下标", func(t *testing.T) {
+			cases := []struct {
+				name string
+				body string
+			}{
+				{
+					name: "缺失 index",
+					body: `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\"x\":1}"}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n",
+				},
+				{
+					name: "负数 index",
+					body: `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":-1,"function":{"arguments":"{}"}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = w.Write([]byte(tc.body))
+					}))
+					defer srv.Close()
+
+					client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+					if err != nil {
+						t.Fatalf("NewOpenAICompatClient: %v", err)
+					}
+					defer client.Close()
+
+					st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+						Model:     "m",
+						MaxTokens: 32,
+						Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+					}, false)
+					if err != nil {
+						t.Fatalf("GenerateStream: %v", err)
+					}
+					defer st.Close()
+
+					_, err = st.Recv()
+					var ue *UpstreamError
+					if !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+						t.Fatalf("Recv err = %v, want *UpstreamError(Protocol)", err)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("P1-05 单候选 choice.index 非零拒绝与流式跨候选混合拒绝", func(t *testing.T) {
+		t.Run("Unary 显式非零 choice.index 被拒绝", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"index":1,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			_, err = client.Generate(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			})
+			var ue *UpstreamError
+			if !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+				t.Fatalf("Generate err = %v, want *UpstreamError(Protocol)", err)
+			}
+		})
+
+		t.Run("Streaming 混入 index=1 候选被拒绝", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(
+					`data: {"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}` + "\n\n" +
+						`data: {"choices":[{"index":1,"delta":{"content":"b"},"finish_reason":"stop"}]}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, false)
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			defer st.Close()
+
+			if _, err := st.Recv(); err != nil {
+				t.Fatalf("first Recv: %v", err)
+			}
+			_, err = st.Recv()
+			var ue *UpstreamError
+			if !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+				t.Fatalf("second Recv err = %v, want *UpstreamError(Protocol)", err)
+			}
+		})
+	})
+
+	t.Run("P2-01 P2-04 P2-05 MIME精确解析、大量短data行有界防护与非法空choice拒绝", func(t *testing.T) {
+		t.Run("P2-01 非法媒体类型 text/event-stream-evil 建流前拒绝", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream-evil")
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			_, err = client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, false)
+			var ue *UpstreamError
+			if !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+				t.Fatalf("GenerateStream err = %v, want *UpstreamError(Protocol)", err)
+			}
+		})
+
+		t.Run("P2-04 大量极短 data: 空行前置合法 JSON 仍按原始字节上限有界拒绝", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				// 30 条 "data:\n"（180 字节）后紧跟合法 JSON 行（约 70 字节）：
+				// 拼接后的有效载荷仅含 30 个 '\n' + JSON（< 128 字节），若仅按载荷计数会放行并合法解析，
+				// 按原始行字节数计数（250 > 128）则必须立即触发有界拒绝。
+				_, _ = w.Write([]byte(
+					strings.Repeat("data:\n", 30) +
+						`data: {"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key", WithOpenAIMaxEventBytes(128))
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, false)
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			defer st.Close()
+
+			_, err = st.Recv()
+			var ue *UpstreamError
+			if !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+				t.Fatalf("Recv err = %v, want *UpstreamError(Protocol)", err)
+			}
+		})
+
+		t.Run("P2-05 choice 缺失 delta/finish_reason/usage 时拒绝而非静默跳过", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(
+					`data: {"choices":[{"index":0}]}` + "\n\n" +
+						`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			}))
+			defer srv.Close()
+
+			client, err := NewOpenAICompatClient(srv.URL+"/v1", "synthetic-key")
+			if err != nil {
+				t.Fatalf("NewOpenAICompatClient: %v", err)
+			}
+			defer client.Close()
+
+			st, err := client.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+				Model:     "m",
+				MaxTokens: 32,
+				Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+			}, false)
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			defer st.Close()
+
+			_, err = st.Recv()
+			var ue *UpstreamError
+			if !errors.As(err, &ue) || ue.Kind != UpstreamErrProtocol {
+				t.Fatalf("Recv err = %v, want *UpstreamError(Protocol)", err)
+			}
+		})
+	})
+}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"sync"
@@ -163,7 +164,7 @@ type openAIChatResponse struct {
 }
 
 type openAIRespChoice struct {
-	Index        int                  `json:"index"`
+	Index        *int                 `json:"index"`
 	Message      *openAIRespMessage   `json:"message"`
 	FinishReason openAIOptionalString `json:"finish_reason"`
 }
@@ -225,6 +226,10 @@ func (c *OpenAICompatClient) Generate(ctx context.Context, req *inferencev1.Gene
 	}
 
 	choice := parsed.Choices[0]
+	// v1 仅支持单候选（index=0）；允许少数兼容后端省略 index（按默认 0 处理），但显式非零必须拒绝。
+	if choice.Index != nil && *choice.Index != 0 {
+		return nil, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream response returned unsupported non-zero choice index"}
+	}
 	if choice.Message == nil || choice.Message.Role != "assistant" {
 		return nil, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream response missing assistant message"}
 	}
@@ -290,10 +295,12 @@ func (c *OpenAICompatClient) GenerateStream(ctx context.Context, req *inferencev
 		_ = resp.Body.Close()
 		return nil, mapRemoteHTTPStatus(resp.StatusCode)
 	}
-	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" &&
-		!strings.HasPrefix(strings.ToLower(ct), "text/event-stream") {
-		_ = resp.Body.Close()
-		return nil, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream streaming response is not text/event-stream"}
+	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, parseErr := mime.ParseMediaType(ct)
+		if parseErr != nil || mediaType != "text/event-stream" {
+			_ = resp.Body.Close()
+			return nil, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream streaming response is not text/event-stream"}
+		}
 	}
 
 	return &OpenAICompatStream{
@@ -345,7 +352,7 @@ type openAIStreamChunk struct {
 }
 
 type openAIStreamChoice struct {
-	Index        int                  `json:"index"`
+	Index        *int                 `json:"index"`
 	Delta        *openAIStreamDelta   `json:"delta"`
 	FinishReason openAIOptionalString `json:"finish_reason"`
 }
@@ -364,8 +371,8 @@ type openAIStreamToolDelta struct {
 }
 
 type openAIStreamToolFuncDelta struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
+	Name      string               `json:"name"`
+	Arguments openAIOptionalString `json:"arguments"`
 }
 
 // Recv 顺序读取并解析下一个 GenerateChunk，直至返回唯一 FinalChunk 后的 io.EOF 或首个错误。
@@ -448,6 +455,18 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 		}
 
 		choice := chunk.Choices[0]
+		// v1 仅支持单候选（index=0）；允许单候选兼容后端省略 index，但显式非零或流中途切换候选必须拒绝。
+		if choice.Index != nil && *choice.Index != 0 {
+			return fail(&UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse chunk returned unsupported non-zero choice index"})
+		}
+
+		hasFinishReason := choice.FinishReason.IsStr && strings.TrimSpace(choice.FinishReason.Value) != ""
+		// 拒绝缺失 delta、缺失 finish_reason 且无 usage 的空 choice 对象（如 {"choices":[{"index":0}]}），
+		// 避免吞掉异常上游帧。
+		if choice.Delta == nil && !hasFinishReason && usage == nil {
+			return fail(&UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse choice missing delta, finish_reason, and usage"})
+		}
+
 		var deltaChunk *inferencev1.DeltaChunk
 		if choice.Delta != nil {
 			dc, dErr := convertRemoteStreamDelta(choice.Delta)
@@ -461,7 +480,7 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 			return fail(&UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse stream emitted delta after finish_reason"})
 		}
 
-		if choice.FinishReason.IsStr && strings.TrimSpace(choice.FinishReason.Value) != "" {
+		if hasFinishReason {
 			if s.finalSeen {
 				return fail(&UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse stream emitted duplicate finish_reason"})
 			}
@@ -484,44 +503,54 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 	}
 }
 
-// readNextSSEData 按 SSE 规范读取下一个事件边界（空行分隔）内的全部 data: 行。
-// 跳过注释行（":" 开头），按单事件最大字节数限制累积缓冲；遇到非法非 SSE 行立即报错。
+// readNextSSEData 按 WHATWG SSE 规范读取下一个由空行分隔的完整事件，返回拼接后的 data 载荷。
+//
+// 严格事件边界与有界内存保证：
+//   - 仅当遇到明确空行（\n\n 或 \r\n\r\n）时才派发事件；若在已累积 data 或 event:error 后直接遇到 io.EOF，
+//     视为上游截断/未完成事件，立即报错绝不伪造成功（防止无空行结束的 data:[DONE] 或截断事件被放行）；
+//   - 使用单一 bytes.Buffer 累加 data 内容，并按原始行字节总数（含大量极短 "data:\n" 与注释行）施加
+//     maxEventBytes 硬上限，避免大量短 data 行引发切片头内存放大。
 func (s *OpenAICompatStream) readNextSSEData() (payload []byte, eof bool, err error) {
 	var (
-		dataLines  [][]byte
-		totalBytes int
-		eventError bool
+		dataBuf       bytes.Buffer
+		hasData       bool
+		eventRawBytes int
+		eventError    bool
 	)
 
 	for {
-		line, readErr := readBoundedLine(s.reader, s.maxEventBytes)
+		rawLine, readErr := readBoundedLine(s.reader, s.maxEventBytes)
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
-				if len(dataLines) > 0 {
-					return bytes.Join(dataLines, []byte("\n")), false, nil
+				if hasData || eventError {
+					return nil, false, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse stream ended mid-event before terminating blank line"}
 				}
 				return nil, true, nil
 			}
 			return nil, false, readErr
 		}
 
-		line = bytes.TrimSuffix(line, []byte("\n"))
+		line := bytes.TrimSuffix(rawLine, []byte("\n"))
 		line = bytes.TrimSuffix(line, []byte("\r"))
 
 		if len(line) == 0 {
-			if len(dataLines) > 0 {
-				joined := bytes.Join(dataLines, []byte("\n"))
-				if eventError && !hasNonNullErrorField(joined) {
-					return nil, false, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse emitted error event"}
-				}
-				return joined, false, nil
+			if eventError {
+				return nil, false, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse emitted error event"}
 			}
-			eventError = false
+			if hasData {
+				return dataBuf.Bytes(), false, nil
+			}
+			eventRawBytes = 0
 			continue
 		}
 
+		eventRawBytes += len(rawLine)
+		if eventRawBytes > s.maxEventBytes {
+			return nil, false, errUpstreamEventTooLarge
+		}
+
 		if line[0] == ':' {
-			// SSE 注释/心跳行，按规范忽略。
+			// SSE 注释/心跳行，按规范忽略内容但计入当前事件原始字节上限。
 			continue
 		}
 
@@ -537,17 +566,11 @@ func (s *OpenAICompatStream) readNextSSEData() (payload []byte, eof bool, err er
 
 		switch field {
 		case "data":
-			addLen := len(value)
-			if len(dataLines) > 0 {
-				addLen++ // '\n' 分隔符
+			if hasData {
+				dataBuf.WriteByte('\n')
 			}
-			if totalBytes+addLen > s.maxEventBytes {
-				return nil, false, errUpstreamEventTooLarge
-			}
-			cp := make([]byte, len(value))
-			copy(cp, value)
-			dataLines = append(dataLines, cp)
-			totalBytes += addLen
+			dataBuf.Write(value)
+			hasData = true
 		case "event":
 			if strings.EqualFold(strings.TrimSpace(string(value)), "error") {
 				eventError = true
@@ -701,13 +724,11 @@ func convertRemoteStreamDelta(delta *openAIStreamDelta) (*inferencev1.DeltaChunk
 	}
 	if len(delta.ToolCalls) > 0 {
 		out.ToolCalls = make([]*inferencev1.ToolCallDelta, 0, len(delta.ToolCalls))
-		for i, tc := range delta.ToolCalls {
-			idx := int32(i)
-			if tc.Index != nil {
-				if *tc.Index < 0 {
-					return nil, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse returned negative tool_call index"}
-				}
-				idx = *tc.Index
+		for _, tc := range delta.ToolCalls {
+			// 严禁使用本事件内的数组下标代替跨事件的 tool_calls[].index：
+			// 当流式事件仅携带 index=1 的后续分片却缺失 index 时，回退为数组下标 0 会把参数错误拼接到第 0 个工具调用。
+			if tc.Index == nil || *tc.Index < 0 {
+				return nil, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse tool_call delta missing valid non-negative index"}
 			}
 			if tc.Type != "" && tc.Type != "function" {
 				return nil, &UpstreamError{Kind: UpstreamErrProtocol, Message: "upstream sse returned unsupported tool_call type"}
@@ -715,13 +736,15 @@ func convertRemoteStreamDelta(delta *openAIStreamDelta) (*inferencev1.DeltaChunk
 			var fnName, fnArgs string
 			if tc.Function != nil {
 				fnName = tc.Function.Name
-				fnArgs = tc.Function.Arguments
+				if tc.Function.Arguments.IsStr {
+					fnArgs = tc.Function.Arguments.Value
+				}
 			}
 			if tc.ID == "" && tc.Type == "" && fnName == "" && fnArgs == "" {
 				continue
 			}
 			out.ToolCalls = append(out.ToolCalls, &inferencev1.ToolCallDelta{
-				Index:          idx,
+				Index:          *tc.Index,
 				Id:             tc.ID,
 				Type:           tc.Type,
 				FunctionName:   fnName,
@@ -770,14 +793,4 @@ func convertRemoteUsage(u *openAIUsagePayload) (*inferencev1.Usage, error) {
 func hasNonNullJSON(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
-}
-
-func hasNonNullErrorField(payload []byte) bool {
-	var probe struct {
-		Error json.RawMessage `json:"error"`
-	}
-	if err := json.Unmarshal(payload, &probe); err != nil {
-		return false
-	}
-	return hasNonNullJSON(probe.Error)
 }
