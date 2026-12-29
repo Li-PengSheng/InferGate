@@ -1,0 +1,510 @@
+package integration
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/config"
+)
+
+func TestGatewayWorkerOllamaAndRemoteBackendsEndToEnd(t *testing.T) {
+	// 真实双进程 + 受控回环 HTTP 上游端到端验收：
+	//   1. Gateway -> gRPC Worker(backend=ollama) -> Ollama /api/chat Unary 与流式 NDJSON -> SSE；
+	//   2. Ollama 不支持的 tools 字段在准入前即返回 400 且不触达 Ollama；
+	//   3. Gateway -> 远程 OpenAI 兼容 /v1/chat/completions Unary 与流式 SSE（含合成 tool_calls / null / 分片参数 / 独立上游凭据）；
+	//   4. 本地池与远程池并发严格隔离（各自满载互不阻塞）；
+	//   5. 客户端中途断开 Ollama 流式请求后，取消传播直达 Ollama HTTP 且 Worker active_requests 归零；
+	//   6. 真实停止 Worker 进程后，本地池返回 503，远程池 Unary 与 Streaming 仍正常返回 200。
+	const (
+		remoteSecretKey = "synthetic-b2-remote-upstream-key"
+		localAlias      = "local-ollama"
+		localUpstream   = "qwen2.5:3b"
+		remoteAlias     = "remote-chat"
+		remoteUpstream  = "remote-gpt-v1"
+	)
+
+	var (
+		ollamaHits      atomic.Int32
+		ollamaBlockMu   sync.Mutex
+		ollamaBlockCh   chan struct{}
+		ollamaEnteredCh chan struct{}
+		ollamaCancelCh  = make(chan struct{}, 2)
+
+		remoteBlockMu   sync.Mutex
+		remoteBlockCh   chan struct{}
+		remoteEnteredCh chan struct{}
+		remoteLastAuth  atomic.Value
+	)
+
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ollamaHits.Add(1)
+		if r.URL.Path != "/api/chat" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req struct {
+			Model    string `json:"model"`
+			Stream   bool   `json:"stream"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+			Options struct {
+				NumPredict int32 `json:"num_predict"`
+			} `json:"options"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Model != localUpstream {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		// 若测试开启了阻塞门闩，先通知已进入再等待释放或取消。
+		ollamaBlockMu.Lock()
+		blockCh := ollamaBlockCh
+		enteredCh := ollamaEnteredCh
+		ollamaBlockMu.Unlock()
+		if blockCh != nil {
+			if enteredCh != nil {
+				select {
+				case enteredCh <- struct{}{}:
+				default:
+				}
+			}
+			if req.Stream {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				flusher := w.(http.Flusher)
+				_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"第一片"},"done":false}`)
+				flusher.Flush()
+			}
+			select {
+			case <-blockCh:
+			case <-r.Context().Done():
+				select {
+				case ollamaCancelCh <- struct{}{}:
+				default:
+				}
+				return
+			}
+		}
+
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(
+				w,
+				`{"model":"%s","message":{"role":"assistant","content":"本地回复：你好 🚀\nnum_predict=%d"},"done":true,"done_reason":"stop","prompt_eval_count":11,"eval_count":6}`,
+				req.Model, req.Options.NumPredict,
+			)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		flusher := w.(http.Flusher)
+		_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"本地流："},"done":false}`)
+		flusher.Flush()
+		time.Sleep(40 * time.Millisecond)
+		_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":"你好世界 🌍\n结束"},"done":false}`)
+		flusher.Flush()
+		_, _ = fmt.Fprintln(w, `{"model":"qwen2.5:3b","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":7,"eval_count":5}`)
+		flusher.Flush()
+	}))
+	defer ollamaSrv.Close()
+
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		remoteLastAuth.Store(r.Header.Get("Authorization"))
+		var req struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Model != remoteUpstream {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		remoteBlockMu.Lock()
+		blockCh := remoteBlockCh
+		enteredCh := remoteEnteredCh
+		remoteBlockMu.Unlock()
+		if blockCh != nil {
+			if enteredCh != nil {
+				select {
+				case enteredCh <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-blockCh:
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"up-remote-1",
+				"model":"remote-gpt-v1",
+				"choices":[{
+					"index":0,
+					"message":{
+						"role":"assistant",
+						"content":null,
+						"tool_calls":[{
+							"id":"call_b2_1",
+							"type":"function",
+							"function":{"name":"query_metric","arguments":"{\"target\":\"gpu\"}"}
+						}]
+					},
+					"finish_reason":"tool_calls"
+				}],
+				"usage":{"prompt_tokens":14,"completion_tokens":0,"total_tokens":14}
+			}`))
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		flusher := w.(http.Flusher)
+		events := []string{
+			`data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_s1","type":"function","function":{"name":"query_metric","arguments":""}}]},"finish_reason":null}]}` + "\n\n",
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"target\":"}}]},"finish_reason":null}]}` + "\n\n",
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"worker\"}"}}]},"finish_reason":null}]}` + "\n\n",
+			`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n",
+			`data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}` + "\n\n",
+			"data: [DONE]\n\n",
+		}
+		for _, ev := range events {
+			_, _ = w.Write([]byte(ev))
+			flusher.Flush()
+		}
+	}))
+	defer remoteSrv.Close()
+
+	c := startDualProcessCluster(
+		t,
+		map[string]string{
+			config.EnvGatewayModelAlias:             localAlias,
+			config.EnvGatewayUpstreamModel:          localUpstream,
+			config.EnvGatewayDefaultMaxTokens:       "256",
+			config.EnvGatewayMaxOutputTokens:        "1024",
+			config.EnvGatewayRequestTimeout:         "10s",
+			config.EnvGatewayRemoteBaseURL:          remoteSrv.URL + "/v1",
+			config.EnvGatewayRemoteAPIKey:           remoteSecretKey,
+			config.EnvGatewayRemoteModelAlias:       remoteAlias,
+			config.EnvGatewayRemoteUpstreamModel:    remoteUpstream,
+			config.EnvGatewayRemoteMaxConcurrency:   "1",
+			config.EnvGatewayRemoteDefaultMaxTokens: "512",
+			config.EnvGatewayRemoteMaxOutputTokens:  "2048",
+			config.EnvGatewayRemoteRequestTimeout:   "10s",
+		},
+		map[string]string{
+			config.EnvWorkerBackend:        config.WorkerBackendOllama,
+			config.EnvWorkerOllamaBaseURL:  ollamaSrv.URL,
+			config.EnvWorkerMaxConcurrency: "1",
+		},
+	)
+
+	doChat := func(t *testing.T, payload string) (int, string) {
+		t.Helper()
+		statusCode, _, raw, err := doChatRequest(
+			t,
+			context.Background(),
+			c.httpClient,
+			c.gwAddr,
+			"Bearer "+testGatewayAPIKey,
+			strings.NewReader(payload),
+			false,
+		)
+		if err != nil {
+			t.Fatalf("doChatRequest failed: %v", err)
+		}
+		return statusCode, string(raw)
+	}
+
+	t.Run("1. Ollama Unary 经 gRPC Worker 保留中文Emoji换行别名与 usage", func(t *testing.T) {
+		statusCode, body := doChat(t, `{"model":"local-ollama","messages":[{"role":"user","content":"你好"}],"max_tokens":128}`)
+		if statusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", statusCode, body)
+		}
+		if !strings.Contains(body, `"model":"local-ollama"`) || strings.Contains(body, localUpstream) {
+			t.Fatalf("model alias leak: %s", body)
+		}
+		if !strings.Contains(body, "本地回复：你好 🚀\\nnum_predict=128") || !strings.Contains(body, `"total_tokens":17`) {
+			t.Fatalf("unexpected body: %s", body)
+		}
+	})
+
+	t.Run("2. Ollama 流式 NDJSON 转 SSE 逐事件输出与唯一 DONE", func(t *testing.T) {
+		resp, err := doOpenStreamRequest(t, context.Background(), c.httpClient, c.gwAddr,
+			`{"model":"local-ollama","messages":[{"role":"user","content":"流式"}],"stream":true,"stream_options":{"include_usage":true}}`)
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, string(raw))
+		}
+		reader := bufio.NewReader(resp.Body)
+		var events []string
+		for {
+			ev, err := readNextSSEEvent(reader)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("readNextSSEEvent: %v", err)
+			}
+			events = append(events, ev)
+		}
+		joined := strings.Join(events, "\n")
+		if len(events) < 4 || events[len(events)-1] != "[DONE]" {
+			t.Fatalf("events = %v", events)
+		}
+		if !strings.Contains(joined, "本地流：") || !strings.Contains(joined, "你好世界 🌍\\n结束") || !strings.Contains(joined, `"total_tokens":12`) {
+			t.Fatalf("unexpected SSE events: %s", joined)
+		}
+	})
+
+	t.Run("3. Ollama 不支持的 tools 字段准入前拒绝 400 且不发往 Ollama", func(t *testing.T) {
+		beforeHits := ollamaHits.Load()
+		statusCode, body := doChat(t, `{
+			"model":"local-ollama",
+			"messages":[{"role":"user","content":"hi"}],
+			"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]
+		}`)
+		if statusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body=%s)", statusCode, body)
+		}
+		if ollamaHits.Load() != beforeHits {
+			t.Fatalf("ollamaHits increased from %d to %d on unsupported tools request", beforeHits, ollamaHits.Load())
+		}
+	})
+
+	t.Run("4. 远程池 Unary 与 Streaming 合成工具调用、分片参数、null 语义与凭据隔离", func(t *testing.T) {
+		statusCode, body := doChat(t, `{
+			"model":"remote-chat",
+			"messages":[
+				{"role":"user","content":"查指标"},
+				{"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"query_metric","arguments":"{\"target\":\"cpu\"}"}}]},
+				{"role":"tool","tool_call_id":"call_0","content":"42%"}
+			]
+		}`)
+		if statusCode != http.StatusOK {
+			t.Fatalf("remote unary status = %d, want 200 (body=%s)", statusCode, body)
+		}
+		if gotAuth, _ := remoteLastAuth.Load().(string); gotAuth != "Bearer "+remoteSecretKey {
+			t.Fatalf("remote upstream auth = %q, want Bearer <remoteSecretKey>", gotAuth)
+		}
+		if !strings.Contains(body, `"model":"remote-chat"`) || strings.Contains(body, remoteUpstream) {
+			t.Fatalf("remote unary leaked upstream model: %s", body)
+		}
+		if !strings.Contains(body, `"content":null`) || !strings.Contains(body, `"completion_tokens":0`) || !strings.Contains(body, `"id":"call_b2_1"`) {
+			t.Fatalf("remote unary missing tool/null/zero-usage fields: %s", body)
+		}
+
+		// 流式工具参数分片。
+		sResp, err := doOpenStreamRequest(t, context.Background(), c.httpClient, c.gwAddr,
+			`{"model":"remote-chat","messages":[{"role":"user","content":"流式工具"}],"stream":true,"stream_options":{"include_usage":true}}`)
+		if err != nil {
+			t.Fatalf("open remote stream: %v", err)
+		}
+		defer sResp.Body.Close()
+		if sResp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(sResp.Body)
+			t.Fatalf("remote stream status = %d, want 200 (body=%s)", sResp.StatusCode, string(raw))
+		}
+		reader := bufio.NewReader(sResp.Body)
+		var events []string
+		for {
+			ev, err := readNextSSEEvent(reader)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("readNextSSEEvent: %v", err)
+			}
+			events = append(events, ev)
+		}
+		joined := strings.Join(events, "\n")
+		if len(events) < 5 || events[len(events)-1] != "[DONE]" {
+			t.Fatalf("remote SSE events = %v", events)
+		}
+		if !strings.Contains(joined, `"id":"call_s1"`) || !strings.Contains(joined, `"finish_reason":"tool_calls"`) || !strings.Contains(joined, `"total_tokens":13`) {
+			t.Fatalf("remote SSE missing tool_calls/usage: %s", joined)
+		}
+	})
+
+	t.Run("5. 本地池满载不阻断远程池，远程池满载不阻断本地池", func(t *testing.T) {
+		// 5a: 占满本地 Worker（MaxConcurrency=1）。
+		oBlock := make(chan struct{})
+		oEntered := make(chan struct{}, 1)
+		ollamaBlockMu.Lock()
+		ollamaBlockCh = oBlock
+		ollamaEnteredCh = oEntered
+		ollamaBlockMu.Unlock()
+
+		local1Done := make(chan int, 1)
+		go func() {
+			code, _ := doChat(t, `{"model":"local-ollama","messages":[{"role":"user","content":"hold"}]}`)
+			local1Done <- code
+		}()
+		<-oEntered
+
+		codeLocal2, bodyLocal2 := doChat(t, `{"model":"local-ollama","messages":[{"role":"user","content":"second"}]}`)
+		if codeLocal2 != http.StatusTooManyRequests || !strings.Contains(bodyLocal2, `"code":"capacity_full"`) {
+			t.Fatalf("second local while saturated = (%d, %s), want 429 capacity_full", codeLocal2, bodyLocal2)
+		}
+		codeRemoteOK, bodyRemoteOK := doChat(t, `{"model":"remote-chat","messages":[{"role":"user","content":"concurrent"}]}`)
+		if codeRemoteOK != http.StatusOK {
+			t.Fatalf("remote while local full = (%d, %s), want 200", codeRemoteOK, bodyRemoteOK)
+		}
+
+		ollamaBlockMu.Lock()
+		ollamaBlockCh = nil
+		ollamaEnteredCh = nil
+		ollamaBlockMu.Unlock()
+		close(oBlock)
+		if code := <-local1Done; code != http.StatusOK {
+			t.Fatalf("local1 status = %d, want 200", code)
+		}
+
+		// 5b: 占满远程池（RemoteMaxConcurrency=1）。
+		rBlock := make(chan struct{})
+		rEntered := make(chan struct{}, 1)
+		remoteBlockMu.Lock()
+		remoteBlockCh = rBlock
+		remoteEnteredCh = rEntered
+		remoteBlockMu.Unlock()
+
+		remote1Done := make(chan int, 1)
+		go func() {
+			code, _ := doChat(t, `{"model":"remote-chat","messages":[{"role":"user","content":"hold-remote"}]}`)
+			remote1Done <- code
+		}()
+		<-rEntered
+
+		codeRemote2, bodyRemote2 := doChat(t, `{"model":"remote-chat","messages":[{"role":"user","content":"second-remote"}]}`)
+		if codeRemote2 != http.StatusTooManyRequests || !strings.Contains(bodyRemote2, `"code":"remote_capacity_full"`) {
+			t.Fatalf("second remote while full = (%d, %s), want 429 remote_capacity_full", codeRemote2, bodyRemote2)
+		}
+		codeLocalOK, bodyLocalOK := doChat(t, `{"model":"local-ollama","messages":[{"role":"user","content":"local-ok"}]}`)
+		if codeLocalOK != http.StatusOK {
+			t.Fatalf("local while remote full = (%d, %s), want 200", codeLocalOK, bodyLocalOK)
+		}
+
+		remoteBlockMu.Lock()
+		remoteBlockCh = nil
+		remoteEnteredCh = nil
+		remoteBlockMu.Unlock()
+		close(rBlock)
+		if code := <-remote1Done; code != http.StatusOK {
+			t.Fatalf("remote1 status = %d, want 200", code)
+		}
+	})
+
+	t.Run("6. 客户端中途断开 Ollama 流式请求传播取消至上游并释放 Worker 名额", func(t *testing.T) {
+		oBlock := make(chan struct{})
+		oEntered := make(chan struct{}, 1)
+		ollamaBlockMu.Lock()
+		ollamaBlockCh = oBlock
+		ollamaEnteredCh = oEntered
+		ollamaBlockMu.Unlock()
+		defer func() {
+			ollamaBlockMu.Lock()
+			ollamaBlockCh = nil
+			ollamaEnteredCh = nil
+			ollamaBlockMu.Unlock()
+			select {
+			case <-oBlock:
+			default:
+				close(oBlock)
+			}
+		}()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		resp, err := doOpenStreamRequest(t, ctx, c.httpClient, c.gwAddr,
+			`{"model":"local-ollama","messages":[{"role":"user","content":"cancel-me"}],"stream":true}`)
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		reader := bufio.NewReader(resp.Body)
+		if _, err := readNextSSEEvent(reader); err != nil {
+			_ = resp.Body.Close()
+			t.Fatalf("read first SSE event: %v", err)
+		}
+		cancel()
+		_ = resp.Body.Close()
+
+		select {
+		case <-ollamaCancelCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("ollama upstream did not observe cancellation after client disconnect")
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			st, err := c.workerRPC.GetStatus(context.Background(), &inferencev1.StatusRequest{})
+			if err == nil && st.ActiveRequests == 0 {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("worker active_requests did not drain to 0 after Ollama stream cancel")
+	})
+
+	t.Run("7. 停止真实 Worker 进程后本地池返回 503，远程池 Unary 与 Streaming 仍可用", func(t *testing.T) {
+		c.wkProc.signalTerminate(t)
+		if err := c.wkProc.waitExit(t, 5*time.Second); err != nil {
+			t.Fatalf("worker graceful stop failed: %v", err)
+		}
+
+		codeLocal, _ := doChat(t, `{"model":"local-ollama","messages":[{"role":"user","content":"hi"}]}`)
+		if codeLocal != http.StatusServiceUnavailable {
+			t.Fatalf("local pool after worker stopped = %d, want 503", codeLocal)
+		}
+
+		codeRemote, bodyRemote := doChat(t, `{"model":"remote-chat","messages":[{"role":"user","content":"still-alive"}]}`)
+		if codeRemote != http.StatusOK || !strings.Contains(bodyRemote, `"model":"remote-chat"`) {
+			t.Fatalf("remote unary while worker offline = (%d, %s), want 200", codeRemote, bodyRemote)
+		}
+
+		sResp, err := doOpenStreamRequest(t, context.Background(), c.httpClient, c.gwAddr,
+			`{"model":"remote-chat","messages":[{"role":"user","content":"still-streaming"}],"stream":true}`)
+		if err != nil {
+			t.Fatalf("remote stream while worker offline: %v", err)
+		}
+		defer sResp.Body.Close()
+		if sResp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(sResp.Body)
+			t.Fatalf("remote stream status = %d, want 200 (body=%s)", sResp.StatusCode, string(raw))
+		}
+		raw, err := io.ReadAll(sResp.Body)
+		if err != nil || !strings.Contains(string(raw), "data: [DONE]") {
+			t.Fatalf("remote stream body = (%q, %v), want [DONE]", string(raw), err)
+		}
+	})
+}

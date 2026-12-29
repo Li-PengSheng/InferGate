@@ -13,11 +13,12 @@
 - **Gin HTTP Gateway 与双层并发保护（A4）**：基于 `gin.New()` 复用 `internal/httpserver.Serve`（关闭尾斜杠自动重定向、统一 404/405 JSON 错误），提供免鉴权免限流的 `GET /healthz` 与非流式 `POST /v1/chat/completions`（不伪造 `/readyz`）；支持唯一静态 Bearer 鉴权（401）、非阻塞入口 Handler 限流（429 `max_handlers_reached`，与 Worker 满载 429 `capacity_full` 双层独立）、`1 MiB` 请求体硬限制（413）、原始 UTF-8 与未配对代理项校验（400）、静态模型别名隔离与一次性 `max_tokens` 解析。
 - **请求上下文取消传播与连接生命周期（A4）**：Gateway 生命周期内复用单个 `grpc.ClientConn`（`internal/workerclient`，延迟建连、关闭 `WaitForReady`、先排空 HTTP 后唯一关闭）；端到端总超时预算覆盖请求体读取（`http.ResponseController.SetReadDeadline`）与 Worker RPC 两个阶段；HTTP/1.x 提前拒绝携带未读正文时主动关闭连接并过期读截止时间，防止客户端与服务端连接协程阻塞；HTTP 客户端取消直达 Worker 并验证两端名额归零。
 - **流式推理与 SSE 背压（B1）**：Worker 新增与 Unary 共享 `Admission` 的 `GenerateStream` 与按 UTF-8 rune 切分的确定性 Mock 流式执行器；Gateway 复用同一 `grpc.ClientConn` 实现严格串行 SSE 状态机（`Init → Streaming → AwaitEOF`），支持 `stream=true`、`stream_options.include_usage`、工具调用分片、`optional usage` 保真、首帧前后错误分离、`SetWriteDeadline` fail-closed + 穿透 Gin 的 `FlushError` 传播与单事件大小硬限制。
-- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Unary 与 Streaming 文本保真、全部错误码映射、两种 429、取消与超时回收以及优雅停机端口释放。
+- **本地 Ollama 与远程 OpenAI 兼容后端接入（B2，待审查验收）**：Worker 支持经 `INFERGATE_WORKER_BACKEND=ollama` 切换为本地 Ollama HTTP 执行器（Unary JSON 与流式 NDJSON，不支持的工具能力准入前明确返回 400）；Gateway 支持静态配置可选远程 OpenAI 兼容模型池（独立有界并发、独立上游密钥、禁重定向、不依赖 Worker 在线），并与本地池共用同一套 B1 SSE 状态机与协议转换层。
+- **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Mock / Ollama / 远程兼容上游的 Unary 与 Streaming 文本及工具协议保真、池间隔离、Worker 离线时远程池可用、取消与超时回收及优雅停机端口释放。
 
 ### 尚未实现（后续阶段）
 
-- `B2`–`B3`：真实 Ollama 执行器、远程 OpenAI 兼容 API 直连与完整上游 HTTP 取消回收验收。
+- `B3`：真实上游 HTTP 取消传播与两端容量归零专项验收。
 - `C1`–`C4`：Gateway 排队调度（单层有界队列、工作量预算、高低优先级老化与大规模并发压测）。
 - `D1`–`D3`：GPU 显存保护（NVML）、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
 - `E1`–`F3`：对照实验与 Kubernetes 扩缩容（kind + Prometheus Adapter + Worker HPA）验收。
@@ -106,8 +107,18 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway | `INFERGATE_GATEWAY_REQUEST_TIMEOUT` | `10s` | 从 HTTP 入口计算的端到端请求总超时预算（须 `> 0`） |
 | Gateway | `INFERGATE_GATEWAY_STREAM_WRITE_TIMEOUT` | `5s` | SSE 单次下游写与 Flush 等待上限（须 `> 0`，同时受总超时约束，B1 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_MAX_SSE_EVENT_BYTES` | `65536` | 单个 SSE 事件最大字节数（`64 KiB`，范围 `[1, 2147483647]`，B1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_BASE_URL` | 未启用 | 可选远程 OpenAI 兼容 API 基础地址（配置任一 `REMOTE_*` 即启用远程池） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_API_KEY` | 启用时必填 | 远程上游独立 Bearer 密钥（严禁复用或透传 Gateway 对外密钥） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_MODEL_ALIAS` | `remote-chat` | 远程池对外模型别名（严禁与本地池别名重复） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_UPSTREAM_MODEL` | 启用时必填 | 发往远程兼容 API 的实际模型名 |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_CONCURRENCY` | `8` | 远程池独立非阻塞有界并发上限（B2 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS` | `2048` | 远程池省略 `max_tokens` 时的默认输出上限（SPEC 初值） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_OUTPUT_TOKENS` | `4096` | 远程池显式 `max_tokens` 允许上限（B2 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT` | `14s` | 远程池端到端请求总超时预算（SPEC 初值） |
 | Worker | `INFERGATE_WORKER_ADMIN_ADDR` | `:9091` | Worker 管理 HTTP 监听地址（`GET /healthz`） |
 | Worker | `INFERGATE_WORKER_GRPC_ADDR` | `:50051` | Worker 内部 gRPC 监听地址（`InferenceService` + 标准 `Health`） |
+| Worker | `INFERGATE_WORKER_BACKEND` | `mock` | Worker 执行器类型（`mock` 或 `ollama`，单进程仅启用一种） |
+| Worker | `INFERGATE_WORKER_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama 本地 HTTP API 基础地址（B2 工程初值） |
 | Worker | `INFERGATE_WORKER_MAX_CONCURRENCY` | `4` | 单实例本地硬并发执行上限，范围 `[1, 2147483647]` |
 | Worker | `INFERGATE_WORKER_MOCK_DELAY` | `1s` | Mock 执行器单次模拟推理时延（非负 Go duration，如 `0s`/`100ms`/`1s`） |
 | Worker | `INFERGATE_WORKER_ID` | 启动期自动生成 | 可选稳定实例 ID（同一进程生命周期内固定不变） |

@@ -87,6 +87,25 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 - **SSE 状态机与首帧前后边界**：Gateway 串行执行 `Recv → SSE Write → Flush`，绝不因 `GenerateStream` 建流成功就提前提交 `HTTP 200`；首帧前错误映射为统一非流式 JSON 错误；收到唯一合法 `FinalChunk` 后暂存，直到下一次 `Recv()` 确认正常 `io.EOF` 才依次输出 `finish_reason`、按需 `usage` 尾帧及唯一 `data: [DONE]`；已提交后出错若下游可写则以有界短宽限（`min(StreamWriteTimeout, 500ms)`）写出一条 `data: {"error":...}` 后立即终止，严禁补发 `[DONE]` 或自动重试。
 - **SSE 写保护与错误传播边界**：每帧写出前强制经 `http.ResponseController.SetWriteDeadline` 施加写截止时间，底层 `ResponseWriter` 必须支持 `SetWriteDeadline`（如标准 `net/http.Server` 经 Gin `Unwrap()` 暴露），不支持或设置失败按 fail-closed 立即拒绝或中止流，严禁静默降级为无界写入；Flush 阶段须沿 `Unwrap()` 链优先调用底层 `FlushError() error` 以可靠感知刷出错误；写入前请求总预算耗尽与真实套接字写失败分开处理（首帧前返回 `504` JSON，已提交后在下游可写时以有界短宽限写出 SSE `request_timeout` 错误且不补发 `[DONE]`）。
 
+### B2 模型后端接入配置与边界约定
+
+在保持 A1–B1 契约与 `api/proto/inference/v1/inference.proto` 冻结不变的基础上，B2 引入 Worker 本地 Ollama 执行器与 Gateway 可选远程 OpenAI 兼容 HTTP 模型池（所有默认数值均为工程初值，非压测结论）：
+
+| 进程 | 环境变量 | 默认值 | 校验与用途 |
+|---|---|---|---|
+| Worker | INFERGATE_WORKER_BACKEND | `mock` | 单进程唯一执行器类型，仅允许 `mock` 或 `ollama` |
+| Worker | INFERGATE_WORKER_OLLAMA_BASE_URL | `http://127.0.0.1:11434` | Ollama HTTP 基础地址（仅允许 `http`/`https`，禁止内嵌凭据、查询串、片段与通配 IP） |
+| Gateway | INFERGATE_GATEWAY_REMOTE_BASE_URL | 未启用 | 远程 OpenAI 兼容 API 基础地址（拼接 `/chat/completions`）；任一 `INFERGATE_GATEWAY_REMOTE_*` 出现即启用远程池并强制校验必填项 |
+| Gateway | INFERGATE_GATEWAY_REMOTE_API_KEY | 启用时必填 | 远程上游独立 Bearer 密钥；严禁复用或透传 Gateway 对外 `API_KEY` |
+| Gateway | INFERGATE_GATEWAY_REMOTE_MODEL_ALIAS | `remote-chat` | 远程池对外模型别名，严禁与本地池 `INFERGATE_GATEWAY_MODEL_ALIAS` 重复 |
+| Gateway | INFERGATE_GATEWAY_REMOTE_UPSTREAM_MODEL | 启用时必填 | 下发给远程 API 的实际模型名称（对外响应仍恢复配置别名） |
+| Gateway | INFERGATE_GATEWAY_REMOTE_MAX_CONCURRENCY | `8` | 远程池独立非阻塞有界并发上限（范围 `[1, math.MaxInt32]`，满载返回 `429 remote_capacity_full`） |
+| Gateway | INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS | `2048` | 远程池省略 `max_tokens` 时的默认输出上限（须 `<= max_output`） |
+| Gateway | INFERGATE_GATEWAY_REMOTE_MAX_OUTPUT_TOKENS | `4096` | 远程池显式 `max_tokens` 允许上限 |
+| Gateway | INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT | `14s` | 远程池端到端总超时预算（须 `> 0`） |
+
+- **后端安全与边界**：Ollama 与远程兼容客户端均复用共享 `http.Client`/`Transport`、禁用 HTTP 自动重定向（防止 3xx 跳转泄露上游凭据）、不做业务自动重试，并施加非流式响应体上限（`4 MiB`）与流式单事件上限（`256 KiB`）及 UTF-8/孤立代理项校验；Ollama 执行器在准入前明确拒绝不支持的 `tools`/`tool_calls`/`tool` 消息（返回 `400`），不静默丢弃字段；远程池完全独立于 Worker 健康与 Worker Admission，并直接复用 B1 唯一串行 SSE 状态机。
+
 ## 2. HTTP 与 gRPC 契约
 
 - POST /v1/chat/completions 接受 Bearer Key。静态配置将客户端 Key 映射到优先级，使用独立的上游凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。
