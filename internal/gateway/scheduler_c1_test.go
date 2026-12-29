@@ -53,7 +53,7 @@ func TestC1GatewayDistinct429RejectionBoundariesAndHealthz(t *testing.T) {
 			},
 		}
 
-		enqCh := make(chan int, 8)
+		enqCh := make(chan scheduler.EnqueueEvent, 8)
 		sched, err := scheduler.New(scheduler.Config{
 			Instances: []scheduler.InstanceConfig{{ID: "worker-1", Capacity: 1}},
 			Pools: []scheduler.PoolConfig{{
@@ -63,7 +63,7 @@ func TestC1GatewayDistinct429RejectionBoundariesAndHealthz(t *testing.T) {
 				MaxQueueWait:  5 * time.Second,
 				InstanceIDs:   []string{"worker-1"},
 			}},
-			OnEnqueue: func(_ string, depth int) { enqCh <- depth },
+			EnqueueEvents: enqCh,
 		})
 		if err != nil {
 			t.Fatalf("scheduler.New: %v", err)
@@ -134,12 +134,12 @@ func TestC1GatewayDistinct429RejectionBoundariesAndHealthz(t *testing.T) {
 		waitGatewaySignalOrResult(t, "A-entered", enteredA, resA, 3*time.Second)
 
 		resB := postAsync("B")
-		if d := waitGatewayChan(t, "B-enqueued", enqCh, 3*time.Second); d != 1 {
-			t.Fatalf("queue depth after B = %d, want 1", d)
+		if ev := waitGatewayChan(t, "B-enqueued", enqCh, 3*time.Second); ev.QueueDepth != 1 {
+			t.Fatalf("queue depth after B = %d, want 1", ev.QueueDepth)
 		}
 		resC := postAsync("C")
-		if d := waitGatewayChan(t, "C-enqueued", enqCh, 3*time.Second); d != 2 {
-			t.Fatalf("queue depth after C = %d, want 2", d)
+		if ev := waitGatewayChan(t, "C-enqueued", enqCh, 3*time.Second); ev.QueueDepth != 2 {
+			t.Fatalf("queue depth after C = %d, want 2", ev.QueueDepth)
 		}
 
 		// 3. D（Unary 与 Stream）均在队满时立即 429 queue_full，且不提交 HTTP 200。
@@ -385,7 +385,7 @@ func TestC1GatewayUnaryAndStreamSharePoolCapacityFullLifetime(t *testing.T) {
 		},
 	}
 
-	enqCh := make(chan int, 4)
+	enqCh := make(chan scheduler.EnqueueEvent, 4)
 	sched, err := scheduler.New(scheduler.Config{
 		Instances: []scheduler.InstanceConfig{{ID: "worker-1", Capacity: 1}},
 		Pools: []scheduler.PoolConfig{{
@@ -395,7 +395,7 @@ func TestC1GatewayUnaryAndStreamSharePoolCapacityFullLifetime(t *testing.T) {
 			MaxQueueWait:  5 * time.Second,
 			InstanceIDs:   []string{"worker-1"},
 		}},
-		OnEnqueue: func(_ string, depth int) { enqCh <- depth },
+		EnqueueEvents: enqCh,
 	})
 	if err != nil {
 		t.Fatalf("scheduler.New: %v", err)
@@ -458,8 +458,8 @@ func TestC1GatewayUnaryAndStreamSharePoolCapacityFullLifetime(t *testing.T) {
 		unaryCh <- resp.StatusCode
 	}()
 
-	if depth := waitGatewayChan(t, "unary-queued-behind-stream", enqCh, 3*time.Second); depth != 1 {
-		t.Fatalf("queue depth = %d, want 1", depth)
+	if ev := waitGatewayChan(t, "unary-queued-behind-stream", enqCh, 3*time.Second); ev.QueueDepth != 1 {
+		t.Fatalf("queue depth = %d, want 1", ev.QueueDepth)
 	}
 	if unaryEntered.Load() {
 		t.Fatal("Unary entered Worker while SSE stream still held the sole pool slot")

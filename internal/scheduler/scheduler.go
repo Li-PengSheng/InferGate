@@ -6,7 +6,7 @@
 //   - Gateway 只根据本地 local_reserved 计量每个实例的已预留容量，绝不依赖 Worker 远端 active_requests 快照；
 //   - 每个模型池由单个调度循环 goroutine 串行维护等待队列、超时淘汰与队首派发，不为每个等待请求新建 goroutine，
 //     也不通过带缓冲的提交通道隐式扩大队列容量；
-//   - 所有网络 I/O（gRPC、远程 HTTP、SSE 写入）均在调用方拿到 Lease 后于调度循环与锁之外执行。
+//   - 调度循环绝不执行网络 I/O 或可能阻塞的外部日志回调；入队观测仅通过可选的非阻塞事件通道发出。
 package scheduler
 
 import (
@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"math"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -31,15 +30,21 @@ var (
 	ErrQueueFull = errors.New("scheduler: pool queue full")
 	// ErrCapacityFull 表示显式禁用排队（QueueCapacity == 0）且当前无可用并发容量。
 	ErrCapacityFull = errors.New("scheduler: pool capacity full")
-	// ErrQueueTimeout 表示请求在等待队列中的停留时间超过模型池最大排队时间（但尚未耗尽总请求截止时间）。
+	// ErrQueueTimeout 表示请求在等待队列中的停留时间超过模型池最大排队时间（且先于总截止时间到期）。
 	ErrQueueTimeout = errors.New("scheduler: queue wait timed out")
-	// ErrRequestTimeout 表示请求的端到端总截止时间在入队或排队期间已耗尽。
+	// ErrRequestTimeout 表示请求的端到端总截止时间在提交、排队或派发边界已耗尽（或早于/等于排队截止时间到期）。
 	ErrRequestTimeout = errors.New("scheduler: request deadline exceeded")
 	// ErrNoAvailableBackend 表示本地模型池当前无任何可派发实例，直接拒绝而不误当作瞬时繁忙排队。
 	ErrNoAvailableBackend = errors.New("scheduler: no available backend instance")
 	// ErrClosed 表示调度器已进入关闭状态，拒绝新提交并立即唤醒未派发的等待任务。
 	ErrClosed = errors.New("scheduler: closed")
 )
+
+// EnqueueEvent 描述一次任务实际进入等待队列的脱敏观测事件（不含请求正文或凭据）。
+type EnqueueEvent struct {
+	Pool       string
+	QueueDepth int
+}
 
 // InstanceConfig 描述一个物理/逻辑推理实例在 Gateway 侧登记的静态容量账目。
 // 多个逻辑模型池可通过引用同一 ID 共享该实例的唯一 local_reserved 计数。
@@ -65,7 +70,7 @@ type PoolConfig struct {
 	// Direct 为 true 表示远程直连池（仅受池运行上限约束，不绑定本地 Worker 实例）；
 	// 为 false 表示本地/模拟池，需从 InstanceIDs 绑定的实例中原子预留 local_reserved。
 	Direct bool
-	// InstanceIDs 为本地池绑定的实例 ID 列表（均须在 SchedulerConfig.Instances 中注册，允许与其他池共享）。
+	// InstanceIDs 为本地池绑定的实例 ID 列表（均须在 Config.Instances 中注册，允许与其他池共享）。
 	InstanceIDs []string
 }
 
@@ -75,12 +80,13 @@ type Config struct {
 	Pools     []PoolConfig
 	// Now 为可选时钟注入（默认 time.Now），便于测试可控时间边界。
 	Now func() time.Time
-	// OnEnqueue 为可选脱敏观测回调：任务实际进入等待队列时在锁外触发，参数为池名与当前排队深度。
-	// 回调必须轻量且不可阻塞调度循环（如仅记录结构化日志或原子计数）。
-	OnEnqueue func(pool string, queueDepth int)
+	// EnqueueEvents 为可选的非阻塞入队观测通道（由调用方创建与管理，调度器绝不关闭该通道）。
+	// 调度循环仅执行非阻塞 select 投递；即使消费端慢、阻塞或完全不消费，事件会被静默丢弃，
+	// 绝不阻塞调度循环处理容量释放、请求取消、超时淘汰或 Close()。
+	EnqueueEvents chan<- EnqueueEvent
 }
 
-// PoolSnapshot 描述单个模型池某一时刻的一致容量快照（仅供包级测试与观测使用）。
+// PoolSnapshot 描述单个模型池某一时刻的一致容量快照。
 type PoolSnapshot struct {
 	Name          string
 	Capacity      int
@@ -105,26 +111,17 @@ type InstanceSnapshot struct {
 //   - Release() 内部由 sync.Once 保护，重复调用幂等安全、绝不造成容量下溢或误放行额外任务；
 //   - Release() 仅在短暂内存锁内归还池与实例名额并发送非阻塞唤醒信号，即使在 Scheduler.Close() 后调用也不会死锁。
 type Lease struct {
-	pool       *poolState
-	inst       *instanceAccount
-	instanceID string
-	once       sync.Once
-}
-
-// PoolName 返回本次预留归属的模型池名称。
-func (l *Lease) PoolName() string {
-	if l == nil || l.pool == nil {
-		return ""
-	}
-	return l.pool.name
+	pool *poolState
+	inst *instanceAccount
+	once sync.Once
 }
 
 // InstanceID 返回本次预留绑定的实例 ID（远程直连池为空字符串）。
 func (l *Lease) InstanceID() string {
-	if l == nil {
+	if l == nil || l.inst == nil {
 		return ""
 	}
-	return l.instanceID
+	return l.inst.id
 }
 
 // Release 唯一、幂等地归还本次预留的池容量与实例 local_reserved 容量，并立即唤醒相关等待池。
@@ -142,7 +139,7 @@ type instanceAccount struct {
 	capacity      int
 	localReserved int
 	available     bool
-	// pools 保存绑定该实例的全部模型池（构造完成后只读），释放时用于跨池广播唤醒，避免丢失唤醒。
+	// pools 保存绑定该实例的全部模型池（Scheduler.New 完成后只读），释放时直接遍历唤醒，无需每次分配切片。
 	pools      []*poolState
 	wakeCursor int
 }
@@ -153,19 +150,54 @@ type acquireResult struct {
 }
 
 type waiter struct {
-	ctx           context.Context
-	reqDeadline   time.Time
-	waitDeadline  time.Time
-	cappedByReq   bool
-	resultCh      chan acquireResult // 容量为 1，仅由所属 pool.runLoop 写入恰好一次，绝不阻塞调度循环。
-	abandonedFlag atomic.Bool        // 调用方在 ctx.Done() 时置位，提示 runLoop 立即将其移出队列。
+	ctx          context.Context
+	reqDeadline  time.Time
+	waitDeadline time.Time
+	cappedByReq  bool
+	// resultCh 容量为 1，由所属 pool.runLoop 写入恰好一次，绝不阻塞调度循环；
+	// Submit 在正常返回或 ctx.Done() 取消分支均必须读出该唯一结果，防止已授予 Lease 泄漏。
+	resultCh chan acquireResult
 }
 
-func (w *waiter) markAbandoned()    { w.abandonedFlag.Store(true) }
-func (w *waiter) isAbandoned() bool { return w.abandonedFlag.Load() }
+// preDispatchErr 检查提交前或已出队派发后（脱离排队阶段）的上下文取消与请求总截止时间。
+func (w *waiter) preDispatchErr(now time.Time) error {
+	if w.ctx != nil {
+		if err := w.ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return ErrRequestTimeout
+			}
+			return context.Canceled
+		}
+	}
+	if !w.reqDeadline.IsZero() && !now.Before(w.reqDeadline) {
+		return ErrRequestTimeout
+	}
+	return nil
+}
 
-func (w *waiter) resolve(res acquireResult) {
-	w.resultCh <- res
+// waitErr 统一检查等待队列中的任务是否已取消或超期，确保单处维护一致的预算分类规则：
+//   - 客户端主动取消（context.Canceled）最高优先，维持 cancelled 契约；
+//   - waitDeadline = min(queueDeadline, reqDeadline) 已到达时，严格按先到期预算归类：
+//     reqDeadline <= queueDeadline（cappedByReq=true）归类为 ErrRequestTimeout，
+//     queueDeadline < reqDeadline（cappedByReq=false）归类为 ErrQueueTimeout（即便此时 reqDeadline 也已过）；
+//   - 若调用方 ctx 自身带有更早的 deadline 触发 DeadlineExceeded，归类为 ErrRequestTimeout。
+func (w *waiter) waitErr(now time.Time) error {
+	if w.ctx != nil && errors.Is(w.ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if !w.waitDeadline.IsZero() && !now.Before(w.waitDeadline) {
+		if w.cappedByReq {
+			return ErrRequestTimeout
+		}
+		return ErrQueueTimeout
+	}
+	if w.ctx != nil && errors.Is(w.ctx.Err(), context.DeadlineExceeded) {
+		return ErrRequestTimeout
+	}
+	if !w.reqDeadline.IsZero() && !now.Before(w.reqDeadline) {
+		return ErrRequestTimeout
+	}
+	return nil
 }
 
 type poolState struct {
@@ -199,11 +231,11 @@ type poolState struct {
 type Scheduler struct {
 	// capMu 仅保护内存中的运行计数（pool.running）、实例预留（inst.localReserved）与队列深度快照；
 	// 严禁在持有 capMu 期间执行网络 I/O、阻塞 channel 发送或调用外部回调。
-	capMu     sync.Mutex
-	instances map[string]*instanceAccount
-	pools     map[string]*poolState
-	now       func() time.Time
-	onEnqueue func(pool string, queueDepth int)
+	capMu         sync.Mutex
+	instances     map[string]*instanceAccount
+	pools         map[string]*poolState
+	now           func() time.Time
+	enqueueEvents chan<- EnqueueEvent
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -221,10 +253,10 @@ func New(cfg Config) (*Scheduler, error) {
 	}
 
 	s := &Scheduler{
-		instances: make(map[string]*instanceAccount, len(cfg.Instances)),
-		pools:     make(map[string]*poolState, len(cfg.Pools)),
-		now:       nowFn,
-		onEnqueue: cfg.OnEnqueue,
+		instances:     make(map[string]*instanceAccount, len(cfg.Instances)),
+		pools:         make(map[string]*poolState, len(cfg.Pools)),
+		now:           nowFn,
+		enqueueEvents: cfg.EnqueueEvents,
 	}
 
 	for _, ic := range cfg.Instances {
@@ -311,10 +343,11 @@ func New(cfg Config) (*Scheduler, error) {
 // Submit 向指定模型池提交一次推理执行申请，阻塞等待直至原子取得 Lease、被拒绝、排队超时、总超时、取消或调度器关闭。
 //
 // 生命周期与取消竞态保证：
-//   - 不为等待请求额外派生 goroutine，直接复用当前 HTTP Handler goroutine 等待调度结果；
+//   - 不为等待请求额外派生 goroutine，直接复用当前调用方 goroutine 等待调度结果；
 //   - reqDeadline 为从 HTTP 入口计算的端到端总截止时间，绝不在排队结束后重置；
-//   - 若在 ctx.Done() 瞬间调度循环恰好已把 Lease 写入 resultCh，本方法会读取并立即调用 lease.Release()
-//     归还容量（同时唤醒队首下一任务），绝不发生预留泄漏。
+//   - waiter 一旦被 runLoop 接收，runLoop 承诺在派发、淘汰或停机排空时必定写入恰好一次 resultCh；
+//   - 因此 ctx.Done() 分支在唤醒 runLoop 后必须等待 res := <-w.resultCh，若 runLoop 恰好已授予 Lease
+//     则在此立即调用 lease.Release() 归还容量，严禁非阻塞丢弃导致预留泄漏。
 func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline time.Time) (*Lease, error) {
 	if s == nil {
 		return nil, ErrClosed
@@ -324,20 +357,19 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 		return nil, ErrPoolNotFound
 	}
 
-	// 入口前置快速检查：已关闭、已取消或已超总截止时间的请求不进入调度循环。
 	select {
 	case <-p.stopCh:
 		return nil, ErrClosed
 	default:
-	}
-	if err := checkPreSubmitContext(ctx, reqDeadline, s.now()); err != nil {
-		return nil, err
 	}
 
 	w := &waiter{
 		ctx:         ctx,
 		reqDeadline: reqDeadline,
 		resultCh:    make(chan acquireResult, 1),
+	}
+	if err := w.preDispatchErr(s.now()); err != nil {
+		return nil, err
 	}
 
 	// 阶段 1：同步移交给池调度循环（submitCh 无缓冲，杜绝隐式扩大等待队列）。
@@ -346,16 +378,15 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 	case <-p.stopCh:
 		return nil, ErrClosed
 	case <-ctx.Done():
-		return nil, classifyContextErr(ctx, reqDeadline, s.now())
+		return nil, w.preDispatchErr(s.now())
 	}
 
 	// 阶段 2：等待调度循环写入唯一结果，或响应请求取消。
-	// 一旦 w 进入 runLoop，runLoop 承诺在派发、淘汰或停机排空时必定写入恰好一次 resultCh。
 	select {
 	case res := <-w.resultCh:
 		if res.lease != nil {
 			// 派发与取消/总超时边界复核：若调用方恰好已取消或总预算耗尽，立即归还名额，绝不进入后端。
-			if err := checkPreSubmitContext(ctx, reqDeadline, s.now()); err != nil {
+			if err := w.preDispatchErr(s.now()); err != nil {
 				res.lease.Release()
 				return nil, err
 			}
@@ -364,24 +395,27 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 		return nil, res.err
 
 	case <-ctx.Done():
-		// 标记放弃并唤醒调度循环及时把 w 移出队列释放队列名额；
-		// 随后必须回收 resultCh 唯一结果：若 runLoop 在看到放弃前已授予 Lease，立即释放归还容量。
-		w.markAbandoned()
+		// 唤醒 runLoop 及时通过 ctx.Err() 将 w 移出队列，并回收唯一 resultCh 以防已授予的 Lease 泄漏。
 		p.signalWake()
 		res := <-w.resultCh
 		if res.lease != nil {
 			res.lease.Release()
+			return nil, w.preDispatchErr(s.now())
 		}
-		return nil, classifyContextErr(ctx, reqDeadline, s.now())
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
+		if res.err != nil {
+			return nil, res.err
+		}
+		return nil, w.preDispatchErr(s.now())
 	}
 }
 
 // Close 幂等地停止所有模型池的调度循环并等待其完全退出。
 //
-// 停机语义：
-//   - 立即拒绝后续新的 Submit（返回 ErrClosed）；
-//   - 立即唤醒所有仍在队列中等待的未派发任务（返回 ErrClosed）；
-//   - 不强制中断已获得 Lease 正在执行的在途请求，待其自然完成后调用 lease.Release() 依然安全无死锁。
+// 有界退出范围：调度循环内不含网络 I/O 或阻塞外部回调，关闭 stopCh 后各池立即排空等待者并退出；
+// 已派发的在途请求仍持有 Lease，在其执行完毕后调用 lease.Release() 依然安全无死锁。
 func (s *Scheduler) Close() error {
 	if s == nil {
 		return nil
@@ -450,35 +484,32 @@ func (p *poolState) signalWake() {
 	}
 }
 
-// releaseLease 在单一临界区内归还池运行数与共享实例 local_reserved，并唤醒所有关联等待池。
+// releaseLease 在单一临界区内归还池运行数与共享实例 local_reserved，并锁外非阻塞唤醒关联等待池。
 func (p *poolState) releaseLease(inst *instanceAccount) {
 	p.sched.capMu.Lock()
 	if p.running > 0 {
 		p.running--
 	}
-
-	var wakeOrder []*poolState
+	start := 0
 	if inst != nil {
 		if inst.localReserved > 0 {
 			inst.localReserved--
 		}
-		// 按轮转起点复制订阅池顺序，防止多逻辑池共享同一物理实例时固定顺序造成饿死。
-		n := len(inst.pools)
-		if n > 0 {
-			start := inst.wakeCursor % n
+		if n := len(inst.pools); n > 0 {
+			start = inst.wakeCursor % n
 			inst.wakeCursor = (start + 1) % n
-			wakeOrder = make([]*poolState, 0, n)
-			for i := 0; i < n; i++ {
-				wakeOrder = append(wakeOrder, inst.pools[(start+i)%n])
-			}
 		}
-	} else {
-		wakeOrder = []*poolState{p}
 	}
 	p.sched.capMu.Unlock()
 
-	for _, target := range wakeOrder {
-		target.signalWake()
+	if inst == nil {
+		p.signalWake()
+		return
+	}
+	// inst.pools 在 Scheduler.New 完成后不可变，锁外直接按轮转起点非阻塞发送唤醒，避免每次释放分配切片；
+	// 轮转仅用于避免固定偏向同一池，不宣称构成严格的跨池公平或绝对无饥饿保证。
+	for i := range inst.pools {
+		inst.pools[(start+i)%len(inst.pools)].signalWake()
 	}
 }
 
@@ -524,11 +555,7 @@ func (p *poolState) tryReserve() *Lease {
 	p.rrCursor = (chosenIdx + 1) % n
 	p.running++
 	chosen.localReserved++
-	return &Lease{
-		pool:       p,
-		inst:       chosen,
-		instanceID: chosen.id,
-	}
+	return &Lease{pool: p, inst: chosen}
 }
 
 func (p *poolState) hasAvailableBackend() bool {
@@ -553,6 +580,7 @@ func (p *poolState) setQueued(n int) {
 
 // runLoop 是单个模型池唯一的串行调度循环 goroutine。
 // 退出条件：p.stopCh 关闭；退出前排空全部等待者返回 ErrClosed 并停止内部定时器，由 Scheduler.wg 等待回收。
+// 每一步派发、淘汰与定时器重设均按最新时间（p.sched.now()）核对，绝不复用调度事件早期的过期时间快照。
 func (p *poolState) runLoop() {
 	var (
 		timer  *time.Timer
@@ -569,18 +597,12 @@ func (p *poolState) runLoop() {
 			timerC = nil
 		}
 	}
-	armEarliestTimer := func(now time.Time) {
+	armTimer := func(earliest time.Time, hasWaiters bool) {
 		stopTimer()
-		if len(p.waiters) == 0 {
+		if !hasWaiters {
 			return
 		}
-		earliest := p.waiters[0].waitDeadline
-		for _, w := range p.waiters[1:] {
-			if w.waitDeadline.Before(earliest) {
-				earliest = w.waitDeadline
-			}
-		}
-		d := earliest.Sub(now)
+		d := earliest.Sub(p.sched.now())
 		if d < 0 {
 			d = 0
 		}
@@ -603,149 +625,128 @@ func (p *poolState) runLoop() {
 			// 停机优先：若 stopCh 同时就绪，立即拒绝并排空退出。
 			select {
 			case <-p.stopCh:
-				cmd.resolve(acquireResult{err: ErrClosed})
+				cmd.resultCh <- acquireResult{err: ErrClosed}
 				p.drainOnClose()
 				return
 			default:
 			}
-			now := p.sched.now()
-			p.evictInactive(now)
-			p.handleSubmit(cmd, now)
-			p.dispatchFront(now)
-			armEarliestTimer(now)
+			// 提交前先淘汰已失效等待者以释放真实队列空位，再处理提交、尝试队首派发并按最新时间重设定时器。
+			p.evictInactive()
+			p.handleSubmit(cmd)
+			p.dispatchFront()
+			earliest, ok := p.evictInactive()
+			armTimer(earliest, ok)
 
 		case <-p.wakeCh:
-			now := p.sched.now()
-			p.evictInactive(now)
-			p.dispatchFront(now)
-			armEarliestTimer(now)
+			p.dispatchFront()
+			earliest, ok := p.evictInactive()
+			armTimer(earliest, ok)
 
 		case <-timerC:
 			timerC = nil
-			now := p.sched.now()
-			p.evictInactive(now)
-			p.dispatchFront(now)
-			armEarliestTimer(now)
+			p.dispatchFront()
+			earliest, ok := p.evictInactive()
+			armTimer(earliest, ok)
 		}
 	}
 }
 
-func (p *poolState) handleSubmit(cmd *waiter, now time.Time) {
-	if cmd.isAbandoned() || cmd.ctx.Err() != nil {
-		cmd.resolve(acquireResult{err: classifyContextErr(cmd.ctx, cmd.reqDeadline, now)})
-		return
-	}
-	if !cmd.reqDeadline.IsZero() && !now.Before(cmd.reqDeadline) {
-		cmd.resolve(acquireResult{err: ErrRequestTimeout})
+func (p *poolState) handleSubmit(cmd *waiter) {
+	if err := cmd.preDispatchErr(p.sched.now()); err != nil {
+		cmd.resultCh <- acquireResult{err: err}
 		return
 	}
 	if !p.hasAvailableBackend() {
-		cmd.resolve(acquireResult{err: ErrNoAvailableBackend})
+		cmd.resultCh <- acquireResult{err: ErrNoAvailableBackend}
 		return
 	}
 
-	// 严格 FIFO：仅当当前队列无合法等待队首时，才允许新请求尝试直接原子预留派发；
+	// 严格 FIFO：仅当当前队列无合法等待队首时，才允许新请求直接原子预留派发；
 	// 避免后来者抢占刚刚空出的名额而绕过已排队的队首。
 	if len(p.waiters) == 0 {
 		if lease := p.tryReserve(); lease != nil {
-			cmd.resolve(acquireResult{lease: lease})
+			cmd.resultCh <- acquireResult{lease: lease}
 			return
 		}
 	}
 
 	// 显式禁用排队（QueueCapacity == 0）：有容量直派，无容量立即拒绝，不进入等待队列。
 	if p.queueCap == 0 {
-		cmd.resolve(acquireResult{err: ErrCapacityFull})
+		cmd.resultCh <- acquireResult{err: ErrCapacityFull}
 		return
 	}
 	if len(p.waiters) >= p.queueCap {
-		cmd.resolve(acquireResult{err: ErrQueueFull})
+		cmd.resultCh <- acquireResult{err: ErrQueueFull}
 		return
 	}
 
-	// 排队等待截止时间取 min(入队时间 + MaxQueueWait, 请求总截止时间)，严禁覆盖总截止时间。
-	queueDeadline := now.Add(p.maxQueueWait)
+	// 入队时基于最新时间计算排队截止时间 min(enqNow + MaxQueueWait, reqDeadline)，严禁延长总截止时间。
+	enqNow := p.sched.now()
+	if err := cmd.preDispatchErr(enqNow); err != nil {
+		cmd.resultCh <- acquireResult{err: err}
+		return
+	}
+	queueDeadline := enqNow.Add(p.maxQueueWait)
 	cmd.waitDeadline = queueDeadline
 	cmd.cappedByReq = false
 	if !cmd.reqDeadline.IsZero() && !queueDeadline.Before(cmd.reqDeadline) {
 		cmd.waitDeadline = cmd.reqDeadline
 		cmd.cappedByReq = true
 	}
-	if !now.Before(cmd.waitDeadline) {
-		if cmd.cappedByReq {
-			cmd.resolve(acquireResult{err: ErrRequestTimeout})
-		} else {
-			cmd.resolve(acquireResult{err: ErrQueueTimeout})
-		}
-		return
-	}
 
 	p.waiters = append(p.waiters, cmd)
-	p.setQueued(len(p.waiters))
-	if p.sched.onEnqueue != nil {
-		p.sched.onEnqueue(p.name, len(p.waiters))
+	depth := len(p.waiters)
+	p.setQueued(depth)
+	if p.sched.enqueueEvents != nil {
+		select {
+		case p.sched.enqueueEvents <- EnqueueEvent{Pool: p.name, QueueDepth: depth}:
+		default:
+		}
 	}
 }
 
-// evictInactive 清理队列中所有已取消、已放弃或已超过等待截止时间的任务，及时归还队列容量。
-func (p *poolState) evictInactive(now time.Time) {
+// evictInactive 在单次扫描中清理所有已取消或已超期的等待任务，并同时返回剩余任务的最早等待截止时间。
+func (p *poolState) evictInactive() (earliest time.Time, hasWaiters bool) {
 	if len(p.waiters) == 0 {
-		return
+		return time.Time{}, false
 	}
 	kept := p.waiters[:0]
 	for _, w := range p.waiters {
-		if w.isAbandoned() || w.ctx.Err() != nil {
-			w.resolve(acquireResult{err: classifyContextErr(w.ctx, w.reqDeadline, now)})
-			continue
-		}
-		if !w.reqDeadline.IsZero() && !now.Before(w.reqDeadline) {
-			w.resolve(acquireResult{err: ErrRequestTimeout})
-			continue
-		}
-		if !now.Before(w.waitDeadline) {
-			if w.cappedByReq {
-				w.resolve(acquireResult{err: ErrRequestTimeout})
-			} else {
-				w.resolve(acquireResult{err: ErrQueueTimeout})
-			}
+		if err := w.waitErr(p.sched.now()); err != nil {
+			w.resultCh <- acquireResult{err: err}
 			continue
 		}
 		kept = append(kept, w)
+		if !hasWaiters || w.waitDeadline.Before(earliest) {
+			earliest = w.waitDeadline
+			hasWaiters = true
+		}
 	}
-	// 清空尾部引用指针，避免被移除的 waiter 及其 context 滞留在底层数组中。
 	for i := len(kept); i < len(p.waiters); i++ {
 		p.waiters[i] = nil
 	}
-	p.waiters = kept
+	if len(kept) == 0 {
+		p.waiters = nil
+	} else {
+		p.waiters = kept
+	}
 	p.setQueued(len(p.waiters))
+	return earliest, hasWaiters
 }
 
 // dispatchFront 严格按 FIFO 顺序尝试为队首任务原子预留容量；队首无法派发时立即停止，禁止插队。
-func (p *poolState) dispatchFront(now time.Time) {
+// 每次调用 tryReserve 前均重新读取 p.sched.now() 复核队首是否超期或取消，防止批量派发中过期任务取得执行权。
+func (p *poolState) dispatchFront() {
 	for len(p.waiters) > 0 {
 		head := p.waiters[0]
-		if head.isAbandoned() || head.ctx.Err() != nil {
+		if err := head.waitErr(p.sched.now()); err != nil {
 			p.popHead()
-			head.resolve(acquireResult{err: classifyContextErr(head.ctx, head.reqDeadline, now)})
-			continue
-		}
-		if !head.reqDeadline.IsZero() && !now.Before(head.reqDeadline) {
-			p.popHead()
-			head.resolve(acquireResult{err: ErrRequestTimeout})
-			continue
-		}
-		if !now.Before(head.waitDeadline) {
-			p.popHead()
-			if head.cappedByReq {
-				head.resolve(acquireResult{err: ErrRequestTimeout})
-			} else {
-				head.resolve(acquireResult{err: ErrQueueTimeout})
-			}
+			head.resultCh <- acquireResult{err: err}
 			continue
 		}
 		if !p.hasAvailableBackend() {
 			p.popHead()
-			head.resolve(acquireResult{err: ErrNoAvailableBackend})
+			head.resultCh <- acquireResult{err: ErrNoAvailableBackend}
 			continue
 		}
 
@@ -755,50 +756,32 @@ func (p *poolState) dispatchFront(now time.Time) {
 			return
 		}
 		p.popHead()
-		head.resolve(acquireResult{lease: lease})
+		head.resultCh <- acquireResult{lease: lease}
 	}
 }
 
+// popHead 以 O(1) 移除队首并立即清空指针引用；队列清空时释放底层数组，头部空洞较大时做轻量压缩。
 func (p *poolState) popHead() {
 	if len(p.waiters) == 0 {
 		return
 	}
-	copy(p.waiters, p.waiters[1:])
-	p.waiters[len(p.waiters)-1] = nil
-	p.waiters = p.waiters[:len(p.waiters)-1]
+	p.waiters[0] = nil
+	p.waiters = p.waiters[1:]
+	if len(p.waiters) == 0 {
+		p.waiters = nil
+	} else if cap(p.waiters) > 64 && len(p.waiters)*2 < cap(p.waiters) {
+		compacted := make([]*waiter, len(p.waiters))
+		copy(compacted, p.waiters)
+		p.waiters = compacted
+	}
 	p.setQueued(len(p.waiters))
 }
 
 func (p *poolState) drainOnClose() {
 	for i, w := range p.waiters {
-		w.resolve(acquireResult{err: ErrClosed})
+		w.resultCh <- acquireResult{err: ErrClosed}
 		p.waiters[i] = nil
 	}
 	p.waiters = nil
 	p.setQueued(0)
-}
-
-func checkPreSubmitContext(ctx context.Context, reqDeadline, now time.Time) error {
-	if ctx != nil && ctx.Err() != nil {
-		return classifyContextErr(ctx, reqDeadline, now)
-	}
-	if !reqDeadline.IsZero() && !now.Before(reqDeadline) {
-		return ErrRequestTimeout
-	}
-	return nil
-}
-
-func classifyContextErr(ctx context.Context, reqDeadline, now time.Time) error {
-	if ctx != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ErrRequestTimeout
-		}
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return context.Canceled
-		}
-	}
-	if !reqDeadline.IsZero() && !now.Before(reqDeadline) {
-		return ErrRequestTimeout
-	}
-	return context.Canceled
 }

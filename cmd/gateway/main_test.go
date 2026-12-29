@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -588,14 +589,160 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 
 type enqueueNotifyHandler struct {
 	onQueued func()
+	blockCh  <-chan struct{}
 }
 
 func (h *enqueueNotifyHandler) Enabled(context.Context, slog.Level) bool { return true }
 func (h *enqueueNotifyHandler) Handle(_ context.Context, r slog.Record) error {
-	if r.Message == "gateway request queued" && h.onQueued != nil {
-		h.onQueued()
+	if r.Message == "gateway request queued" {
+		if h.onQueued != nil {
+			h.onQueued()
+		}
+		if h.blockCh != nil {
+			<-h.blockCh
+		}
 	}
 	return nil
 }
 func (h *enqueueNotifyHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *enqueueNotifyHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestRunWithDepsBlockedEnqueueLogNeverBlocksShutdownOrDrain(t *testing.T) {
+	// C1-02 网关装配回归：即使入队日志输出被慢/堵塞接收端卡住，
+	// 调度器仍不受阻塞，SIGTERM 能立即以 503 唤醒排队等待者并优雅排空在途请求。
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	queuedB := make(chan struct{})
+	logBlock := make(chan struct{})
+	var unblockLogOnce sync.Once
+	unblockLog := func() { unblockLogOnce.Do(func() { close(logBlock) }) }
+	defer unblockLog()
+
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+		close(enteredA)
+		select {
+		case <-releaseA:
+			out := "drained-under-blocked-log"
+			return &inferencev1.GenerateResponse{
+				Model:        req.GetModel(),
+				Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+				FinishReason: "stop",
+			}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	cfg := testGatewayConfig(rawLn.Addr().String())
+	cfg.LocalMaxConcurrency = 1
+	cfg.WorkerCapacity = 1
+	cfg.LocalQueueCapacity = 2
+	cfg.LocalMaxQueueWait = 5 * time.Second
+
+	logHandler := &enqueueNotifyHandler{
+		onQueued: func() {
+			select {
+			case <-queuedB:
+			default:
+				close(queuedB)
+			}
+		},
+		blockCh: logBlock,
+	}
+
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- runWithDeps(
+			srvCtx,
+			cfg,
+			func(string) (closableWorkerClient, error) { return client, nil },
+			func(string, string) (net.Listener, error) { return rawLn, nil },
+			slog.New(logHandler),
+			3*time.Second,
+		)
+	}()
+
+	type respRes struct {
+		status int
+		body   string
+		err    error
+	}
+	sendReq := func(content string) <-chan respRes {
+		ch := make(chan respRes, 1)
+		go func() {
+			hc := &http.Client{Timeout: 5 * time.Second}
+			defer hc.CloseIdleConnections()
+			req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+				strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"`+content+`"}]}`))
+			if err != nil {
+				ch <- respRes{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+			resp, err := hc.Do(req)
+			if err != nil {
+				ch <- respRes{err: err}
+				return
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			ch <- respRes{status: resp.StatusCode, body: string(raw)}
+		}()
+		return ch
+	}
+
+	resA := sendReq("inflight")
+	select {
+	case <-enteredA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("A did not enter workerClient")
+	}
+
+	resB := sendReq("queued")
+	select {
+	case <-queuedB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("enqueue log handler not entered")
+	}
+
+	// 日志协程此刻正阻塞在 logBlock 上；触发停机后 B 仍须立即返回 503 且 A 正常排空返回 200。
+	cancelSrv()
+	select {
+	case rb := <-resB:
+		if rb.err != nil || rb.status != http.StatusServiceUnavailable || !strings.Contains(rb.body, `"code":"service_shutting_down"`) {
+			t.Fatalf("queued B under blocked log = %+v, want 503 service_shutting_down", rb)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued B blocked on stalled enqueue log during shutdown")
+	}
+
+	close(releaseA)
+	select {
+	case ra := <-resA:
+		if ra.err != nil || ra.status != http.StatusOK {
+			t.Fatalf("in-flight A under blocked log = %+v, want 200", ra)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight A did not drain under blocked log")
+	}
+
+	// 放行受阻日志，验证 runWithDeps 完整退出且共享 workerClient 仅关闭 1 次。
+	unblockLog()
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			t.Fatalf("runWithDeps returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runWithDeps did not exit after unblocking logger")
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("workerClient.Close() call count = %d, want 1", got)
+	}
+}

@@ -826,3 +826,496 @@ func TestC1CancelTimeoutsNoBackendAndClose(t *testing.T) {
 		}
 	})
 }
+
+func TestSchedulerP1_01FreshClockChecksAtDispatchAndBudgetClassification(t *testing.T) {
+	// C1-01 回归：验证直接准入、队列派发、批量派发、定时器重设均按最新时间核对，
+	// 绝不复用调度事件早期的过期 now 快照，且双预算均已到期时严格按先到期预算一致归类。
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	t.Run("直接准入前时钟到达总截止返回ErrRequestTimeout且不占名额", func(t *testing.T) {
+		var mu sync.Mutex
+		cur := base
+		var calls atomic.Int32
+		s, err := New(Config{
+			Now: func() time.Time {
+				// Submit 入口检查(1) 在期限内，第 2 次（handleSubmit 直接准入边界复核）跃进至总截止时刻。
+				mu.Lock()
+				defer mu.Unlock()
+				if calls.Add(1) >= 2 {
+					cur = base.Add(time.Second)
+				}
+				return cur
+			},
+			Instances: []InstanceConfig{{ID: "w1", Capacity: 1}},
+			Pools: []PoolConfig{{
+				Name:          "direct-check",
+				Capacity:      1,
+				QueueCapacity: 1,
+				MaxQueueWait:  5 * time.Second,
+				InstanceIDs:   []string{"w1"},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		lease, err := s.Submit(context.Background(), "direct-check", base.Add(time.Second))
+		if lease != nil {
+			lease.Release()
+		}
+		if !errors.Is(err, ErrRequestTimeout) {
+			t.Fatalf("direct admit at expired boundary = (%v, %v), want (nil, ErrRequestTimeout)", lease, err)
+		}
+		waitPoolIdle(t, s, "direct-check", 2*time.Second)
+		if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
+			t.Fatalf("LocalReserved = %d, want 0", is.LocalReserved)
+		}
+	})
+
+	t.Run("同轮与跨轮时钟推进2s且A释放绝不派发已超排队截止的B", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			cur      = base
+			armed    bool
+			advanced bool
+			holdA    *Lease
+			schedRef *Scheduler
+		)
+		s, err := New(Config{
+			Now: func() time.Time {
+				mu.Lock()
+				shouldCheck := armed && !advanced && schedRef != nil
+				sLocal := schedRef
+				mu.Unlock()
+
+				// 精确语义触发点：当 B 已进入等待队列（Queued==1）后的首次 Now()（即同轮 dispatchFront 边界）
+				// 推进时钟 2s 并同步释放 A；若复用旧 now 快照会把 Lease 错发给已超期的 B。
+				if shouldCheck {
+					if snap, ok := sLocal.PoolSnapshot("same-turn-stale"); ok && snap.Queued == 1 {
+						var releaseTarget *Lease
+						mu.Lock()
+						if armed && !advanced {
+							advanced = true
+							cur = base.Add(2 * time.Second)
+							releaseTarget = holdA
+						}
+						mu.Unlock()
+						if releaseTarget != nil {
+							releaseTarget.Release()
+						}
+					}
+				}
+
+				mu.Lock()
+				now := cur
+				mu.Unlock()
+				return now
+			},
+			Instances: []InstanceConfig{{ID: "w1", Capacity: 1}},
+			Pools: []PoolConfig{{
+				Name:          "same-turn-stale",
+				Capacity:      1,
+				QueueCapacity: 1,
+				MaxQueueWait:  time.Second,
+				InstanceIDs:   []string{"w1"},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		mu.Lock()
+		schedRef = s
+		mu.Unlock()
+		t.Cleanup(func() { _ = s.Close() })
+
+		// 场景 1（跨轮释放）：B 入队 -> 时钟跃进 2s -> 释放 A -> B 必须返回 ErrQueueTimeout。
+		holdA, err = s.Submit(context.Background(), "same-turn-stale", base.Add(10*time.Second))
+		if err != nil {
+			t.Fatalf("submit A: %v", err)
+		}
+		chB := make(chan submitResult, 1)
+		go func() {
+			l, e := s.Submit(context.Background(), "same-turn-stale", base.Add(10*time.Second))
+			chB <- submitResult{lease: l, err: e}
+		}()
+		waitPoolQueued(t, s, "same-turn-stale", 1, 2*time.Second)
+
+		mu.Lock()
+		cur = base.Add(2 * time.Second)
+		mu.Unlock()
+		holdA.Release()
+
+		resB := waitSubmitResult(t, "expired-b-on-release", chB, 2*time.Second)
+		if resB.lease != nil {
+			resB.lease.Release()
+		}
+		if !errors.Is(resB.err, ErrQueueTimeout) {
+			t.Fatalf("expired B after 2s jump = (%v, %v), want (nil, ErrQueueTimeout)", resB.lease, resB.err)
+		}
+		waitPoolIdle(t, s, "same-turn-stale", 2*time.Second)
+
+		// 场景 2（同轮边界）：A 再次占位，激活 armed 使 B 入队后的同轮 dispatchFront 前推进 2s 并同步释放 A。
+		mu.Lock()
+		cur = base
+		mu.Unlock()
+		holdA, err = s.Submit(context.Background(), "same-turn-stale", base.Add(10*time.Second))
+		if err != nil {
+			t.Fatalf("submit A2: %v", err)
+		}
+		defer holdA.Release()
+
+		mu.Lock()
+		armed = true
+		advanced = false
+		mu.Unlock()
+		lB2, errB2 := s.Submit(context.Background(), "same-turn-stale", base.Add(10*time.Second))
+		if lB2 != nil {
+			lB2.Release()
+		}
+		if !errors.Is(errB2, ErrQueueTimeout) {
+			t.Fatalf("same-turn stale B2 = (%v, %v), want (nil, ErrQueueTimeout)", lB2, errB2)
+		}
+		waitPoolIdle(t, s, "same-turn-stale", 2*time.Second)
+		if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
+			t.Fatalf("LocalReserved = %d, want 0", is.LocalReserved)
+		}
+	})
+
+	t.Run("批量派发期间时钟跃过第二队首截止仅派发第一队首并保持容量精确", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			cur         = base
+			batchActive bool
+			batchCalls  int
+		)
+		s, err := New(Config{
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				if batchActive {
+					batchCalls++
+					// 第 1 次检查（W1）：T0+500ms（仍在 1s 内，允许派发）；
+					// 第 2 次检查（W2，同一次 dispatchFront 循环）：T0+2s（已超 1s，必须淘汰）。
+					if batchCalls == 1 {
+						cur = base.Add(500 * time.Millisecond)
+					} else {
+						cur = base.Add(2 * time.Second)
+					}
+				}
+				return cur
+			},
+			Instances: []InstanceConfig{{ID: "w2", Capacity: 2}},
+			Pools: []PoolConfig{{
+				Name:          "batch-dispatch",
+				Capacity:      2,
+				QueueCapacity: 2,
+				MaxQueueWait:  time.Second,
+				InstanceIDs:   []string{"w2"},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		h1, err := s.Submit(context.Background(), "batch-dispatch", base.Add(10*time.Second))
+		if err != nil {
+			t.Fatalf("hold 1: %v", err)
+		}
+		h2, err := s.Submit(context.Background(), "batch-dispatch", base.Add(10*time.Second))
+		if err != nil {
+			h1.Release()
+			t.Fatalf("hold 2: %v", err)
+		}
+
+		ch1 := make(chan submitResult, 1)
+		go func() {
+			l, e := s.Submit(context.Background(), "batch-dispatch", base.Add(10*time.Second))
+			ch1 <- submitResult{lease: l, err: e}
+		}()
+		waitPoolQueued(t, s, "batch-dispatch", 1, 2*time.Second)
+
+		ch2 := make(chan submitResult, 1)
+		go func() {
+			l, e := s.Submit(context.Background(), "batch-dispatch", base.Add(10*time.Second))
+			ch2 <- submitResult{lease: l, err: e}
+		}()
+		waitPoolQueued(t, s, "batch-dispatch", 2, 2*time.Second)
+
+		// 同时释放 2 个槽位，开启批量派发步进时钟。
+		mu.Lock()
+		batchActive = true
+		mu.Unlock()
+		h1.Release()
+		h2.Release()
+
+		r1 := waitSubmitResult(t, "batch-w1", ch1, 2*time.Second)
+		r2 := waitSubmitResult(t, "batch-w2", ch2, 2*time.Second)
+		if r1.err != nil || r1.lease == nil {
+			if r2.lease != nil {
+				r2.lease.Release()
+			}
+			t.Fatalf("batch W1 = (%v, %v), want valid lease", r1.lease, r1.err)
+		}
+		if r2.lease != nil {
+			r2.lease.Release()
+		}
+		if !errors.Is(r2.err, ErrQueueTimeout) {
+			r1.lease.Release()
+			t.Fatalf("batch W2 after mid-batch clock jump = (%v, %v), want (nil, ErrQueueTimeout)", r2.lease, r2.err)
+		}
+
+		// 仅有 W1 占用 1 个名额，释放 W1 后全部归零。
+		if pSnap, _ := s.PoolSnapshot("batch-dispatch"); pSnap.Running != 1 || pSnap.Queued != 0 {
+			r1.lease.Release()
+			t.Fatalf("pool snapshot after batch = %+v, want Running=1 Queued=0", pSnap)
+		}
+		r1.lease.Release()
+		waitPoolIdle(t, s, "batch-dispatch", 2*time.Second)
+		if is, _ := s.InstanceSnapshot("w2"); is.LocalReserved != 0 {
+			t.Fatalf("LocalReserved = %d, want 0", is.LocalReserved)
+		}
+	})
+
+	t.Run("双预算均已到期按先到期预算一致归类且客户端取消最高优先", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			maxQueueWait time.Duration
+			reqOffset    time.Duration
+			jumpTo       time.Duration
+			cancelClient bool
+			wantErr      error
+		}{
+			{name: "排队预算先到期_1s_早于总预算_1.5s", maxQueueWait: time.Second, reqOffset: 1500 * time.Millisecond, jumpTo: 2 * time.Second, wantErr: ErrQueueTimeout},
+			{name: "总预算先到期_1s_早于排队预算_2s", maxQueueWait: 2 * time.Second, reqOffset: time.Second, jumpTo: 2 * time.Second, wantErr: ErrRequestTimeout},
+			{name: "双预算同时到期_1s_归类总超时", maxQueueWait: time.Second, reqOffset: time.Second, jumpTo: 2 * time.Second, wantErr: ErrRequestTimeout},
+			{name: "双预算均到期但客户端取消优先返回Canceled", maxQueueWait: time.Second, reqOffset: 1500 * time.Millisecond, jumpTo: 2 * time.Second, cancelClient: true, wantErr: context.Canceled},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+				cur := base
+				s, err := New(Config{
+					Now: func() time.Time {
+						mu.Lock()
+						defer mu.Unlock()
+						return cur
+					},
+					Pools: []PoolConfig{{
+						Name:          "classify",
+						Capacity:      1,
+						QueueCapacity: 1,
+						MaxQueueWait:  tc.maxQueueWait,
+						Direct:        true,
+					}},
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+
+				hold, err := s.Submit(context.Background(), "classify", base.Add(10*time.Second))
+				if err != nil {
+					t.Fatalf("hold: %v", err)
+				}
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ch := make(chan submitResult, 1)
+				go func() {
+					l, e := s.Submit(ctx, "classify", base.Add(tc.reqOffset))
+					ch <- submitResult{lease: l, err: e}
+				}()
+				waitPoolQueued(t, s, "classify", 1, 2*time.Second)
+
+				mu.Lock()
+				cur = base.Add(tc.jumpTo)
+				mu.Unlock()
+				if tc.cancelClient {
+					cancel()
+				}
+				hold.Release()
+
+				res := waitSubmitResult(t, tc.name, ch, 2*time.Second)
+				if res.lease != nil {
+					res.lease.Release()
+				}
+				if !errors.Is(res.err, tc.wantErr) {
+					t.Fatalf("%s: got (%v, %v), want (nil, %v)", tc.name, res.lease, res.err, tc.wantErr)
+				}
+				waitPoolIdle(t, s, "classify", 2*time.Second)
+			})
+		}
+	})
+
+	t.Run("定时器重设按最新时间计算而非复用入队旧快照", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			cur         = base
+			queuedReads int
+			schedRef    *Scheduler
+		)
+		s, err := New(Config{
+			Now: func() time.Time {
+				mu.Lock()
+				sLocal := schedRef
+				mu.Unlock()
+				if sLocal != nil {
+					if snap, ok := sLocal.PoolSnapshot("fresh-timer"); ok && snap.Queued == 1 {
+						mu.Lock()
+						queuedReads++
+						// 第 1 次在 dispatchFront，第 2 次在 evictInactive，第 3 次在 armTimer：
+						// 在 armTimer 读取最新时间时时钟已推进 10s（超过 MaxQueueWait=10s），
+						// 若 armTimer 使用最新时间则 d=0 立即触发定时器淘汰，绝不白等 10s。
+						if queuedReads >= 3 {
+							cur = base.Add(10 * time.Second)
+						}
+						now := cur
+						mu.Unlock()
+						return now
+					}
+				}
+				mu.Lock()
+				now := cur
+				mu.Unlock()
+				return now
+			},
+			Pools: []PoolConfig{{
+				Name:          "fresh-timer",
+				Capacity:      1,
+				QueueCapacity: 1,
+				MaxQueueWait:  10 * time.Second,
+				Direct:        true,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		mu.Lock()
+		schedRef = s
+		mu.Unlock()
+		t.Cleanup(func() { _ = s.Close() })
+
+		hold, err := s.Submit(context.Background(), "fresh-timer", base.Add(30*time.Second))
+		if err != nil {
+			t.Fatalf("hold: %v", err)
+		}
+		defer hold.Release()
+
+		start := time.Now()
+		l, e := s.Submit(context.Background(), "fresh-timer", base.Add(30*time.Second))
+		if l != nil {
+			l.Release()
+		}
+		if !errors.Is(e, ErrQueueTimeout) {
+			t.Fatalf("fresh-timer submit = (%v, %v), want (nil, ErrQueueTimeout)", l, e)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("armTimer took %v, expected immediate 0-delay eviction on fresh clock", elapsed)
+		}
+	})
+}
+
+func TestSchedulerP1_02UnconsumedEnqueueEventsNeverBlockCoreOperations(t *testing.T) {
+	// C1-02 回归：即使观测端完全不消费 EnqueueEvents（包括无缓冲通道与已满缓冲通道），
+	// 调度循环仍可正常完成入队、容量释放、客户端取消（Submit 立即返回）与 Close() 退出。
+	cases := []struct {
+		name     string
+		makeChan func() chan EnqueueEvent
+	}{
+		{name: "无缓冲观测通道无人消费", makeChan: func() chan EnqueueEvent { return make(chan EnqueueEvent) }},
+		{name: "已满有界观测通道无人消费", makeChan: func() chan EnqueueEvent {
+			ch := make(chan EnqueueEvent, 1)
+			ch <- EnqueueEvent{Pool: "prefilled", QueueDepth: 99}
+			return ch
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			unconsumed := tc.makeChan()
+			s, err := New(Config{
+				EnqueueEvents: unconsumed,
+				Instances:     []InstanceConfig{{ID: "w1", Capacity: 1}},
+				Pools: []PoolConfig{{
+					Name:          "nonblock-obs",
+					Capacity:      1,
+					QueueCapacity: 2,
+					MaxQueueWait:  5 * time.Second,
+					InstanceIDs:   []string{"w1"},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			holdA, err := s.Submit(context.Background(), "nonblock-obs", time.Now().Add(5*time.Second))
+			if err != nil {
+				t.Fatalf("submit A: %v", err)
+			}
+
+			ctxB, cancelB := context.WithCancel(context.Background())
+			chB := make(chan submitResult, 1)
+			go func() {
+				l, e := s.Submit(ctxB, "nonblock-obs", time.Now().Add(5*time.Second))
+				chB <- submitResult{lease: l, err: e}
+			}()
+			waitPoolQueued(t, s, "nonblock-obs", 1, 2*time.Second)
+
+			chC := make(chan submitResult, 1)
+			go func() {
+				l, e := s.Submit(context.Background(), "nonblock-obs", time.Now().Add(5*time.Second))
+				chC <- submitResult{lease: l, err: e}
+			}()
+			waitPoolQueued(t, s, "nonblock-obs", 2, 2*time.Second)
+
+			// 1. 取消排队中的 B：Submit 必须立即返回 context.Canceled，不受未消费通道阻塞。
+			cancelB()
+			rB := waitSubmitResult(t, "cancel-B-unconsumed", chB, 500*time.Millisecond)
+			if rB.lease != nil || !errors.Is(rB.err, context.Canceled) {
+				if rB.lease != nil {
+					rB.lease.Release()
+				}
+				t.Fatalf("canceled B = (%v, %v), want (nil, context.Canceled)", rB.lease, rB.err)
+			}
+
+			// 2. 释放 A：队首 C 立即取得 Lease。
+			holdA.Release()
+			rC := waitSubmitResult(t, "dispatch-C-unconsumed", chC, 500*time.Millisecond)
+			if rC.err != nil || rC.lease == nil {
+				t.Fatalf("dispatched C = (%v, %v), want valid lease", rC.lease, rC.err)
+			}
+
+			// 3. 再次入队 D 并调用 Close()：D 立即收到 ErrClosed 且 Close() 在 500ms 内返回。
+			chD := make(chan submitResult, 1)
+			go func() {
+				l, e := s.Submit(context.Background(), "nonblock-obs", time.Now().Add(5*time.Second))
+				chD <- submitResult{lease: l, err: e}
+			}()
+			waitPoolQueued(t, s, "nonblock-obs", 1, 2*time.Second)
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- s.Close() }()
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("Close err: %v", err)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("Scheduler.Close() blocked while EnqueueEvents was unconsumed")
+			}
+
+			rD := waitSubmitResult(t, "closed-D-unconsumed", chD, 500*time.Millisecond)
+			if rD.lease != nil || !errors.Is(rD.err, ErrClosed) {
+				t.Fatalf("closed D = (%v, %v), want (nil, ErrClosed)", rD.lease, rD.err)
+			}
+
+			// 4. 在途 C 在 Close 后释放同样安全归零。
+			rC.lease.Release()
+			if is, _ := s.InstanceSnapshot("w1"); is.LocalReserved != 0 {
+				t.Fatalf("final LocalReserved = %d, want 0", is.LocalReserved)
+			}
+		})
+	}
+}
