@@ -99,6 +99,27 @@ func newStreamTestRouter(
 	return r, limiter
 }
 
+// deadlineResponseRecorder 在 httptest.ResponseRecorder 之上补齐 SetWriteDeadline 与 FlushError 能力，
+// 模拟真实 net/http.response 的接口契约，避免单测需要放松生产代码的 fail-closed 写超时保护。
+type deadlineResponseRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func newDeadlineRecorder() *deadlineResponseRecorder {
+	return &deadlineResponseRecorder{ResponseRecorder: httptest.NewRecorder()}
+}
+
+func (r *deadlineResponseRecorder) SetWriteDeadline(t time.Time) error {
+	r.deadlines = append(r.deadlines, t)
+	return nil
+}
+
+func (r *deadlineResponseRecorder) FlushError() error {
+	r.ResponseRecorder.Flush()
+	return nil
+}
+
 // parseSSEDataEvents 解析标准 SSE 响应正文（以 "\n\n" 分隔，每个事件单行 "data: ..."）。
 func parseSSEDataEvents(t *testing.T, raw string) []string {
 	t.Helper()
@@ -144,11 +165,14 @@ func TestStreamNormalSSEToolCallsAndUsageSemantics(t *testing.T) {
 			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
 		))
 		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
-		w := httptest.NewRecorder()
+		w := newDeadlineRecorder()
 		r.ServeHTTP(w, req)
 
 		if w.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+		}
+		if len(w.deadlines) == 0 || !w.deadlines[len(w.deadlines)-1].IsZero() {
+			t.Fatalf("expected non-empty SetWriteDeadline calls ending with zero reset, got %v", w.deadlines)
 		}
 		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
 			t.Fatalf("Content-Type = %q, want text/event-stream", ct)
@@ -258,7 +282,7 @@ func TestStreamNormalSSEToolCallsAndUsageSemantics(t *testing.T) {
 			`{"model":"mock-chat","messages":[{"role":"user","content":"check"}],"stream":true,"stream_options":{"include_usage":true}}`,
 		))
 		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
-		w := httptest.NewRecorder()
+		w := newDeadlineRecorder()
 		r.ServeHTTP(w, req)
 
 		if w.Code != http.StatusOK {
@@ -394,7 +418,7 @@ func TestStreamPreFirstFrameErrorsReturnJSONNot200(t *testing.T) {
 				`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
 			))
 			req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
-			w := httptest.NewRecorder()
+			w := newDeadlineRecorder()
 			r.ServeHTTP(w, req)
 
 			if w.Code != tc.wantStatus {
@@ -491,7 +515,7 @@ func TestStreamPostFirstFrameProtocolAndUpstreamErrorsEmitSSEErrorWithoutDone(t 
 				`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
 			))
 			req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
-			w := httptest.NewRecorder()
+			w := newDeadlineRecorder()
 			r.ServeHTTP(w, req)
 
 			if w.Code != http.StatusOK {
@@ -549,7 +573,8 @@ func (w *failingWriteResponseWriter) Write(p []byte) (int, error) {
 	}
 	return w.buf.Write(p)
 }
-func (w *failingWriteResponseWriter) Flush() {}
+func (w *failingWriteResponseWriter) SetWriteDeadline(time.Time) error { return nil }
+func (w *failingWriteResponseWriter) Flush()                           {}
 
 func TestStreamDownstreamWriteFailureCancelsRPCImmediately(t *testing.T) {
 	// 触发条件：第 2 次下游 Write 返回 broken pipe。
@@ -1147,6 +1172,122 @@ func TestStreamPreWriteDeadlineExhaustionErrorBoundaries(t *testing.T) {
 
 		if rw.writeCount != 2 {
 			t.Fatalf("writeCount = %d, want 2 (must not write error frame onto broken writer)", rw.writeCount)
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+}
+
+func TestStreamSetWriteDeadlineFailureFailsClosed(t *testing.T) {
+	// 触发条件：
+	//   1. 底层 Writer 不支持 SetWriteDeadline（如原生 httptest.ResponseRecorder 返回 http.ErrNotSupported）；
+	//   2. 底层 Writer 的 SetWriteDeadline 在首帧前返回真实套接字错误；
+	//   3. 底层 Writer 的 SetWriteDeadline 在首帧成功后的第二帧返回真实错误。
+	// 可观察结果：生产路径绝不静默跳过写截止时间继续 Write；立即取消上游 RPC、拒绝或中止流并归还名额。
+	delta1 := &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("d1")}}}
+	delta2 := &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("d2")}}}
+	finalChunk := &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}}}
+
+	t.Run("Writer 不支持 SetWriteDeadline 时首帧前 fail-closed 返回 500 JSON", func(t *testing.T) {
+		var capturedRPCCtx context.Context
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				capturedRPCCtx = ctx
+				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{{chunk: delta1}, {chunk: finalChunk}, {err: io.EOF}}}, nil
+			},
+		}
+		r, lim := newStreamTestRouter(t, 2, 5*time.Second, 2*time.Second, DefaultMaxSSEEventBytes, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		// 原生 httptest.ResponseRecorder 不支持 SetWriteDeadline（返回 http.ErrNotSupported）。
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500 when SetWriteDeadline unsupported (body=%s)", w.Code, w.Body.String())
+		}
+		var env ErrorResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || env.Error.Code != "sse_write_deadline_unsupported" {
+			t.Fatalf("error envelope = (%+v, %v), body=%s", env, err, w.Body.String())
+		}
+		if capturedRPCCtx == nil || !errors.Is(capturedRPCCtx.Err(), context.Canceled) {
+			t.Fatalf("rpcCtx err = %v, want Canceled", capturedRPCCtx.Err())
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("SetWriteDeadline 首帧返回真实错误时不执行 Write 并立即取消 RPC", func(t *testing.T) {
+		var capturedRPCCtx context.Context
+		var recvCalls atomic.Int32
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				capturedRPCCtx = ctx
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: delta1, hook: func(context.Context) { recvCalls.Add(1) }},
+						{chunk: delta2, hook: func(context.Context) { recvCalls.Add(1) }},
+						{chunk: finalChunk, hook: func(context.Context) { recvCalls.Add(1) }},
+					},
+				}, nil
+			},
+		}
+		r, lim := newStreamTestRouter(t, 2, 5*time.Second, 2*time.Second, DefaultMaxSSEEventBytes, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{deadlineErr: errors.New("use of closed network connection")}
+		r.ServeHTTP(rw, req)
+
+		if rw.writeCount != 0 {
+			t.Fatalf("writeCount = %d, want 0 when SetWriteDeadline fails", rw.writeCount)
+		}
+		if recvCalls.Load() != 1 {
+			t.Fatalf("recvCalls = %d, want 1 (must stop immediately)", recvCalls.Load())
+		}
+		if capturedRPCCtx == nil || !errors.Is(capturedRPCCtx.Err(), context.Canceled) {
+			t.Fatalf("rpcCtx err = %v, want Canceled", capturedRPCCtx.Err())
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("首帧后 SetWriteDeadline 返回错误时中止流且不发 DONE", func(t *testing.T) {
+		var capturedRPCCtx context.Context
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				capturedRPCCtx = ctx
+				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{{chunk: delta1}, {chunk: delta2}, {chunk: finalChunk}, {err: io.EOF}}}, nil
+			},
+		}
+		r, lim := newStreamTestRouter(t, 2, 5*time.Second, 2*time.Second, DefaultMaxSSEEventBytes, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		rw := &hookableResponseWriter{}
+		rw.afterWrite = func(n int) {
+			if n == 1 {
+				rw.deadlineErr = errors.New("socket broken before chunk 2")
+			}
+		}
+		r.ServeHTTP(rw, req)
+
+		if rw.writeCount != 1 {
+			t.Fatalf("writeCount = %d, want 1 (must not write chunk 2 or DONE)", rw.writeCount)
+		}
+		if strings.Contains(rw.buf.String(), "[DONE]") {
+			t.Fatalf("must not emit [DONE]: %s", rw.buf.String())
+		}
+		if capturedRPCCtx == nil || !errors.Is(capturedRPCCtx.Err(), context.Canceled) {
+			t.Fatalf("rpcCtx err = %v, want Canceled", capturedRPCCtx.Err())
 		}
 		if lim.Active() != 0 {
 			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())

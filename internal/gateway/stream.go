@@ -39,6 +39,10 @@ var (
 	//     已提交且下游仍可写时应通过有界短宽限写出 SSE request_timeout error（绝不发 [DONE]）；
 	//   - 真实 Write/Flush 失败则标记 writeFailed=true，不再向已损坏连接写错误帧。
 	errStreamBudgetExhausted = errors.New("stream request deadline exceeded before write")
+
+	// errWriteDeadlineUnsupported 标识底层 ResponseWriter 不支持 SetWriteDeadline，
+	// 无法保证慢客户端写超时保护；生产路径按 fail-closed 处理，严禁静默降级为无界写入。
+	errWriteDeadlineUnsupported = errors.New("streaming response writer does not support write deadline")
 )
 
 // GenerateChunkStream 抽象单次 Worker GenerateStream 服务端流的顺序读取句柄。
@@ -183,14 +187,19 @@ func (w *sseStreamWriter) writeErrorFrame(frame []byte) error {
 
 func (w *sseStreamWriter) writeFrameWithDeadline(frame []byte, writeDeadline time.Time) error {
 	// 在提交响应头与写入帧之前即施加写截止时间，确保响应头刷出与数据块写满发送缓冲时均严格有界。
-	if err := w.rc.SetWriteDeadline(writeDeadline); err == nil {
-		w.writeDeadlineSet = true
-	} else if !errors.Is(err, http.ErrNotSupported) {
-		w.logger.Warn("gateway failed to set sse write deadline",
-			"request_id", w.reqID,
-			"err", err,
-		)
+	// 明确 fail-closed 策略：
+	//   - Go 标准库 net/http.Server（经 Gin ResponseWriter.Unwrap()）原生支持 SetWriteDeadline；
+	//   - 若某中间层破坏了 Unwrap 链导致返回 http.ErrNotSupported，绝不能静默失去慢客户端保护，
+	//     必须拒绝继续写入（未提交首帧时返回 500 JSON，已提交后立即取消上游 RPC 并中止流）；
+	//   - 若 SetWriteDeadline 返回真实套接字错误（如连接已关闭），标记 writeFailed 并立即返回，不再继续 Write。
+	if err := w.rc.SetWriteDeadline(writeDeadline); err != nil {
+		w.writeFailed = true
+		if errors.Is(err, http.ErrNotSupported) {
+			return errWriteDeadlineUnsupported
+		}
+		return err
 	}
+	w.writeDeadlineSet = true
 
 	if !w.committed {
 		w.commitHeaders()
@@ -356,13 +365,18 @@ func serveStreamCompletion(
 		}
 	}
 
-	// handleWriteError 统一区分三类写路径失败：
+	// handleWriteError 统一区分四类写路径失败：
 	//  1. 写入前总预算耗尽（errStreamBudgetExhausted）-> 走 failStream 返回 504 JSON 或有界 SSE timeout error；
-	//  2. HTTP 客户端主动取消（reqCtx Canceled）-> 立即取消 RPC 并静默记录取消，不向已断开客户端写错误；
-	//  3. 真实下游 Write/Flush 失败（writer.writeFailed==true）-> 立即取消 RPC 并记录失败，不再向损坏连接写错误帧。
+	//  2. 底层 Writer 不支持 SetWriteDeadline（errWriteDeadlineUnsupported）-> 未提交首帧返回 500 JSON，已提交则立即中止；
+	//  3. HTTP 客户端主动取消（reqCtx Canceled）-> 立即取消 RPC 并静默记录取消，不向已断开客户端写错误；
+	//  4. 真实下游 SetWriteDeadline/Write/Flush 失败（writer.writeFailed==true）-> 立即取消 RPC 并记录失败，不再向损坏连接写错误帧。
 	handleWriteError := func(wErr error, stage string) {
 		if errors.Is(wErr, errStreamBudgetExhausted) {
 			failStream(*newRequestTimeoutError("inference request timed out"), stage+"_budget_exhausted", "DeadlineExceeded")
+			return
+		}
+		if errors.Is(wErr, errWriteDeadlineUnsupported) {
+			failStream(*newInternalError("sse_write_deadline_unsupported", "streaming response writer does not support write deadline"), stage+"_write_deadline_unsupported", "Internal")
 			return
 		}
 		cancelRPC()
