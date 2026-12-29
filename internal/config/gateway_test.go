@@ -35,11 +35,17 @@ var allConfigEnvKeys = []string{
 	EnvGatewayRequestTimeout,
 	EnvGatewayStreamWriteTimeout,
 	EnvGatewayMaxSSEEventBytes,
+	EnvGatewayLocalMaxConcurrency,
+	EnvGatewayWorkerCapacity,
+	EnvGatewayLocalQueueCapacity,
+	EnvGatewayLocalMaxQueueWait,
 	EnvGatewayRemoteBaseURL,
 	EnvGatewayRemoteAPIKey,
 	EnvGatewayRemoteModelAlias,
 	EnvGatewayRemoteUpstreamModel,
 	EnvGatewayRemoteMaxConcurrency,
+	EnvGatewayRemoteQueueCapacity,
+	EnvGatewayRemoteMaxQueueWait,
 	EnvGatewayRemoteDefaultMaxTokens,
 	EnvGatewayRemoteMaxOutputTokens,
 	EnvGatewayRemoteRequestTimeout,
@@ -87,10 +93,30 @@ func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
 			got.Remote.ModelAlias != DefaultGatewayRemoteModelAlias ||
 			got.Remote.UpstreamModel != "remote-model-v1" ||
 			got.Remote.MaxConcurrency != DefaultGatewayRemoteMaxConcurrency ||
+			got.Remote.QueueCapacity != DefaultGatewayRemoteQueueCapacity ||
+			got.Remote.MaxQueueWait != DefaultGatewayRemoteMaxQueueWait ||
 			got.Remote.DefaultMaxTokens != DefaultGatewayRemoteDefaultMaxTokens ||
 			got.Remote.MaxOutputTokens != DefaultGatewayRemoteMaxOutputTokens ||
 			got.Remote.RequestTimeout != DefaultGatewayRemoteRequestTimeout {
 			t.Fatalf("got.Remote = %+v", got.Remote)
+		}
+	})
+
+	t.Run("远程队列容量 0 显式禁用排队且自定义最长等待时间合法", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+		t.Setenv(EnvGatewayRemoteBaseURL, "https://api.example.com/v1")
+		t.Setenv(EnvGatewayRemoteAPIKey, "synthetic-upstream-key")
+		t.Setenv(EnvGatewayRemoteUpstreamModel, "remote-model-v1")
+		t.Setenv(EnvGatewayRemoteQueueCapacity, "0")
+		t.Setenv(EnvGatewayRemoteMaxQueueWait, "750ms")
+
+		got, err := LoadGateway()
+		if err != nil {
+			t.Fatalf("LoadGateway() unexpected error: %v", err)
+		}
+		if got.Remote.QueueCapacity != 0 || got.Remote.MaxQueueWait != 750*time.Millisecond {
+			t.Fatalf("got.Remote = %+v, want queue=0 wait=750ms", got.Remote)
 		}
 	})
 
@@ -182,6 +208,53 @@ func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
 				wantField: EnvGatewayRemoteMaxConcurrency,
 			},
 			{
+				name: "仅设置远程队列容量但缺失 BASE_URL 触发校验",
+				env: map[string]string{
+					EnvGatewayRemoteQueueCapacity: "4",
+				},
+				wantField: EnvGatewayRemoteBaseURL,
+			},
+			{
+				name: "远程队列容量显式空值",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:        leakedSecret,
+					EnvGatewayRemoteUpstreamModel: "m1",
+					EnvGatewayRemoteQueueCapacity: "",
+				},
+				wantField: EnvGatewayRemoteQueueCapacity,
+			},
+			{
+				name: "远程队列容量为负数",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:        leakedSecret,
+					EnvGatewayRemoteUpstreamModel: "m1",
+					EnvGatewayRemoteQueueCapacity: "-1",
+				},
+				wantField: EnvGatewayRemoteQueueCapacity,
+			},
+			{
+				name: "远程队列容量超过安全上限 65536",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:        leakedSecret,
+					EnvGatewayRemoteUpstreamModel: "m1",
+					EnvGatewayRemoteQueueCapacity: strconv.Itoa(MaxGatewayQueueCapacity + 1),
+				},
+				wantField: EnvGatewayRemoteQueueCapacity,
+			},
+			{
+				name: "远程最长排队时间为零",
+				env: map[string]string{
+					EnvGatewayRemoteBaseURL:       "http://127.0.0.1:18080/v1",
+					EnvGatewayRemoteAPIKey:        leakedSecret,
+					EnvGatewayRemoteUpstreamModel: "m1",
+					EnvGatewayRemoteMaxQueueWait:  "0s",
+				},
+				wantField: EnvGatewayRemoteMaxQueueWait,
+			},
+			{
 				name: "远程 default_max_tokens 大于 max_output_tokens",
 				env: map[string]string{
 					EnvGatewayRemoteBaseURL:          "http://127.0.0.1:18080/v1",
@@ -215,17 +288,21 @@ func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
 
 func defaultGatewayConfigForTest() GatewayConfig {
 	return GatewayConfig{
-		HTTPAddr:           DefaultGatewayHTTPAddr,
-		MaxHandlers:        DefaultGatewayMaxHandlers,
-		APIKey:             testSyntheticAPIKey,
-		WorkerAddr:         DefaultGatewayWorkerAddr,
-		ModelAlias:         DefaultGatewayModelAlias,
-		UpstreamModel:      DefaultGatewayUpstreamModel,
-		DefaultMaxTokens:   DefaultGatewayDefaultMaxTokens,
-		MaxOutputTokens:    DefaultGatewayMaxOutputTokens,
-		RequestTimeout:     DefaultGatewayRequestTimeout,
-		StreamWriteTimeout: DefaultGatewayStreamWriteTimeout,
-		MaxSSEEventBytes:   DefaultGatewayMaxSSEEventBytes,
+		HTTPAddr:            DefaultGatewayHTTPAddr,
+		MaxHandlers:         DefaultGatewayMaxHandlers,
+		APIKey:              testSyntheticAPIKey,
+		WorkerAddr:          DefaultGatewayWorkerAddr,
+		ModelAlias:          DefaultGatewayModelAlias,
+		UpstreamModel:       DefaultGatewayUpstreamModel,
+		DefaultMaxTokens:    DefaultGatewayDefaultMaxTokens,
+		MaxOutputTokens:     DefaultGatewayMaxOutputTokens,
+		RequestTimeout:      DefaultGatewayRequestTimeout,
+		StreamWriteTimeout:  DefaultGatewayStreamWriteTimeout,
+		MaxSSEEventBytes:    DefaultGatewayMaxSSEEventBytes,
+		LocalMaxConcurrency: DefaultGatewayLocalMaxConcurrency,
+		WorkerCapacity:      DefaultGatewayWorkerCapacity,
+		LocalQueueCapacity:  DefaultGatewayLocalQueueCapacity,
+		LocalMaxQueueWait:   DefaultGatewayLocalMaxQueueWait,
 	}
 }
 
@@ -245,30 +322,38 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 		{
 			name: "合法覆盖全部 Gateway 配置",
 			env: map[string]string{
-				EnvGatewayHTTPAddr:           ":18080",
-				EnvGatewayMaxHandlers:        "128",
-				EnvGatewayAPIKey:             "synthetic-override-key",
-				EnvGatewayWorkerAddr:         "worker.internal:50052",
-				EnvGatewayModelAlias:         "local-chat",
-				EnvGatewayUpstreamModel:      "mock-v2",
-				EnvGatewayDefaultMaxTokens:   "1024",
-				EnvGatewayMaxOutputTokens:    "2048",
-				EnvGatewayRequestTimeout:     "14s",
-				EnvGatewayStreamWriteTimeout: "3s",
-				EnvGatewayMaxSSEEventBytes:   "32768",
+				EnvGatewayHTTPAddr:            ":18080",
+				EnvGatewayMaxHandlers:         "128",
+				EnvGatewayAPIKey:              "synthetic-override-key",
+				EnvGatewayWorkerAddr:          "worker.internal:50052",
+				EnvGatewayModelAlias:          "local-chat",
+				EnvGatewayUpstreamModel:       "mock-v2",
+				EnvGatewayDefaultMaxTokens:    "1024",
+				EnvGatewayMaxOutputTokens:     "2048",
+				EnvGatewayRequestTimeout:      "14s",
+				EnvGatewayStreamWriteTimeout:  "3s",
+				EnvGatewayMaxSSEEventBytes:    "32768",
+				EnvGatewayLocalMaxConcurrency: "6",
+				EnvGatewayWorkerCapacity:      "8",
+				EnvGatewayLocalQueueCapacity:  "0",
+				EnvGatewayLocalMaxQueueWait:   "1500ms",
 			},
 			want: GatewayConfig{
-				HTTPAddr:           ":18080",
-				MaxHandlers:        128,
-				APIKey:             "synthetic-override-key",
-				WorkerAddr:         "worker.internal:50052",
-				ModelAlias:         "local-chat",
-				UpstreamModel:      "mock-v2",
-				DefaultMaxTokens:   1024,
-				MaxOutputTokens:    2048,
-				RequestTimeout:     14 * time.Second,
-				StreamWriteTimeout: 3 * time.Second,
-				MaxSSEEventBytes:   32768,
+				HTTPAddr:            ":18080",
+				MaxHandlers:         128,
+				APIKey:              "synthetic-override-key",
+				WorkerAddr:          "worker.internal:50052",
+				ModelAlias:          "local-chat",
+				UpstreamModel:       "mock-v2",
+				DefaultMaxTokens:    1024,
+				MaxOutputTokens:     2048,
+				RequestTimeout:      14 * time.Second,
+				StreamWriteTimeout:  3 * time.Second,
+				MaxSSEEventBytes:    32768,
+				LocalMaxConcurrency: 6,
+				WorkerCapacity:      8,
+				LocalQueueCapacity:  0,
+				LocalMaxQueueWait:   1500 * time.Millisecond,
 			},
 		},
 		{
@@ -549,6 +634,71 @@ func TestLoadGatewayValidationErrors(t *testing.T) {
 			name:      "单 SSE 事件上限超过 int32",
 			env:       map[string]string{EnvGatewayMaxSSEEventBytes: strconv.FormatInt(math.MaxInt32+1, 10)},
 			wantField: EnvGatewayMaxSSEEventBytes,
+		},
+		{
+			name:      "本地池并发上限显式为空",
+			env:       map[string]string{EnvGatewayLocalMaxConcurrency: ""},
+			wantField: EnvGatewayLocalMaxConcurrency,
+		},
+		{
+			name:      "本地池并发上限为零",
+			env:       map[string]string{EnvGatewayLocalMaxConcurrency: "0"},
+			wantField: EnvGatewayLocalMaxConcurrency,
+		},
+		{
+			name:      "本地池并发上限超过 int32",
+			env:       map[string]string{EnvGatewayLocalMaxConcurrency: overInt32},
+			wantField: EnvGatewayLocalMaxConcurrency,
+		},
+		{
+			name:      "本地 Worker 静态容量显式为空",
+			env:       map[string]string{EnvGatewayWorkerCapacity: ""},
+			wantField: EnvGatewayWorkerCapacity,
+		},
+		{
+			name:      "本地 Worker 静态容量为零",
+			env:       map[string]string{EnvGatewayWorkerCapacity: "0"},
+			wantField: EnvGatewayWorkerCapacity,
+		},
+		{
+			name:      "本地 Worker 静态容量溢出",
+			env:       map[string]string{EnvGatewayWorkerCapacity: overflow},
+			wantField: EnvGatewayWorkerCapacity,
+		},
+		{
+			name:      "本地队列容量显式为空",
+			env:       map[string]string{EnvGatewayLocalQueueCapacity: ""},
+			wantField: EnvGatewayLocalQueueCapacity,
+		},
+		{
+			name:      "本地队列容量为负数",
+			env:       map[string]string{EnvGatewayLocalQueueCapacity: "-1"},
+			wantField: EnvGatewayLocalQueueCapacity,
+		},
+		{
+			name:      "本地队列容量含加号前缀 +0",
+			env:       map[string]string{EnvGatewayLocalQueueCapacity: "+0"},
+			wantField: EnvGatewayLocalQueueCapacity,
+		},
+		{
+			name:      "本地队列容量超过安全上限 65536",
+			env:       map[string]string{EnvGatewayLocalQueueCapacity: strconv.Itoa(MaxGatewayQueueCapacity + 1)},
+			wantField: EnvGatewayLocalQueueCapacity,
+		},
+		{
+			name:      "本地最长排队时间显式为空",
+			env:       map[string]string{EnvGatewayLocalMaxQueueWait: ""},
+			wantField: EnvGatewayLocalMaxQueueWait,
+		},
+		{
+			name:      "本地最长排队时间为零",
+			env:       map[string]string{EnvGatewayLocalMaxQueueWait: "0s"},
+			wantField: EnvGatewayLocalMaxQueueWait,
+		},
+		{
+			name:      "本地最长排队时间为负数",
+			env:       map[string]string{EnvGatewayLocalMaxQueueWait: "-100ms"},
+			wantField: EnvGatewayLocalMaxQueueWait,
 		},
 	}
 

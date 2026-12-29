@@ -33,8 +33,16 @@ const (
 	EnvGatewayStreamWriteTimeout = "INFERGATE_GATEWAY_STREAM_WRITE_TIMEOUT"
 	// EnvGatewayMaxSSEEventBytes 指定单个 SSE 事件（含 "data: " 与 "\n\n"）允许的最大字节数（单位：字节）。
 	EnvGatewayMaxSSEEventBytes = "INFERGATE_GATEWAY_MAX_SSE_EVENT_BYTES"
+	// EnvGatewayLocalMaxConcurrency 指定本地模型池的运行并发上限（单位：请求数，范围 [1, math.MaxInt32]）。
+	EnvGatewayLocalMaxConcurrency = "INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY"
+	// EnvGatewayWorkerCapacity 指定 Gateway 静态登记的本地 Worker 实例容量上限（单位：请求数，不读取 Worker 进程环境变量）。
+	EnvGatewayWorkerCapacity = "INFERGATE_GATEWAY_WORKER_CAPACITY"
+	// EnvGatewayLocalQueueCapacity 指定本地模型池单层有界 FIFO 等待队列上限（单位：等待请求数，范围 [0, 65536]，0 显式禁用排队）。
+	EnvGatewayLocalQueueCapacity = "INFERGATE_GATEWAY_LOCAL_QUEUE_CAPACITY"
+	// EnvGatewayLocalMaxQueueWait 指定本地模型池单次请求的最长排队时间（Go duration，须 > 0，实际取与总截止时间的较早者）。
+	EnvGatewayLocalMaxQueueWait = "INFERGATE_GATEWAY_LOCAL_MAX_QUEUE_WAIT"
 
-	// 以下为 B2 可选远程 OpenAI 兼容模型池环境变量：未设置任何项时远程池关闭；
+	// 以下为 B2/C1 可选远程 OpenAI 兼容模型池环境变量：未设置任何项时远程池关闭；
 	// 若设置了其中任意一项，则必须完整且合法地提供必填项（基础地址、独立上游密钥与上游模型名）。
 	// EnvGatewayRemoteBaseURL 指定远程 OpenAI 兼容 API 基础地址（如 "https://api.example.com/v1"）。
 	EnvGatewayRemoteBaseURL = "INFERGATE_GATEWAY_REMOTE_BASE_URL"
@@ -44,14 +52,21 @@ const (
 	EnvGatewayRemoteModelAlias = "INFERGATE_GATEWAY_REMOTE_MODEL_ALIAS"
 	// EnvGatewayRemoteUpstreamModel 指定发往远程兼容 API 的实际模型名称。
 	EnvGatewayRemoteUpstreamModel = "INFERGATE_GATEWAY_REMOTE_UPSTREAM_MODEL"
-	// EnvGatewayRemoteMaxConcurrency 指定远程池独立的有界并发上限（单位：请求数，不占用 Worker 名额）。
+	// EnvGatewayRemoteMaxConcurrency 指定远程池独立的有界运行并发上限（单位：请求数，不占用 Worker 名额）。
 	EnvGatewayRemoteMaxConcurrency = "INFERGATE_GATEWAY_REMOTE_MAX_CONCURRENCY"
+	// EnvGatewayRemoteQueueCapacity 指定远程模型池单层有界 FIFO 等待队列上限（单位：等待请求数，范围 [0, 65536]，0 显式禁用排队）。
+	EnvGatewayRemoteQueueCapacity = "INFERGATE_GATEWAY_REMOTE_QUEUE_CAPACITY"
+	// EnvGatewayRemoteMaxQueueWait 指定远程模型池单次请求的最长排队时间（Go duration，须 > 0，SPEC 初值 2s）。
+	EnvGatewayRemoteMaxQueueWait = "INFERGATE_GATEWAY_REMOTE_MAX_QUEUE_WAIT"
 	// EnvGatewayRemoteDefaultMaxTokens 指定远程池省略 max_tokens 时的默认输出上限。
 	EnvGatewayRemoteDefaultMaxTokens = "INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS"
 	// EnvGatewayRemoteMaxOutputTokens 指定远程池显式 max_tokens 的允许上限。
 	EnvGatewayRemoteMaxOutputTokens = "INFERGATE_GATEWAY_REMOTE_MAX_OUTPUT_TOKENS"
 	// EnvGatewayRemoteRequestTimeout 指定远程池请求的端到端总超时预算（Go duration 格式）。
 	EnvGatewayRemoteRequestTimeout = "INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT"
+
+	// MaxGatewayQueueCapacity 限制单池配置的最大等待队列容量（单位：等待请求数），防止不可信超大值引发内存膨胀或溢出。
+	MaxGatewayQueueCapacity = 65536
 
 	// DefaultGatewayHTTPAddr 是 Gateway HTTP 服务的默认监听地址。
 	DefaultGatewayHTTPAddr = ":8080"
@@ -73,11 +88,23 @@ const (
 	DefaultGatewayStreamWriteTimeout = 5 * time.Second
 	// DefaultGatewayMaxSSEEventBytes 是单个 SSE 事件的默认最大字节数（64 KiB，B1 工程初值，非压测结论）。
 	DefaultGatewayMaxSSEEventBytes = 64 << 10
+	// DefaultGatewayLocalMaxConcurrency 是本地池默认运行并发上限（C1 工程初值，非压测结论）。
+	DefaultGatewayLocalMaxConcurrency = 4
+	// DefaultGatewayWorkerCapacity 是 Gateway 静态登记的单 Worker 默认实例容量（C1 工程初值，部署时应与 Worker 并发上限匹配）。
+	DefaultGatewayWorkerCapacity = 4
+	// DefaultGatewayLocalQueueCapacity 是本地池默认单层 FIFO 等待队列容量（C1 工程初值，0 表示显式禁用排队）。
+	DefaultGatewayLocalQueueCapacity = 16
+	// DefaultGatewayLocalMaxQueueWait 是本地池默认最长排队时间（C1 工程初值，须 <= 请求总预算才单独生效）。
+	DefaultGatewayLocalMaxQueueWait = 2 * time.Second
 
 	// DefaultGatewayRemoteModelAlias 是远程池的默认对外模型别名（B2 工程初值）。
 	DefaultGatewayRemoteModelAlias = "remote-chat"
 	// DefaultGatewayRemoteMaxConcurrency 是远程池独立的默认并发上限（B2 工程初值，非压测结论）。
 	DefaultGatewayRemoteMaxConcurrency = 8
+	// DefaultGatewayRemoteQueueCapacity 是远程池默认单层 FIFO 等待队列容量（C1 工程初值，0 表示显式禁用排队）。
+	DefaultGatewayRemoteQueueCapacity = 16
+	// DefaultGatewayRemoteMaxQueueWait 是远程池默认最长排队时间（SPEC 第 3 节初值 2s）。
+	DefaultGatewayRemoteMaxQueueWait = 2 * time.Second
 	// DefaultGatewayRemoteDefaultMaxTokens 是远程池省略 max_tokens 时的默认生效值（SPEC 第 3 节初值）。
 	DefaultGatewayRemoteDefaultMaxTokens = 2048
 	// DefaultGatewayRemoteMaxOutputTokens 是远程池允许的最大输出上限（B2 工程初值）。
@@ -99,6 +126,10 @@ type RemotePoolConfig struct {
 	UpstreamModel string
 	// MaxConcurrency 为远程池独立的有界并发上限（范围 [1, math.MaxInt32]，不依赖 Worker Admission）。
 	MaxConcurrency int
+	// QueueCapacity 为远程池单层有界 FIFO 等待队列上限（单位：等待请求数，范围 [0, 65536]，0 表示显式禁用排队）。
+	QueueCapacity int
+	// MaxQueueWait 为远程池单次请求的最长排队时间（默认 2s，必须 > 0）。
+	MaxQueueWait time.Duration
 	// DefaultMaxTokens 为远程池省略 max_tokens 时的默认输出上限。
 	DefaultMaxTokens int
 	// MaxOutputTokens 为远程池显式 max_tokens 的允许上限。
@@ -133,6 +164,14 @@ type GatewayConfig struct {
 	StreamWriteTimeout time.Duration
 	// MaxSSEEventBytes 为单个 SSE 事件允许的最大字节数（默认 65536 字节，范围 [1, math.MaxInt32]）。
 	MaxSSEEventBytes int
+	// LocalMaxConcurrency 为本地模型池允许同时执行的请求上限（默认 4，范围 [1, math.MaxInt32]）。
+	LocalMaxConcurrency int
+	// WorkerCapacity 为 Gateway 静态登记的本地 Worker 实例容量上限（默认 4，范围 [1, math.MaxInt32]）。
+	WorkerCapacity int
+	// LocalQueueCapacity 为本地池单层有界 FIFO 等待队列上限（默认 16，范围 [0, 65536]，0 表示显式禁用排队）。
+	LocalQueueCapacity int
+	// LocalMaxQueueWait 为本地池单次请求的最长排队时间（默认 2s，必须 > 0）。
+	LocalMaxQueueWait time.Duration
 	// Remote 为可选远程兼容 HTTP 模型池配置；为 nil 表示仅启用本地 gRPC 池。
 	Remote *RemotePoolConfig
 }
@@ -249,24 +288,70 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayMaxSSEEventBytes, math.MaxInt32)
 	}
 
+	localMaxConcRaw, err := lookupOrDefault(EnvGatewayLocalMaxConcurrency, strconv.Itoa(DefaultGatewayLocalMaxConcurrency))
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	localMaxConc, err := parsePositiveInt(EnvGatewayLocalMaxConcurrency, localMaxConcRaw)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	if localMaxConc > math.MaxInt32 {
+		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayLocalMaxConcurrency, math.MaxInt32)
+	}
+
+	workerCapRaw, err := lookupOrDefault(EnvGatewayWorkerCapacity, strconv.Itoa(DefaultGatewayWorkerCapacity))
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	workerCap, err := parsePositiveInt(EnvGatewayWorkerCapacity, workerCapRaw)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	if workerCap > math.MaxInt32 {
+		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayWorkerCapacity, math.MaxInt32)
+	}
+
+	localQueueCapRaw, err := lookupOrDefault(EnvGatewayLocalQueueCapacity, strconv.Itoa(DefaultGatewayLocalQueueCapacity))
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	localQueueCap, err := parseBoundedNonNegativeInt(EnvGatewayLocalQueueCapacity, localQueueCapRaw, MaxGatewayQueueCapacity)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+
+	localMaxQueueWaitRaw, err := lookupOrDefault(EnvGatewayLocalMaxQueueWait, DefaultGatewayLocalMaxQueueWait.String())
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	localMaxQueueWait, err := parsePositiveDuration(EnvGatewayLocalMaxQueueWait, localMaxQueueWaitRaw)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+
 	remoteCfg, err := loadOptionalRemotePool(modelAlias, apiKey)
 	if err != nil {
 		return GatewayConfig{}, err
 	}
 
 	return GatewayConfig{
-		HTTPAddr:           httpAddr,
-		MaxHandlers:        maxHandlers,
-		APIKey:             apiKey,
-		WorkerAddr:         workerAddr,
-		ModelAlias:         modelAlias,
-		UpstreamModel:      upstreamModel,
-		DefaultMaxTokens:   defaultMaxTokens,
-		MaxOutputTokens:    maxOutputTokens,
-		RequestTimeout:     requestTimeout,
-		StreamWriteTimeout: streamWriteTimeout,
-		MaxSSEEventBytes:   maxSSEEventBytes,
-		Remote:             remoteCfg,
+		HTTPAddr:            httpAddr,
+		MaxHandlers:         maxHandlers,
+		APIKey:              apiKey,
+		WorkerAddr:          workerAddr,
+		ModelAlias:          modelAlias,
+		UpstreamModel:       upstreamModel,
+		DefaultMaxTokens:    defaultMaxTokens,
+		MaxOutputTokens:     maxOutputTokens,
+		RequestTimeout:      requestTimeout,
+		StreamWriteTimeout:  streamWriteTimeout,
+		MaxSSEEventBytes:    maxSSEEventBytes,
+		LocalMaxConcurrency: localMaxConc,
+		WorkerCapacity:      workerCap,
+		LocalQueueCapacity:  localQueueCap,
+		LocalMaxQueueWait:   localMaxQueueWait,
+		Remote:              remoteCfg,
 	}, nil
 }
 
@@ -280,6 +365,8 @@ func loadOptionalRemotePool(localAlias, gatewayAPIKey string) (*RemotePoolConfig
 		EnvGatewayRemoteModelAlias,
 		EnvGatewayRemoteUpstreamModel,
 		EnvGatewayRemoteMaxConcurrency,
+		EnvGatewayRemoteQueueCapacity,
+		EnvGatewayRemoteMaxQueueWait,
 		EnvGatewayRemoteDefaultMaxTokens,
 		EnvGatewayRemoteMaxOutputTokens,
 		EnvGatewayRemoteRequestTimeout,
@@ -348,6 +435,24 @@ func loadOptionalRemotePool(localAlias, gatewayAPIKey string) (*RemotePoolConfig
 		return nil, fmt.Errorf("%s: must not exceed %d", EnvGatewayRemoteMaxConcurrency, math.MaxInt32)
 	}
 
+	remoteQueueCapRaw, err := lookupOrDefault(EnvGatewayRemoteQueueCapacity, strconv.Itoa(DefaultGatewayRemoteQueueCapacity))
+	if err != nil {
+		return nil, err
+	}
+	remoteQueueCap, err := parseBoundedNonNegativeInt(EnvGatewayRemoteQueueCapacity, remoteQueueCapRaw, MaxGatewayQueueCapacity)
+	if err != nil {
+		return nil, err
+	}
+
+	remoteMaxQueueWaitRaw, err := lookupOrDefault(EnvGatewayRemoteMaxQueueWait, DefaultGatewayRemoteMaxQueueWait.String())
+	if err != nil {
+		return nil, err
+	}
+	remoteMaxQueueWait, err := parsePositiveDuration(EnvGatewayRemoteMaxQueueWait, remoteMaxQueueWaitRaw)
+	if err != nil {
+		return nil, err
+	}
+
 	defaultMaxTokensRaw, err := lookupOrDefault(EnvGatewayRemoteDefaultMaxTokens, strconv.Itoa(DefaultGatewayRemoteDefaultMaxTokens))
 	if err != nil {
 		return nil, err
@@ -390,6 +495,8 @@ func loadOptionalRemotePool(localAlias, gatewayAPIKey string) (*RemotePoolConfig
 		ModelAlias:       alias,
 		UpstreamModel:    upstreamModel,
 		MaxConcurrency:   maxConc,
+		QueueCapacity:    remoteQueueCap,
+		MaxQueueWait:     remoteMaxQueueWait,
 		DefaultMaxTokens: defaultMaxTokens,
 		MaxOutputTokens:  maxOutputTokens,
 		RequestTimeout:   reqTimeout,
