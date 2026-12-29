@@ -14,6 +14,7 @@ import (
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
+	"github.com/Li-PengSheng/InferGate/internal/gateway"
 )
 
 func discardLogger() *slog.Logger {
@@ -85,10 +86,18 @@ func TestGatewayRunPortOccupied(t *testing.T) {
 }
 
 type orderTrackingWorkerClient struct {
-	generateFn  func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
-	closeCount  atomic.Int32
-	closedEarly atomic.Bool
-	closeCh     chan struct{}
+	generateFn       func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	generateStreamFn func(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error)
+	closeCount       atomic.Int32
+	closedEarly      atomic.Bool
+	closeCh          chan struct{}
+}
+
+func (c *orderTrackingWorkerClient) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error) {
+	if c.generateStreamFn != nil {
+		return c.generateStreamFn(ctx, req)
+	}
+	return nil, errors.New("stream not configured in test")
 }
 
 func (c *orderTrackingWorkerClient) Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {

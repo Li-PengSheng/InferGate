@@ -43,13 +43,17 @@ type UnaryWorkerClient interface {
 
 // RouterConfig 装配 Gateway Gin HTTP 路由所需的依赖与静态池配置。
 type RouterConfig struct {
-	ServiceName    string
-	APIKey         string
-	Pool           StaticPoolConfig
-	RequestTimeout time.Duration
-	Limiter        *HandlerLimiter
-	WorkerClient   UnaryWorkerClient
-	Logger         *slog.Logger
+	ServiceName        string
+	APIKey             string
+	Pool               StaticPoolConfig
+	RequestTimeout     time.Duration
+	StreamWriteTimeout time.Duration
+	MaxSSEEventBytes   int
+	Limiter            *HandlerLimiter
+	WorkerClient       UnaryWorkerClient
+	// StreamClient 可选；未单独注入时若 WorkerClient 同时实现了 StreamWorkerClient 则自动复用。
+	StreamClient StreamWorkerClient
+	Logger       *slog.Logger
 }
 
 var fallbackReqSeq atomic.Uint64
@@ -86,6 +90,17 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	}
 	if cfg.WorkerClient == nil {
 		return nil, errors.New("gateway: worker client is required")
+	}
+	if cfg.StreamClient == nil {
+		if sc, ok := cfg.WorkerClient.(StreamWorkerClient); ok {
+			cfg.StreamClient = sc
+		}
+	}
+	if cfg.StreamWriteTimeout <= 0 {
+		cfg.StreamWriteTimeout = DefaultStreamWriteTimeout
+	}
+	if cfg.MaxSSEEventBytes <= 0 {
+		cfg.MaxSSEEventBytes = DefaultMaxSSEEventBytes
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -299,8 +314,8 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			)
 		}
 
-		// 阶段 2：严格解码外部 JSON、校验参数、映射静态模型别名并一次性解析 max_tokens。
-		pbReq, apiErr := DecodeAndConvertRequest(c.Request.Body, reqID, cfg.Pool)
+		// 阶段 2：严格解码外部 JSON、校验参数、映射静态模型别名并一次性解析 max_tokens 与流式选项。
+		parsed, apiErr := DecodeAndParseRequest(c.Request.Body, reqID, cfg.Pool)
 		if readDeadlineSet {
 			// 请求体读取结束后立即清除读截止时间，避免残留截止时间污染：
 			//   1) net/http 在 RPC 期间的后台客户端断连探测；
@@ -350,8 +365,14 @@ func chatCompletionsHandler(cfg RouterConfig) gin.HandlerFunc {
 			return
 		}
 
-		// 阶段 4：通过复用的共享 ClientConn 调用 Worker Generate Unary RPC。
-		pbResp, err := cfg.WorkerClient.Generate(rpcCtx, pbReq)
+		// 阶段 4（流式分支）：通过复用的共享 ClientConn 调用 Worker GenerateStream，并按 SSE 状态机串行交付。
+		if parsed.Stream {
+			serveStreamCompletion(c, cfg, cfg.StreamClient, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+			return
+		}
+
+		// 阶段 4（非流式分支）：通过复用的共享 ClientConn 调用 Worker Generate Unary RPC。
+		pbResp, err := cfg.WorkerClient.Generate(rpcCtx, parsed.Generate)
 		if err != nil {
 			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
 			if clientCanceled {

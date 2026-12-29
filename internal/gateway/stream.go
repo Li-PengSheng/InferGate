@@ -1,0 +1,617 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+
+	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/gin-gonic/gin"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	// DefaultStreamWriteTimeout 是 SSE 单次下游写与 Flush 的默认等待上限（B1 工程初值，非压测结论）。
+	// 实际生效写截止时间始终取 min(now+StreamWriteTimeout, effectiveDeadline)，不依赖短全局 WriteTimeout。
+	DefaultStreamWriteTimeout = 5 * time.Second
+
+	// DefaultMaxSSEEventBytes 是单个 SSE 事件（含 "data: " 前缀与 "\n\n" 分隔符）的默认最大字节数（64 KiB，B1 工程初值）。
+	DefaultMaxSSEEventBytes = 64 << 10
+)
+
+var sseDoneFrame = []byte("data: [DONE]\n\n")
+
+// GenerateChunkStream 抽象单次 Worker GenerateStream 服务端流的顺序读取句柄。
+// 与具体 grpc.ServerStreamingClient 解耦，使单元测试可构造任意协议异常帧序列；
+// 流的取消与底层 HTTP/2 资源释放由创建该流时传入的 rpcCtx cancel 函数负责。
+type GenerateChunkStream interface {
+	Recv() (*inferencev1.GenerateChunk, error)
+}
+
+// StreamWorkerClient 抽象面向单个 Worker 的流式推理 RPC 能力。
+// 保持为独立小接口，使仅测试 Unary 路径的桩无需实现流式方法。
+type StreamWorkerClient interface {
+	GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error)
+}
+
+// StreamChunkResponseDTO 是 OpenAI 兼容的单个 SSE chat.completion.chunk 载荷。
+type StreamChunkResponseDTO struct {
+	ID      string                    `json:"id"`
+	Object  string                    `json:"object"`
+	Created int64                     `json:"created"`
+	Model   string                    `json:"model"`
+	Choices []StreamChoiceResponseDTO `json:"choices"`
+	Usage   *UsageResponseDTO         `json:"usage,omitempty"`
+}
+
+// StreamChoiceResponseDTO 表示流式增量或终止候选（v1 固定单候选 index=0）。
+// FinishReason 使用 *string 且不加 omitempty：增量帧输出 JSON null，终帧输出具体终止原因。
+type StreamChoiceResponseDTO struct {
+	Index        int                    `json:"index"`
+	Delta        StreamDeltaResponseDTO `json:"delta"`
+	FinishReason *string                `json:"finish_reason"`
+}
+
+// StreamDeltaResponseDTO 表示流式增量字段。
+// Role 与 Content 均使用 *string + omitempty：
+//   - 指针为 nil（本帧未携带）时省略；
+//   - 指针非 nil 且值为 ""（显式空串）时原样输出 ""。
+type StreamDeltaResponseDTO struct {
+	Role      *string                  `json:"role,omitempty"`
+	Content   *string                  `json:"content,omitempty"`
+	ToolCalls []StreamToolCallDeltaDTO `json:"tool_calls,omitempty"`
+}
+
+// StreamToolCallDeltaDTO 表示按 index 归并的工具调用增量分片。
+type StreamToolCallDeltaDTO struct {
+	Index    int32                       `json:"index"`
+	ID       string                      `json:"id,omitempty"`
+	Type     string                      `json:"type,omitempty"`
+	Function *StreamFunctionCallDeltaDTO `json:"function,omitempty"`
+}
+
+// StreamFunctionCallDeltaDTO 表示工具调用函数名与参数 JSON 片段（允许单帧是不完整的 JSON 片段）。
+type StreamFunctionCallDeltaDTO struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+type streamState int
+
+const (
+	// streamStateInit：已建流但尚未提交 HTTP 200 SSE 响应头；此阶段任何错误均可返回非 200 JSON。
+	streamStateInit streamState = iota
+	// streamStateStreaming：已提交 HTTP 200 并至少成功写出一个合法 SSE 增量帧。
+	streamStateStreaming
+	// streamStateAwaitEOF：已收到唯一合法 FinalChunk 并暂存，正在等待后续 Recv() 返回正常 io.EOF。
+	// 严禁在确认正常 EOF 前向客户端发送 finish_reason、usage 或 [DONE]，防止上游尾包出错时发出伪成功终态。
+	streamStateAwaitEOF
+)
+
+// sseStreamWriter 封装受单次写超时约束的串行 SSE 写入与 Flush 状态。
+//
+// 为什么不能仅靠 Context 中断阻塞的网络写：
+//   - Go net/http 的 ResponseWriter.Write / Flush 阻塞在底层 TCP 套接字发送缓冲区满时，
+//     不会主动监听 context.Done()；必须通过 http.ResponseController.SetWriteDeadline 直接在
+//     底层 net.Conn 施加写截止时间（同时服从请求总截止时间），使阻塞写有界失败并立即取消上游 RPC。
+type sseStreamWriter struct {
+	c                 *gin.Context
+	rc                *http.ResponseController
+	reqID             string
+	writeTimeout      time.Duration
+	effectiveDeadline time.Time
+	logger            *slog.Logger
+	committed         bool
+	writeDeadlineSet  bool
+	writeFailed       bool
+}
+
+func newSSEStreamWriter(
+	c *gin.Context,
+	reqID string,
+	writeTimeout time.Duration,
+	effectiveDeadline time.Time,
+	logger *slog.Logger,
+) *sseStreamWriter {
+	return &sseStreamWriter{
+		c:                 c,
+		rc:                http.NewResponseController(c.Writer),
+		reqID:             reqID,
+		writeTimeout:      writeTimeout,
+		effectiveDeadline: effectiveDeadline,
+		logger:            logger,
+	}
+}
+
+func (w *sseStreamWriter) writeFrame(frame []byte) error {
+	now := time.Now()
+	writeDeadline := now.Add(w.writeTimeout)
+	if w.effectiveDeadline.Before(writeDeadline) {
+		writeDeadline = w.effectiveDeadline
+	}
+	if !now.Before(writeDeadline) {
+		w.writeFailed = true
+		return context.DeadlineExceeded
+	}
+
+	// 在提交响应头与写入帧之前即施加写截止时间，确保响应头刷出与数据块写满发送缓冲时均严格有界。
+	if err := w.rc.SetWriteDeadline(writeDeadline); err == nil {
+		w.writeDeadlineSet = true
+	} else if !errors.Is(err, http.ErrNotSupported) {
+		w.logger.Warn("gateway failed to set sse write deadline",
+			"request_id", w.reqID,
+			"err", err,
+		)
+	}
+
+	if !w.committed {
+		w.commitHeaders()
+	}
+
+	if _, err := w.c.Writer.Write(frame); err != nil {
+		w.writeFailed = true
+		return err
+	}
+	// 使用 http.ResponseController.Flush()（穿透 Gin ResponseWriter.Unwrap() 触发 net/http FlushError），
+	// 可将底层套接字写超时或对端断连错误直接返回，而不像 http.Flusher.Flush() 静默忽略错误。
+	if err := w.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.writeFailed = true
+		return err
+	}
+	return nil
+}
+
+func (w *sseStreamWriter) commitHeaders() {
+	h := w.c.Writer.Header()
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	// 严禁向 HTTP/2 响应写入连接级 Connection 头（RFC 9113）。
+	if w.c.Request != nil && w.c.Request.ProtoMajor < 2 {
+		h.Set("Connection", "keep-alive")
+	}
+	w.c.Status(http.StatusOK)
+	w.c.Writer.WriteHeaderNow()
+	w.committed = true
+}
+
+// clearWriteDeadlineOnCleanExit 仅在整条 SSE 正常交付完成后清除写截止时间，
+// 防止残留截止时间污染 Keep-Alive 复用连接上的后续正常请求。
+func (w *sseStreamWriter) clearWriteDeadlineOnCleanExit() {
+	if w.writeDeadlineSet && !w.writeFailed {
+		_ = w.rc.SetWriteDeadline(time.Time{})
+	}
+}
+
+// serveStreamCompletion 执行 POST /v1/chat/completions（stream=true）的完整串行 SSE 状态机。
+//
+// 生命周期与资源归属：
+//   - 外层 entryHandlerLimitMiddleware 持有 HandlerLimiter 名额，覆盖整条 SSE 生命周期直到本函数返回；
+//   - 本函数通过调用方传入的 cancelRPC 在任一错误、协议违约或下游写失败时立即取消上游 gRPC 流，
+//     不新建额外 goroutine，也不在 Recv 与 SSE Write/Flush 之间引入无界缓冲。
+func serveStreamCompletion(
+	c *gin.Context,
+	cfg RouterConfig,
+	streamClient StreamWorkerClient,
+	reqID string,
+	reqCtx context.Context,
+	rpcCtx context.Context,
+	cancelRPC context.CancelFunc,
+	effectiveDeadline time.Time,
+	parsed ParsedRequest,
+) {
+	if streamClient == nil {
+		writeAPIError(c, *newInternalError("streaming_not_configured", "streaming worker client is not configured"))
+		return
+	}
+
+	// 重要边界：GenerateStream 返回 err == nil 仅表示客户端建流成功，绝不提前提交 HTTP 200，
+	// 也不计作推理成功；Worker 侧的参数校验、CAPACITY_FULL、排空等错误往往在首次 Recv() 才到达。
+	stream, err := streamClient.GenerateStream(rpcCtx, parsed.Generate)
+	if err != nil {
+		mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
+		if clientCanceled {
+			cfg.Logger.Info("gateway stream cancelled during open",
+				"request_id", reqID,
+				"outcome", "cancelled",
+			)
+			return
+		}
+		cfg.Logger.Warn("gateway worker stream open failed",
+			"request_id", reqID,
+			"http_status", mappedErr.Status,
+			"error_code", mappedErr.Code,
+			"grpc_code", status.Code(err).String(),
+		)
+		writeAPIError(c, mappedErr)
+		return
+	}
+
+	completionID := "chatcmpl-" + reqID
+	created := time.Now().Unix()
+	writer := newSSEStreamWriter(c, reqID, cfg.StreamWriteTimeout, effectiveDeadline, cfg.Logger)
+	defer writer.clearWriteDeadlineOnCleanExit()
+
+	state := streamStateInit
+	var pendingFinal *inferencev1.FinalChunk
+
+	failStream := func(apiErr APIError, logReason string, grpcCode string) {
+		cancelRPC()
+		if !writer.committed {
+			// 首帧尚未提交 HTTP 200：按统一非流式 JSON 错误信封与准确 HTTP 状态码响应。
+			cfg.Logger.Warn("gateway stream failed before first event",
+				"request_id", reqID,
+				"reason", logReason,
+				"http_status", apiErr.Status,
+				"error_code", apiErr.Code,
+				"grpc_code", grpcCode,
+			)
+			writeAPIError(c, apiErr)
+			return
+		}
+		// 响应已提交为 HTTP 200 SSE：不能修改状态码；若下游仍可写则发一条 SSE error 事件后立即结束，
+		// 严禁补发成功 [DONE]，严禁自动重试。
+		cfg.Logger.Warn("gateway stream failed after commit",
+			"request_id", reqID,
+			"reason", logReason,
+			"error_code", apiErr.Code,
+			"grpc_code", grpcCode,
+			"outcome", "failed",
+		)
+		if writer.writeFailed {
+			return
+		}
+		errFrame, encErr := encodeSSEErrorEvent(apiErr)
+		if encErr != nil {
+			return
+		}
+		if wErr := writer.writeFrame(errFrame); wErr != nil {
+			cfg.Logger.Warn("gateway failed to write sse error event",
+				"request_id", reqID,
+				"err", wErr,
+			)
+		}
+	}
+
+	for {
+		chunk, recvErr := stream.Recv()
+		if recvErr != nil {
+			if errors.Is(recvErr, io.EOF) {
+				if state != streamStateAwaitEOF || pendingFinal == nil {
+					failStream(
+						*newBadGatewayError("upstream_unexpected_eof", "upstream stream ended before final chunk"),
+						"unexpected_eof",
+						"OK",
+					)
+					return
+				}
+
+				// 仅在收到唯一合法 final 且读取到正常 io.EOF 后，才确认上游流成功并输出终态帧与唯一 [DONE]。
+				finishFrame, usageFrame, encErr := encodeTerminalSSEFrames(
+					completionID,
+					created,
+					cfg.Pool.ModelAlias,
+					pendingFinal,
+					parsed.IncludeUsage,
+					cfg.MaxSSEEventBytes,
+				)
+				if encErr != nil {
+					failStream(*encErr, "terminal_encode_failed", "OK")
+					return
+				}
+				if wErr := writer.writeFrame(finishFrame); wErr != nil {
+					cancelRPC()
+					cfg.Logger.Warn("gateway failed to write final sse event",
+						"request_id", reqID,
+						"outcome", "failed",
+						"err", wErr,
+					)
+					return
+				}
+				if usageFrame != nil {
+					if wErr := writer.writeFrame(usageFrame); wErr != nil {
+						cancelRPC()
+						cfg.Logger.Warn("gateway failed to write usage sse event",
+							"request_id", reqID,
+							"outcome", "failed",
+							"err", wErr,
+						)
+						return
+					}
+				}
+				if wErr := writer.writeFrame(sseDoneFrame); wErr != nil {
+					cancelRPC()
+					cfg.Logger.Warn("gateway failed to write sse done event",
+						"request_id", reqID,
+						"outcome", "failed",
+						"err", wErr,
+					)
+					return
+				}
+				return
+			}
+
+			// 非 EOF 错误：先取消流再区分客户端断开、网关总超时或上游故障。
+			cancelRPC()
+			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, recvErr)
+			if clientCanceled {
+				cfg.Logger.Info("gateway stream cancelled by client",
+					"request_id", reqID,
+					"committed", writer.committed,
+					"outcome", "cancelled",
+				)
+				return
+			}
+			failStream(mappedErr, "recv_error", status.Code(recvErr).String())
+			return
+		}
+
+		if chunk == nil || chunk.Payload == nil {
+			failStream(
+				*newBadGatewayError("upstream_protocol_error", "upstream stream returned empty chunk payload"),
+				"empty_payload",
+				"OK",
+			)
+			return
+		}
+
+		switch p := chunk.Payload.(type) {
+		case *inferencev1.GenerateChunk_Delta:
+			if state == streamStateAwaitEOF {
+				failStream(
+					*newBadGatewayError("upstream_protocol_error", "upstream stream emitted delta after final chunk"),
+					"delta_after_final",
+					"OK",
+				)
+				return
+			}
+			frame, protoErr := encodeDeltaSSEFrame(completionID, created, cfg.Pool.ModelAlias, p.Delta, cfg.MaxSSEEventBytes)
+			if protoErr != nil {
+				failStream(*protoErr, "invalid_delta", "OK")
+				return
+			}
+			if wErr := writer.writeFrame(frame); wErr != nil {
+				cancelRPC()
+				cfg.Logger.Warn("gateway sse downstream write failed",
+					"request_id", reqID,
+					"outcome", "failed",
+					"err", wErr,
+				)
+				return
+			}
+			state = streamStateStreaming
+
+		case *inferencev1.GenerateChunk_Final:
+			if state == streamStateAwaitEOF {
+				failStream(
+					*newBadGatewayError("upstream_protocol_error", "upstream stream emitted duplicate final chunk"),
+					"duplicate_final",
+					"OK",
+				)
+				return
+			}
+			if err := validateFinalChunk(p.Final); err != nil {
+				failStream(
+					*newBadGatewayError("upstream_protocol_error", err.Error()),
+					"invalid_final",
+					"OK",
+				)
+				return
+			}
+			// 暂存唯一合法 final，等待下一次 Recv() 确认正常 io.EOF 后再输出 finish_reason、usage 与 [DONE]。
+			pendingFinal = p.Final
+			state = streamStateAwaitEOF
+
+		default:
+			failStream(
+				*newBadGatewayError("upstream_protocol_error", "upstream stream returned unsupported chunk payload"),
+				"unsupported_payload",
+				"OK",
+			)
+			return
+		}
+	}
+}
+
+func encodeDeltaSSEFrame(
+	completionID string,
+	created int64,
+	modelAlias string,
+	delta *inferencev1.DeltaChunk,
+	maxEventBytes int,
+) ([]byte, *APIError) {
+	if delta == nil {
+		return nil, newBadGatewayError("upstream_protocol_error", "upstream stream returned nil delta")
+	}
+	if delta.Role == nil && delta.Content == nil && len(delta.ToolCalls) == 0 {
+		return nil, newBadGatewayError("upstream_protocol_error", "upstream stream returned empty delta chunk")
+	}
+
+	var rolePtr *string
+	if delta.Role != nil {
+		if *delta.Role != "assistant" {
+			return nil, newBadGatewayError("upstream_protocol_error", "upstream stream returned invalid delta role")
+		}
+		v := *delta.Role
+		rolePtr = &v
+	}
+
+	var contentPtr *string
+	if delta.Content != nil {
+		v := *delta.Content
+		contentPtr = &v
+	}
+
+	var toolCalls []StreamToolCallDeltaDTO
+	if len(delta.ToolCalls) > 0 {
+		toolCalls = make([]StreamToolCallDeltaDTO, 0, len(delta.ToolCalls))
+		for _, tc := range delta.ToolCalls {
+			if tc == nil || tc.Index < 0 {
+				return nil, newBadGatewayError("upstream_protocol_error", "upstream stream returned malformed tool call delta")
+			}
+			if tc.Type != "" && tc.Type != "function" {
+				return nil, newBadGatewayError("upstream_protocol_error", "upstream stream returned unsupported tool call type")
+			}
+			if tc.Id == "" && tc.Type == "" && tc.FunctionName == "" && tc.ArgumentsDelta == "" {
+				return nil, newBadGatewayError("upstream_protocol_error", "upstream stream returned empty tool call delta")
+			}
+			item := StreamToolCallDeltaDTO{
+				Index: tc.Index,
+				ID:    tc.Id,
+				Type:  tc.Type,
+			}
+			if tc.FunctionName != "" || tc.ArgumentsDelta != "" {
+				item.Function = &StreamFunctionCallDeltaDTO{
+					Name:      tc.FunctionName,
+					Arguments: tc.ArgumentsDelta,
+				}
+			}
+			toolCalls = append(toolCalls, item)
+		}
+	}
+
+	chunkDTO := StreamChunkResponseDTO{
+		ID:      completionID,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   modelAlias,
+		Choices: []StreamChoiceResponseDTO{
+			{
+				Index: 0,
+				Delta: StreamDeltaResponseDTO{
+					Role:      rolePtr,
+					Content:   contentPtr,
+					ToolCalls: toolCalls,
+				},
+				FinishReason: nil,
+			},
+		},
+	}
+	return marshalBoundedSSEEvent(chunkDTO, maxEventBytes)
+}
+
+func validateFinalChunk(final *inferencev1.FinalChunk) error {
+	if final == nil {
+		return errors.New("upstream stream returned nil final chunk")
+	}
+	if final.FinishReason == "" {
+		return errors.New("upstream stream final chunk omitted finish_reason")
+	}
+	if final.Usage != nil {
+		if final.Usage.PromptTokens != nil && *final.Usage.PromptTokens < 0 {
+			return errors.New("upstream stream final chunk has negative prompt_tokens")
+		}
+		if final.Usage.CompletionTokens != nil && *final.Usage.CompletionTokens < 0 {
+			return errors.New("upstream stream final chunk has negative completion_tokens")
+		}
+		if final.Usage.TotalTokens != nil && *final.Usage.TotalTokens < 0 {
+			return errors.New("upstream stream final chunk has negative total_tokens")
+		}
+	}
+	return nil
+}
+
+func encodeTerminalSSEFrames(
+	completionID string,
+	created int64,
+	modelAlias string,
+	final *inferencev1.FinalChunk,
+	includeUsage bool,
+	maxEventBytes int,
+) (finishFrame []byte, usageFrame []byte, apiErr *APIError) {
+	reason := final.FinishReason
+	finishDTO := StreamChunkResponseDTO{
+		ID:      completionID,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   modelAlias,
+		Choices: []StreamChoiceResponseDTO{
+			{
+				Index:        0,
+				Delta:        StreamDeltaResponseDTO{},
+				FinishReason: &reason,
+			},
+		},
+	}
+	finishFrame, apiErr = marshalBoundedSSEEvent(finishDTO, maxEventBytes)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+
+	if includeUsage && final.Usage != nil {
+		usageDTO := convertUsageToDTO(final.Usage)
+		usageChunk := StreamChunkResponseDTO{
+			ID:      completionID,
+			Object:  "chat.completion.chunk",
+			Created: created,
+			Model:   modelAlias,
+			Choices: []StreamChoiceResponseDTO{},
+			Usage:   usageDTO,
+		}
+		usageFrame, apiErr = marshalBoundedSSEEvent(usageChunk, maxEventBytes)
+		if apiErr != nil {
+			return nil, nil, apiErr
+		}
+	}
+	return finishFrame, usageFrame, nil
+}
+
+func convertUsageToDTO(u *inferencev1.Usage) *UsageResponseDTO {
+	if u == nil {
+		return nil
+	}
+	out := &UsageResponseDTO{}
+	if u.PromptTokens != nil {
+		v := *u.PromptTokens
+		out.PromptTokens = &v
+	}
+	if u.CompletionTokens != nil {
+		v := *u.CompletionTokens
+		out.CompletionTokens = &v
+	}
+	if u.TotalTokens != nil {
+		v := *u.TotalTokens
+		out.TotalTokens = &v
+	}
+	return out
+}
+
+func encodeSSEErrorEvent(apiErr APIError) ([]byte, error) {
+	raw, err := json.Marshal(apiErr.Response())
+	if err != nil {
+		return nil, err
+	}
+	return formatSSEDataLine(raw)
+}
+
+func marshalBoundedSSEEvent(v any, maxEventBytes int) ([]byte, *APIError) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, newInternalError("sse_encode_error", "failed to encode stream event")
+	}
+	frame, err := formatSSEDataLine(raw)
+	if err != nil {
+		return nil, newInternalError("sse_encode_error", "invalid stream event framing")
+	}
+	if maxEventBytes > 0 && len(frame) > maxEventBytes {
+		return nil, newBadGatewayError("sse_event_too_large", "upstream stream event exceeds maximum allowed size")
+	}
+	return frame, nil
+}
+
+func formatSSEDataLine(payload []byte) ([]byte, error) {
+	if bytes.IndexAny(payload, "\r\n") >= 0 {
+		return nil, fmt.Errorf("sse data payload must be single-line")
+	}
+	frame := make([]byte, 0, len("data: ")+len(payload)+len("\n\n"))
+	frame = append(frame, "data: "...)
+	frame = append(frame, payload...)
+	frame = append(frame, '\n', '\n')
+	return frame, nil
+}

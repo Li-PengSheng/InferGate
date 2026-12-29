@@ -1,0 +1,602 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type streamStep struct {
+	chunk *inferencev1.GenerateChunk
+	err   error
+	hook  func(ctx context.Context)
+}
+
+type scriptedChunkStream struct {
+	ctx   context.Context
+	steps []streamStep
+	idx   int
+}
+
+func (s *scriptedChunkStream) Recv() (*inferencev1.GenerateChunk, error) {
+	if s.idx >= len(s.steps) {
+		return nil, io.EOF
+	}
+	step := s.steps[s.idx]
+	s.idx++
+	if step.hook != nil {
+		step.hook(s.ctx)
+	}
+	return step.chunk, step.err
+}
+
+type stubStreamWorkerClient struct {
+	stubWorkerClient
+	streamFn    func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error)
+	streamCalls atomic.Int32
+}
+
+func (s *stubStreamWorkerClient) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+	s.streamCalls.Add(1)
+	if s.streamFn != nil {
+		return s.streamFn(ctx, req)
+	}
+	return &scriptedChunkStream{
+		ctx: ctx,
+		steps: []streamStep{
+			{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Role: proto.String("assistant")}}}},
+			{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("hello")}}}},
+			{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}}}},
+			{err: io.EOF},
+		},
+	}, nil
+}
+
+func newStreamTestRouter(
+	t *testing.T,
+	maxHandlers int,
+	reqTimeout time.Duration,
+	writeTimeout time.Duration,
+	maxEventBytes int,
+	client *stubStreamWorkerClient,
+) (http.Handler, *HandlerLimiter) {
+	t.Helper()
+	limiter, err := NewHandlerLimiter(maxHandlers)
+	if err != nil {
+		t.Fatalf("NewHandlerLimiter: %v", err)
+	}
+	r, err := NewRouter(RouterConfig{
+		ServiceName:        "gateway",
+		APIKey:             testRouterAPIKey,
+		Pool:               testPoolConfig(),
+		RequestTimeout:     reqTimeout,
+		StreamWriteTimeout: writeTimeout,
+		MaxSSEEventBytes:   maxEventBytes,
+		Limiter:            limiter,
+		WorkerClient:       client,
+		StreamClient:       client,
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	return r, limiter
+}
+
+// parseSSEDataEvents 解析标准 SSE 响应正文（以 "\n\n" 分隔，每个事件单行 "data: ..."）。
+func parseSSEDataEvents(t *testing.T, raw string) []string {
+	t.Helper()
+	if !strings.HasSuffix(raw, "\n\n") {
+		t.Fatalf("SSE body does not terminate with blank line: %q", raw)
+	}
+	blocks := strings.Split(strings.TrimSuffix(raw, "\n\n"), "\n\n")
+	events := make([]string, 0, len(blocks))
+	for i, blk := range blocks {
+		if !strings.HasPrefix(blk, "data: ") {
+			t.Fatalf("SSE block #%d missing 'data: ' prefix: %q", i, blk)
+		}
+		if strings.Contains(blk, "\n") {
+			t.Fatalf("SSE block #%d contains unexpected embedded newline: %q", i, blk)
+		}
+		events = append(events, strings.TrimPrefix(blk, "data: "))
+	}
+	return events
+}
+
+func TestStreamNormalSSEToolCallsAndUsageSemantics(t *testing.T) {
+	t.Run("正常文本流、对外别名一致、缺失 usage 不伪造、唯一 DONE", func(t *testing.T) {
+		var capturedReq *inferencev1.GenerateRequest
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				capturedReq = req
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Role: proto.String("assistant")}}}},
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("你好，")}}}},
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("")}}}},
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("InferGate\n🚀")}}}},
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop", Usage: nil}}}},
+						{err: io.EOF},
+					},
+				}, nil
+			},
+		}
+
+		r, lim := newStreamTestRouter(t, 4, 5*time.Second, 2*time.Second, DefaultMaxSSEEventBytes, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+			t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+		}
+		reqID := w.Header().Get(HeaderRequestID)
+		if reqID == "" {
+			t.Fatal("missing X-Request-ID")
+		}
+		if capturedReq == nil || capturedReq.Model != "mock" || capturedReq.MaxTokens != 512 {
+			t.Fatalf("capturedReq = %+v, want model=mock max_tokens=512", capturedReq)
+		}
+
+		events := parseSSEDataEvents(t, w.Body.String())
+		// 预期：role 帧 + 3 个 content 帧（含显式空串）+ finish_reason 帧 + [DONE]（无 usage 尾帧）。
+		if len(events) != 6 {
+			t.Fatalf("len(events) = %d, want 6; events=%v", len(events), events)
+		}
+		if events[len(events)-1] != "[DONE]" {
+			t.Fatalf("last event = %q, want [DONE]", events[len(events)-1])
+		}
+
+		var joined string
+		var sawEmptyContent bool
+		wantID := "chatcmpl-" + reqID
+		for i := 0; i < len(events)-1; i++ {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(events[i]), &obj); err != nil {
+				t.Fatalf("event #%d invalid JSON: %v (%s)", i, err, events[i])
+			}
+			if obj["id"] != wantID || obj["model"] != "mock-chat" || obj["object"] != "chat.completion.chunk" {
+				t.Fatalf("event #%d metadata = %v, want id=%s model=mock-chat", i, obj, wantID)
+			}
+			if _, hasUsage := obj["usage"]; hasUsage {
+				t.Fatalf("event #%d unexpectedly fabricated usage: %s", i, events[i])
+			}
+			choices := obj["choices"].([]any)
+			choice := choices[0].(map[string]any)
+			delta := choice["delta"].(map[string]any)
+			if i == 0 {
+				if delta["role"] != "assistant" {
+					t.Fatalf("event #0 role = %v, want assistant", delta["role"])
+				}
+				if _, hasContent := delta["content"]; hasContent {
+					t.Fatalf("role-only event #0 should omit content: %s", events[i])
+				}
+				if choice["finish_reason"] != nil {
+					t.Fatalf("event #0 finish_reason = %v, want null", choice["finish_reason"])
+				}
+			}
+			if cVal, ok := delta["content"]; ok {
+				s := cVal.(string)
+				if s == "" {
+					sawEmptyContent = true
+				}
+				joined += s
+			}
+			if i == 4 {
+				if choice["finish_reason"] != "stop" {
+					t.Fatalf("final event finish_reason = %v, want stop", choice["finish_reason"])
+				}
+			}
+		}
+		if !sawEmptyContent {
+			t.Fatal("explicit empty string content delta was dropped")
+		}
+		if joined != "你好，InferGate\n🚀" {
+			t.Fatalf("joined content = %q, want %q", joined, "你好，InferGate\n🚀")
+		}
+		if lim.Active() != 0 {
+			t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+		}
+	})
+
+	t.Run("工具调用参数跨帧不完整 JSON 分片 + usage 显式零值与缺失字段区分", func(t *testing.T) {
+		client := &stubStreamWorkerClient{
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{
+							Role: proto.String("assistant"),
+							ToolCalls: []*inferencev1.ToolCallDelta{
+								{Index: 0, Id: "call_7", Type: "function", FunctionName: "get_status", ArgumentsDelta: `{"service":`},
+							},
+						}}}},
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{
+							ToolCalls: []*inferencev1.ToolCallDelta{
+								{Index: 0, ArgumentsDelta: `"api"}`},
+							},
+						}}}},
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{
+							FinishReason: "tool_calls",
+							Usage: &inferencev1.Usage{
+								PromptTokens:     proto.Int64(12),
+								CompletionTokens: proto.Int64(0),
+								TotalTokens:      nil,
+							},
+						}}}},
+						{err: io.EOF},
+					},
+				}, nil
+			},
+		}
+
+		r, _ := newStreamTestRouter(t, 4, 5*time.Second, 2*time.Second, DefaultMaxSSEEventBytes, client)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"mock-chat","messages":[{"role":"user","content":"check"}],"stream":true,"stream_options":{"include_usage":true}}`,
+		))
+		req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+		}
+		events := parseSSEDataEvents(t, w.Body.String())
+		// 预期：2 个 tool_calls delta + 1 个 finish_reason + 1 个 usage 尾帧 + [DONE]。
+		if len(events) != 5 {
+			t.Fatalf("len(events) = %d, want 5; events=%v", len(events), events)
+		}
+
+		var argsBuf strings.Builder
+		for i := 0; i < 2; i++ {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(events[i]), &obj); err != nil {
+				t.Fatalf("unmarshal delta #%d: %v", i, err)
+			}
+			delta := obj["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+			tc := delta["tool_calls"].([]any)[0].(map[string]any)
+			if tc["index"].(float64) != 0 {
+				t.Fatalf("tool_call index = %v, want 0", tc["index"])
+			}
+			fn := tc["function"].(map[string]any)
+			argsBuf.WriteString(fn["arguments"].(string))
+			if i == 0 {
+				if tc["id"] != "call_7" || tc["type"] != "function" || fn["name"] != "get_status" {
+					t.Fatalf("first tool_call metadata = %v", tc)
+				}
+			}
+		}
+		if argsBuf.String() != `{"service":"api"}` {
+			t.Fatalf("reassembled tool arguments = %q, want %q", argsBuf.String(), `{"service":"api"}`)
+		}
+
+		// 检查 usage 尾帧：prompt_tokens=12、completion_tokens=0 保留，total_tokens 缺失省略，choices 为空数组 []。
+		var usageObj map[string]any
+		if err := json.Unmarshal([]byte(events[3]), &usageObj); err != nil {
+			t.Fatalf("unmarshal usage event: %v", err)
+		}
+		if choices, ok := usageObj["choices"].([]any); !ok || len(choices) != 0 {
+			t.Fatalf("usage event choices = %#v, want empty []", usageObj["choices"])
+		}
+		usageMap := usageObj["usage"].(map[string]any)
+		if usageMap["prompt_tokens"].(float64) != 12 {
+			t.Fatalf("prompt_tokens = %v, want 12", usageMap["prompt_tokens"])
+		}
+		if ct, ok := usageMap["completion_tokens"]; !ok || ct.(float64) != 0 {
+			t.Fatalf("completion_tokens = %v (present=%v), want explicit 0", ct, ok)
+		}
+		if _, hasTotal := usageMap["total_tokens"]; hasTotal {
+			t.Fatalf("total_tokens must be omitted when nil: %s", events[3])
+		}
+		if events[4] != "[DONE]" {
+			t.Fatalf("last event = %q, want [DONE]", events[4])
+		}
+	})
+}
+
+func TestStreamPreFirstFrameErrorsReturnJSONNot200(t *testing.T) {
+	capacityFullErr := func() error {
+		st, _ := status.New(codes.ResourceExhausted, "full").WithDetails(&errdetails.ErrorInfo{
+			Reason: "CAPACITY_FULL",
+			Domain: "infergate.worker",
+		})
+		return st.Err()
+	}()
+
+	cases := []struct {
+		name       string
+		streamFn   func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error)
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name: "建流阶段返回 Unavailable -> 503 JSON",
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return nil, status.Error(codes.Unavailable, "worker down")
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "worker_unavailable",
+		},
+		{
+			name: "建流成功但首次 Recv 返回 CAPACITY_FULL -> 429 JSON",
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{{err: capacityFullErr}}}, nil
+			},
+			wantStatus: http.StatusTooManyRequests,
+			wantCode:   "capacity_full",
+		},
+		{
+			name: "首次 Recv 即 io.EOF（缺 final）-> 502 JSON",
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{{err: io.EOF}}}, nil
+			},
+			wantStatus: http.StatusBadGateway,
+			wantCode:   "upstream_unexpected_eof",
+		},
+		{
+			name: "零增量仅收 final 后遇 RPC 错误 -> 未提交 200，返回 503 JSON",
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}}}},
+						{err: status.Error(codes.Unavailable, "reset after final")},
+					},
+				}, nil
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "worker_unavailable",
+		},
+		{
+			name: "首帧即超过单 SSE 事件大小上限 -> 502 JSON",
+			streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{
+					ctx: ctx,
+					steps: []streamStep{
+						{chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String(strings.Repeat("a", 512))}}}},
+					},
+				}, nil
+			},
+			wantStatus: http.StatusBadGateway,
+			wantCode:   "sse_event_too_large",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &stubStreamWorkerClient{streamFn: tc.streamFn}
+			r, lim := newStreamTestRouter(t, 4, 5*time.Second, 2*time.Second, 256, client)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+				`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			))
+			req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json", ct)
+			}
+			var env ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				t.Fatalf("unmarshal error JSON: %v (%s)", err, w.Body.String())
+			}
+			if env.Error.Code != tc.wantCode {
+				t.Fatalf("error.code = %q, want %q", env.Error.Code, tc.wantCode)
+			}
+			if lim.Active() != 0 {
+				t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+			}
+		})
+	}
+}
+
+func TestStreamPostFirstFrameProtocolAndUpstreamErrorsEmitSSEErrorWithoutDone(t *testing.T) {
+	firstDelta := streamStep{
+		chunk: &inferencev1.GenerateChunk{
+			Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("part1")}},
+		},
+	}
+	validFinal := streamStep{
+		chunk: &inferencev1.GenerateChunk{
+			Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}},
+		},
+	}
+
+	cases := []struct {
+		name     string
+		steps    []streamStep
+		wantCode string
+	}{
+		{
+			name:     "首帧后上游返回 Unavailable",
+			steps:    []streamStep{firstDelta, {err: status.Error(codes.Unavailable, "worker crashed")}},
+			wantCode: "worker_unavailable",
+		},
+		{
+			name:     "缺失 final 提前 EOF",
+			steps:    []streamStep{firstDelta, {err: io.EOF}},
+			wantCode: "upstream_unexpected_eof",
+		},
+		{
+			name:     "重复 final",
+			steps:    []streamStep{firstDelta, validFinal, validFinal},
+			wantCode: "upstream_protocol_error",
+		},
+		{
+			name:     "final 后再发 delta",
+			steps:    []streamStep{firstDelta, validFinal, firstDelta},
+			wantCode: "upstream_protocol_error",
+		},
+		{
+			name:     "final 后遇到非 EOF RPC 错误（不得提前发出 finish_reason 或 DONE）",
+			steps:    []streamStep{firstDelta, validFinal, {err: status.Error(codes.Internal, "trailer error")}},
+			wantCode: "worker_internal_error",
+		},
+		{
+			name:     "空 payload 非法帧",
+			steps:    []streamStep{firstDelta, {chunk: &inferencev1.GenerateChunk{}}},
+			wantCode: "upstream_protocol_error",
+		},
+		{
+			name:     "空 DeltaChunk 非法帧",
+			steps:    []streamStep{firstDelta, {chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{}}}}},
+			wantCode: "upstream_protocol_error",
+		},
+		{
+			name:     "首帧后第二帧超过单 SSE 事件大小上限",
+			steps:    []streamStep{firstDelta, {chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String(strings.Repeat("x", 512))}}}}},
+			wantCode: "sse_event_too_large",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedRPCCtx context.Context
+			client := &stubStreamWorkerClient{
+				streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+					capturedRPCCtx = ctx
+					return &scriptedChunkStream{ctx: ctx, steps: tc.steps}, nil
+				},
+			}
+			r, lim := newStreamTestRouter(t, 4, 5*time.Second, 2*time.Second, 256, client)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+				`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			))
+			req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (already committed)", w.Code)
+			}
+			raw := w.Body.String()
+			if strings.Contains(raw, "[DONE]") {
+				t.Fatalf("error stream must never emit [DONE]: %s", raw)
+			}
+			if strings.Contains(raw, `"finish_reason":"stop"`) {
+				t.Fatalf("error after final must not emit finish_reason before EOF: %s", raw)
+			}
+			events := parseSSEDataEvents(t, raw)
+			if len(events) != 2 {
+				t.Fatalf("len(events) = %d, want 2 (part1 + error); events=%v", len(events), events)
+			}
+			var errEnv ErrorResponse
+			if err := json.Unmarshal([]byte(events[1]), &errEnv); err != nil {
+				t.Fatalf("unmarshal SSE error event: %v (%s)", err, events[1])
+			}
+			if errEnv.Error.Code != tc.wantCode {
+				t.Fatalf("SSE error.code = %q, want %q", errEnv.Error.Code, tc.wantCode)
+			}
+			if capturedRPCCtx == nil || !errors.Is(capturedRPCCtx.Err(), context.Canceled) {
+				t.Fatalf("upstream rpcCtx err = %v, want context.Canceled", capturedRPCCtx.Err())
+			}
+			if lim.Active() != 0 {
+				t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+			}
+		})
+	}
+}
+
+// failingWriteResponseWriter 模拟下游在写入第 N 次后失败，用于验证立即取消上游 RPC 且不补发 DONE。
+type failingWriteResponseWriter struct {
+	header      http.Header
+	code        int
+	buf         bytes.Buffer
+	writeCount  int
+	failOnWrite int
+	writeErr    error
+}
+
+func (w *failingWriteResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+func (w *failingWriteResponseWriter) WriteHeader(code int) { w.code = code }
+func (w *failingWriteResponseWriter) Write(p []byte) (int, error) {
+	w.writeCount++
+	if w.writeCount >= w.failOnWrite {
+		return 0, w.writeErr
+	}
+	return w.buf.Write(p)
+}
+func (w *failingWriteResponseWriter) Flush() {}
+
+func TestStreamDownstreamWriteFailureCancelsRPCImmediately(t *testing.T) {
+	// 触发条件：第 2 次下游 Write 返回 broken pipe。
+	// 可观察结果：立即取消上游 rpcCtx、停止继续 Recv、绝不补发 [DONE]、HandlerLimiter 归零。
+	var capturedRPCCtx context.Context
+	var recvCalls atomic.Int32
+	client := &stubStreamWorkerClient{
+		streamFn: func(ctx context.Context, req *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+			capturedRPCCtx = ctx
+			return &scriptedChunkStream{
+				ctx: ctx,
+				steps: []streamStep{
+					{
+						chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("chunk1")}}},
+						hook:  func(context.Context) { recvCalls.Add(1) },
+					},
+					{
+						chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: proto.String("chunk2")}}},
+						hook:  func(context.Context) { recvCalls.Add(1) },
+					},
+					{
+						chunk: &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}}},
+						hook:  func(context.Context) { recvCalls.Add(1) },
+					},
+					{err: io.EOF},
+				},
+			}, nil
+		},
+	}
+
+	r, lim := newStreamTestRouter(t, 2, 5*time.Second, 2*time.Second, DefaultMaxSSEEventBytes, client)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+	))
+	req.Header.Set("Authorization", "Bearer "+testRouterAPIKey)
+	fw := &failingWriteResponseWriter{failOnWrite: 2, writeErr: errors.New("broken pipe")}
+	r.ServeHTTP(fw, req)
+
+	if capturedRPCCtx == nil || !errors.Is(capturedRPCCtx.Err(), context.Canceled) {
+		t.Fatalf("rpcCtx err = %v, want context.Canceled after downstream write failure", capturedRPCCtx.Err())
+	}
+	if recvCalls.Load() != 2 {
+		t.Fatalf("recvCalls = %d, want 2 (must stop immediately after write failure)", recvCalls.Load())
+	}
+	if strings.Contains(fw.buf.String(), "[DONE]") {
+		t.Fatalf("failed downstream write must not emit [DONE]: %s", fw.buf.String())
+	}
+	if lim.Active() != 0 {
+		t.Fatalf("limiter.Active() = %d, want 0", lim.Active())
+	}
+}

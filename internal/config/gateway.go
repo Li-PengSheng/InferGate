@@ -27,6 +27,10 @@ const (
 	EnvGatewayMaxOutputTokens = "INFERGATE_GATEWAY_MAX_OUTPUT_TOKENS"
 	// EnvGatewayRequestTimeout 指定单个推理请求从入口开始计算的总超时预算（Go duration 格式）。
 	EnvGatewayRequestTimeout = "INFERGATE_GATEWAY_REQUEST_TIMEOUT"
+	// EnvGatewayStreamWriteTimeout 指定 SSE 流式响应单次下游写入与 Flush 的最长等待时间（Go duration 格式）。
+	EnvGatewayStreamWriteTimeout = "INFERGATE_GATEWAY_STREAM_WRITE_TIMEOUT"
+	// EnvGatewayMaxSSEEventBytes 指定单个 SSE 事件（含 "data: " 与 "\n\n"）允许的最大字节数（单位：字节）。
+	EnvGatewayMaxSSEEventBytes = "INFERGATE_GATEWAY_MAX_SSE_EVENT_BYTES"
 
 	// DefaultGatewayHTTPAddr 是 Gateway HTTP 服务的默认监听地址。
 	DefaultGatewayHTTPAddr = ":8080"
@@ -44,6 +48,10 @@ const (
 	DefaultGatewayMaxOutputTokens = 4096
 	// DefaultGatewayRequestTimeout 是单个推理请求的默认总超时预算（A4 工程初值）。
 	DefaultGatewayRequestTimeout = 10 * time.Second
+	// DefaultGatewayStreamWriteTimeout 是 SSE 单次下游写入与 Flush 的默认等待上限（B1 工程初值，非压测结论）。
+	DefaultGatewayStreamWriteTimeout = 5 * time.Second
+	// DefaultGatewayMaxSSEEventBytes 是单个 SSE 事件的默认最大字节数（64 KiB，B1 工程初值，非压测结论）。
+	DefaultGatewayMaxSSEEventBytes = 64 << 10
 )
 
 // GatewayConfig 保存 Gateway 进程的启动配置。
@@ -68,6 +76,10 @@ type GatewayConfig struct {
 	MaxOutputTokens int
 	// RequestTimeout 为从 HTTP 请求入口开始计算的端到端超时预算（默认 10s，必须 > 0）。
 	RequestTimeout time.Duration
+	// StreamWriteTimeout 为 SSE 流式响应单次下游写入与 Flush 的等待上限（默认 5s，必须 > 0；同时受 RequestTimeout 约束）。
+	StreamWriteTimeout time.Duration
+	// MaxSSEEventBytes 为单个 SSE 事件允许的最大字节数（默认 65536 字节，范围 [1, math.MaxInt32]）。
+	MaxSSEEventBytes int
 }
 
 // LoadGateway 从环境变量加载并校验 Gateway 配置。
@@ -161,15 +173,38 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, err
 	}
 
+	streamWriteTimeoutRaw, err := lookupOrDefault(EnvGatewayStreamWriteTimeout, DefaultGatewayStreamWriteTimeout.String())
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	streamWriteTimeout, err := parsePositiveDuration(EnvGatewayStreamWriteTimeout, streamWriteTimeoutRaw)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+
+	maxSSEEventBytesRaw, err := lookupOrDefault(EnvGatewayMaxSSEEventBytes, strconv.Itoa(DefaultGatewayMaxSSEEventBytes))
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	maxSSEEventBytes, err := parsePositiveInt(EnvGatewayMaxSSEEventBytes, maxSSEEventBytesRaw)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	if maxSSEEventBytes > math.MaxInt32 {
+		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayMaxSSEEventBytes, math.MaxInt32)
+	}
+
 	return GatewayConfig{
-		HTTPAddr:         httpAddr,
-		MaxHandlers:      maxHandlers,
-		APIKey:           apiKey,
-		WorkerAddr:       workerAddr,
-		ModelAlias:       modelAlias,
-		UpstreamModel:    upstreamModel,
-		DefaultMaxTokens: defaultMaxTokens,
-		MaxOutputTokens:  maxOutputTokens,
-		RequestTimeout:   requestTimeout,
+		HTTPAddr:           httpAddr,
+		MaxHandlers:        maxHandlers,
+		APIKey:             apiKey,
+		WorkerAddr:         workerAddr,
+		ModelAlias:         modelAlias,
+		UpstreamModel:      upstreamModel,
+		DefaultMaxTokens:   defaultMaxTokens,
+		MaxOutputTokens:    maxOutputTokens,
+		RequestTimeout:     requestTimeout,
+		StreamWriteTimeout: streamWriteTimeout,
+		MaxSSEEventBytes:   maxSSEEventBytes,
 	}, nil
 }
