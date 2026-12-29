@@ -572,3 +572,205 @@ func TestOllamaExecutorStrictStreamValidationAndUsageOverflow(t *testing.T) {
 		}
 	})
 }
+
+func TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta(t *testing.T) {
+	// P1-01 (B2-07) 回归：Ollama done=true 终帧同时携带合法 assistant 文本与非法 usage（负数或 int64 溢出）时，
+	// 必须先完成角色/内容/usage 全部校验再 emit delta：
+	//   - 首帧前失败：emit 次数必须为 0（确保 Gateway 返回 HTTP 502 JSON 而非首帧后 SSE error）；
+	//   - 首帧后失败：不得发射非法终帧中的尾文本或 FinalChunk；
+	//   - 同时验证全部合法终帧场景（单帧文本、单帧显式空串、已有增量+尾文本、usage 缺失、MaxInt64+0）不回退。
+	t.Run("首帧前非法终帧零次 emit 返回 ErrUpstreamProtocol", func(t *testing.T) {
+		badSingleFrame := []struct {
+			name string
+			line string
+		}{
+			{
+				name: "单帧 done=true + 非空 content + 负数 prompt_eval_count",
+				line: `{"model":"qwen","message":{"role":"assistant","content":"不应提前发出的文本"},"done":true,"done_reason":"stop","prompt_eval_count":-1,"eval_count":3}`,
+			},
+			{
+				name: "单帧 done=true + 非空 content + 负数 eval_count",
+				line: `{"model":"qwen","message":{"role":"assistant","content":"不应提前发出的文本"},"done":true,"done_reason":"stop","prompt_eval_count":5,"eval_count":-2}`,
+			},
+			{
+				name: "单帧 done=true + 非空 content + MaxInt64+1 溢出",
+				line: fmt.Sprintf(`{"model":"qwen","message":{"role":"assistant","content":"不应提前发出的文本"},"done":true,"done_reason":"stop","prompt_eval_count":%d,"eval_count":1}`, int64(math.MaxInt64)),
+			},
+		}
+
+		for _, tc := range badSingleFrame {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					_, _ = fmt.Fprintln(w, tc.line)
+				}))
+				defer srv.Close()
+
+				exec, err := NewOllamaExecutor(srv.URL)
+				if err != nil {
+					t.Fatalf("NewOllamaExecutor: %v", err)
+				}
+				defer exec.Close()
+
+				var emitted int
+				err = exec.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+					Model:     "qwen",
+					MaxTokens: 64,
+					Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+				}, func(chunk *inferencev1.GenerateChunk) error {
+					emitted++
+					return nil
+				})
+				if !errors.Is(err, worker.ErrUpstreamProtocol) {
+					t.Fatalf("GenerateStream err = %v, want worker.ErrUpstreamProtocol", err)
+				}
+				if emitted != 0 {
+					t.Fatalf("emitted = %d frames before rejecting invalid final chunk, want 0", emitted)
+				}
+			})
+		}
+	})
+
+	t.Run("首帧后终帧含尾文本与非法 usage -> 不发送尾文本也不发 FinalChunk", func(t *testing.T) {
+		badAfterFirst := []struct {
+			name      string
+			finalLine string
+		}{
+			{
+				name:      "尾文本 + 负数 token",
+				finalLine: `{"model":"qwen","message":{"role":"assistant","content":"非法尾文本"},"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":-1}`,
+			},
+			{
+				name:      "尾文本 + MaxInt64+1 溢出",
+				finalLine: fmt.Sprintf(`{"model":"qwen","message":{"role":"assistant","content":"非法尾文本"},"done":true,"done_reason":"stop","prompt_eval_count":%d,"eval_count":1}`, int64(math.MaxInt64)),
+			},
+		}
+
+		for _, tc := range badAfterFirst {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					_, _ = fmt.Fprintln(w, `{"model":"qwen","message":{"role":"assistant","content":"合法首片"},"done":false}`)
+					_, _ = fmt.Fprintln(w, tc.finalLine)
+				}))
+				defer srv.Close()
+
+				exec, err := NewOllamaExecutor(srv.URL)
+				if err != nil {
+					t.Fatalf("NewOllamaExecutor: %v", err)
+				}
+				defer exec.Close()
+
+				var text strings.Builder
+				var deltas, finals int
+				err = exec.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+					Model:     "qwen",
+					MaxTokens: 64,
+					Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+				}, func(chunk *inferencev1.GenerateChunk) error {
+					switch p := chunk.Payload.(type) {
+					case *inferencev1.GenerateChunk_Delta:
+						deltas++
+						if p.Delta.Content != nil {
+							text.WriteString(*p.Delta.Content)
+						}
+					case *inferencev1.GenerateChunk_Final:
+						finals++
+					}
+					return nil
+				})
+				if !errors.Is(err, worker.ErrUpstreamProtocol) {
+					t.Fatalf("GenerateStream err = %v, want worker.ErrUpstreamProtocol", err)
+				}
+				if deltas != 1 || text.String() != "合法首片" || finals != 0 {
+					t.Fatalf("deltas=%d text=%q finals=%d, want 1 / 合法首片 / 0", deltas, text.String(), finals)
+				}
+			})
+		}
+	})
+
+	t.Run("合法终帧边界全部保留（单帧文本、单帧空串、尾文本、usage缺失、MaxInt64+0）", func(t *testing.T) {
+		validCases := []struct {
+			name      string
+			lines     []string
+			wantText  string
+			wantTotal *int64
+		}{
+			{
+				name:     "单帧正常文本且 usage 缺失",
+				lines:    []string{`{"model":"qwen","message":{"role":"assistant","content":"单帧完成"},"done":true,"done_reason":"stop"}`},
+				wantText: "单帧完成",
+			},
+			{
+				name:     "单帧显式空字符串 content",
+				lines:    []string{`{"model":"qwen","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}`},
+				wantText: "",
+			},
+			{
+				name: "已有增量后终帧携带合法尾文本与 MaxInt64+0",
+				lines: []string{
+					`{"model":"qwen","message":{"role":"assistant","content":"前半"},"done":false}`,
+					fmt.Sprintf(`{"model":"qwen","message":{"role":"assistant","content":"尾文本"},"done":true,"done_reason":"stop","prompt_eval_count":%d,"eval_count":0}`, int64(math.MaxInt64)),
+				},
+				wantText:  "前半尾文本",
+				wantTotal: proto.Int64(math.MaxInt64),
+			},
+		}
+
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					for _, l := range tc.lines {
+						_, _ = fmt.Fprintln(w, l)
+					}
+				}))
+				defer srv.Close()
+
+				exec, err := NewOllamaExecutor(srv.URL)
+				if err != nil {
+					t.Fatalf("NewOllamaExecutor: %v", err)
+				}
+				defer exec.Close()
+
+				var text strings.Builder
+				var sawContent bool
+				var final *inferencev1.FinalChunk
+				err = exec.GenerateStream(context.Background(), &inferencev1.GenerateRequest{
+					Model:     "qwen",
+					MaxTokens: 64,
+					Messages:  []*inferencev1.Message{{Role: "user", Content: proto.String("hi")}},
+				}, func(chunk *inferencev1.GenerateChunk) error {
+					switch p := chunk.Payload.(type) {
+					case *inferencev1.GenerateChunk_Delta:
+						if p.Delta.Content != nil {
+							sawContent = true
+							text.WriteString(*p.Delta.Content)
+						}
+					case *inferencev1.GenerateChunk_Final:
+						final = p.Final
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("GenerateStream unexpected err: %v", err)
+				}
+				if !sawContent || text.String() != tc.wantText {
+					t.Fatalf("sawContent=%v text=%q, want true / %q", sawContent, text.String(), tc.wantText)
+				}
+				if final == nil || final.FinishReason != "stop" {
+					t.Fatalf("final = %+v", final)
+				}
+				if tc.wantTotal == nil {
+					if final.Usage != nil {
+						t.Fatalf("usage = %+v, want nil", final.Usage)
+					}
+				} else {
+					if final.Usage == nil || final.Usage.TotalTokens == nil || *final.Usage.TotalTokens != *tc.wantTotal {
+						t.Fatalf("usage = %+v, want total=%d", final.Usage, *tc.wantTotal)
+					}
+				}
+			})
+		}
+	})
+}

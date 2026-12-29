@@ -326,37 +326,41 @@ func (e *OllamaExecutor) GenerateStream(ctx context.Context, req *inferencev1.Ge
 			continue
 		}
 
-		// 终态事件（done=true）：
-		//   - 若携带 message，角色必须为 assistant（不允许非法角色或缺失角色但含内容）；
-		//   - 若此前尚未收到任何合法增量帧（单帧流），本终帧必须显式提供合法 assistant message 与 content，
-		//     拒绝裸 {"done":true} 伪造成合法首帧；
-		//   - 若此前已发出过增量且终帧携带非空尾文本，先发文本增量再暂存终帧；终帧空串 content="" 则无需重复发空 delta。
+		// 终态事件（done=true）：先完成角色、内容存在性与 usage（含负数与 int64 溢出）全部校验，
+		// 全部合法后再按需 emit 文本增量并暂存 FinalChunk：
+		//   - 避免含非法 usage 的单帧终帧提前发出 delta，导致首帧前 502 错误退化为已提交 200 后的 SSE 错误；
+		//   - 避免已有增量后的非法终帧提前发出其携带的尾文本；
+		//   - 终帧空串 content="" 在已有增量时无需重复发空 delta，在单帧流时保留显式空串语义。
+		var finalDelta *inferencev1.DeltaChunk
 		if chunk.Message != nil {
 			if chunk.Message.Role != "assistant" {
 				return fmt.Errorf("%w: ollama final stream chunk has invalid message role", worker.ErrUpstreamProtocol)
 			}
 			if chunk.Message.Content != nil && (*chunk.Message.Content != "" || !roleSent) {
-				delta := &inferencev1.DeltaChunk{
+				finalDelta = &inferencev1.DeltaChunk{
 					Content: proto.String(*chunk.Message.Content),
 				}
 				if !roleSent {
-					delta.Role = proto.String("assistant")
+					finalDelta.Role = proto.String("assistant")
 				}
-				if err := emit(&inferencev1.GenerateChunk{
-					Payload: &inferencev1.GenerateChunk_Delta{Delta: delta},
-				}); err != nil {
-					return err
-				}
-				roleSent = true
 			}
 		}
-		if !roleSent {
+		if !roleSent && finalDelta == nil {
 			return fmt.Errorf("%w: ollama stream finished without assistant content", worker.ErrUpstreamProtocol)
 		}
 
 		usage, err := buildOllamaUsage(chunk.PromptEvalCount, chunk.EvalCount)
 		if err != nil {
 			return err
+		}
+
+		if finalDelta != nil {
+			if err := emit(&inferencev1.GenerateChunk{
+				Payload: &inferencev1.GenerateChunk_Delta{Delta: finalDelta},
+			}); err != nil {
+				return err
+			}
+			roleSent = true
 		}
 		pendingFinal = &inferencev1.FinalChunk{
 			FinishReason: normalizeOllamaDoneReason(chunk.DoneReason),
