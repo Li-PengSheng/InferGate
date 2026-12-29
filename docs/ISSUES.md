@@ -26,13 +26,13 @@
 
 ### B2-08 · P2 · Ollama CPU 推理线程数敏感性
 
-**状态**　配置能力已实现并通过离线/受控双进程测试（`19b2e65`），尚待真实 Ollama 链路复测。
+**状态**　配置实现（`19b2e65`）、离线与受控双进程验证、用户真实 Ollama 链路复测（`74d6425`）及 GPT 审核均已完成。
 
 **实验环境与短样本**　Debian WSL、Intel Core Ultra 5 225H（14 个可用逻辑 CPU）、WSL 内存 `15 GiB`、Ollama `0.40.26`、`qwen2.5:0.5b`（CPU 推理、`num_predict=8`、`temperature=0`）。用户通过 Ollama API `options.num_thread` 实测单次短样本速率：`1` 线程 `39.12 tokens/s`、`2` 线程 `60.58 tokens/s`、`4` 线程 `98.37 tokens/s`、`6` 线程 `118.79 tokens/s`、`8` 线程 `133.58 tokens/s`、`14` 线程 `0.70 tokens/s`。
 
-**边界说明**　上述短样本仅表明当前机器存在显著线程数敏感性，尚未证实具体硬件/大小核或 WSL 调度根因；不能断言 `8` 线程为通用最优值，也不得将短样本速率表述为项目通用性能提升结论。
+**边界说明**　上述短样本仅表明当前机器存在显著线程数敏感性，尚未证实具体硬件/大小核或 WSL 调度根因；不能断言 `8` 线程为所有机器的最佳配置，也不得将短样本速率或不同缓存/输入条件下的复测耗时换算为正式性能提升倍数。
 
-**实现与回归**　`19b2e65` 在 [worker.go](../internal/config/worker.go)、[ollama.go](../internal/backend/ollama.go) 与 [cmd/worker/main.go](../cmd/worker/main.go) 新增可选启动变量 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`（单位：线程数，范围 `[1, math.MaxInt32]`）：未设置时不在 Ollama 请求 JSON `options` 中写入 `num_thread`（不硬编码默认值、不按 CPU 数自动猜测）；显式设置时仅作用于 Ollama Unary 与 Stream 路径，不影响 Mock/远程池及 `INFERGATE_WORKER_MAX_CONCURRENCY` 并发上限，并禁止外部 OpenAI 请求覆盖。离线与双进程受控回归见 [worker_test.go](../internal/config/worker_test.go)、[ollama_test.go](../internal/backend/ollama_test.go) 与 [b2_backends_test.go](../tests/integration/b2_backends_test.go)（`TestGatewayWorkerOllamaNumThreadPropagation`）。
+**实现与回归**　`19b2e65` 在 [worker.go](../internal/config/worker.go)、[ollama.go](../internal/backend/ollama.go) 与 [cmd/worker/main.go](../cmd/worker/main.go) 新增可选启动变量 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`（单位：线程数，范围 `[1, math.MaxInt32]`）：未设置时不在 Ollama 请求 JSON `options` 中写入 `num_thread`（不硬编码默认值、不按 CPU 数自动猜测）；显式设置时仅作用于 Ollama Unary 与 Stream 路径，不影响 Mock/远程池及 `INFERGATE_WORKER_MAX_CONCURRENCY` 并发上限，并禁止外部 OpenAI 请求覆盖。离线与双进程受控回归见 [worker_test.go](../internal/config/worker_test.go)、[ollama_test.go](../internal/backend/ollama_test.go) 与 [b2_backends_test.go](../tests/integration/b2_backends_test.go)（`TestGatewayWorkerOllamaNumThreadPropagation`）；用户于 `74d6425` 以 `INFERGATE_WORKER_OLLAMA_NUM_THREAD=8`、`max_tokens=8`、本地超时 `60s` 完成真实链路功能复测（Unary HTTP `200` `total_tokens=38` `finish_reason=stop` `1.151303s`；Stream `8` 增量 `total_tokens=44` `finish_reason=length` 独立 `usage` + 唯一 `[DONE]` `0.098497s`，详见 [docs/verification/B2.md](verification/B2.md)）。
 
 ### B2-07 · P1 · Ollama 流式终帧在 usage 校验前提前发送文本增量
 

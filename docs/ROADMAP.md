@@ -12,7 +12,7 @@
 ## Phase 2 · Day 5–7 · 流式与模型后端接入
 
 - [x] B1 GenerateStream 转 SSE。覆盖切分工具参数、缺失 usage、终帧后错误、首帧前失败、中途断流、慢读及正常 [DONE]。
-- [ ] B2 Worker 对接 Ollama，Gateway 直连远程兼容 API。验证 Worker 离线时远程池仍可用。保留本地文本流、远程普通与流式响应的脱敏记录。工具字段使用合成报文验证。
+- [x] B2 Worker 对接 Ollama，Gateway 直连远程兼容 API。验证 Worker 离线时远程池仍可用。保留本地文本流、远程普通与流式响应的脱敏记录。工具字段使用合成报文验证。
 - [ ] B3 测试客户端断开与截止时间传播。观察 Gateway RPC 结束、Worker 执行退出、上游 HTTP 关闭，分别核对两端占用归零。
 
 ## Phase 3 · Day 8–11 · 调度与回收
