@@ -122,7 +122,7 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 | `INFERGATE_GATEWAY_REMOTE_MAX_QUEUE_WAIT` | `2s` | Go duration，`> 0` | 远程模型池单次请求最长排队时间（SPEC 初值 `2s`；与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT` 取较早者） |
 
 - **请求生命周期与统一准入**：入口 `HandlerLimiter` 继续在读取请求体之前执行非阻塞准入（满载立即返回 `429 max_handlers_reached`，不进入等待队列）。请求通过鉴权、读体、校验与模型池路由后，统一提交至 `internal/scheduler`（替代此前远程池单独的 `RemoteLimiter`，避免双层并发限制），仅在取得原子容量 `Lease` 后才开始执行本地 gRPC 或远程 HTTP 调用；`Lease` 覆盖完整 Unary 或 SSE 生命周期，绝不在建流成功或输出首帧时提前归还，并在执行结束后通过唯一 `defer lease.Release()` 幂等释放并立即唤醒等待队首。
-- **单层队列与原子不变量**：每模型池仅由一个串行调度循环维护 FIFO 等待队列，使用无缓冲提交通道（绝不通过多层 buffered channel 隐式扩大等待容量），且不在队列等待期间额外派生执行协程。所有池运行数（`0 <= pool_running <= pool_capacity`）与实例预留（`0 <= local_reserved[i] <= instance_capacity[i]`）的检查与预留都在同一把短内存锁的不可分割临界区内完成（锁内严禁网络 I/O 或阻塞 channel 操作），只依据 `local_reserved` 判定余量；多池共享同一物理实例时共享唯一实例账目，释放后立即向关联等待池发送非阻塞唤醒（轮转起点避免固定偏向，不宣称严格跨池公平）。每次直接准入、队首/批量派发与定时器重设均按最新时间复核，绝不复用早期时间快照；调度循环绝不执行阻塞式外部日志 I/O，入队观测仅通过有界非阻塞事件通道移交独立日志协程。
+- **单层队列与原子不变量**：每模型池仅由一个串行调度循环维护 FIFO 等待队列，使用无缓冲提交通道（绝不通过多层 buffered channel 隐式扩大等待容量），且不在队列等待期间额外派生执行协程。所有池运行数（`0 <= pool_running <= pool_capacity`）、实例预留（`0 <= local_reserved[i] <= instance_capacity[i]`）、可用后端判定以及紧邻容量递增前的最新时间/取消复核都在同一把短内存锁的不可分割临界区内完成（锁内严禁网络 I/O、阻塞 channel 操作或可重入回调），只依据 `local_reserved` 判定余量；多池共享同一物理实例时共享唯一实例账目，释放后立即向关联等待池发送非阻塞唤醒（轮转起点避免固定偏向，不宣称严格跨池公平）。调度循环绝不执行阻塞式外部日志 I/O，也不在 Gateway 额外启动独立后台日志消费协程；入队观测由非阻塞通道通知到当前 HTTP 请求协程复用既有结构化日志输出。
 - **错误与停机边界**：
   - `429 max_handlers_reached`：Gateway 入口 Handler 满载，未进入调度队列；
   - `429 queue_full`：目标模型池等待队列已满，未触碰后端；
