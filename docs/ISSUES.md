@@ -6,6 +6,18 @@
 
 暂无。
 
+## D3 · 可观测性第二轮复审
+
+## D3 · 可观测性第二轮复审
+
+### D3-06 · P1 · Worker 执行/传输 Unavailable 被误计为 rejected_total
+
+**状态**　已实际复现、修复并经定向测试验证（`2d63fa8`），待 GPT 复审。
+
+**触发与复现**　在 `6069f04` 上运行 [TestGatewayMetricsRejectedTotalBoundary](../internal/gateway/metrics_d3_test.go) 新增子用例：Unary 执行失败、Stream 建流失败与首帧前 Recv 返回普通 `codes.Unavailable` 时，修复前 `rejected_total{reason="worker_unavailable"}=1`（3 条路径均复现）；Worker 排空、`ErrUpstreamUnavailable`、执行期间强停与传输失败都会产生普通 Unavailable，被原 `isWorkerAdmissionRejection` 仅凭映射错误码统一计为拒绝。
+
+**根因与修复**　[grpcserver/server.go](../internal/grpcserver/server.go) 为 `ErrDraining` 准入拒绝新增 `google.rpc.ErrorInfo.reason=DRAINING` 并复用统一 `admissionStatusError`；[gateway/errors.go](../internal/gateway/errors.go) 的 `workerRejectionReason` 仅对确定性的 `invalid_request`/`model_not_found` 或与状态码匹配的结构化 ErrorInfo（ResourceExhausted + `CAPACITY_FULL`/`GPU_GUARD`/`GPU_STALE`、Unavailable + `DRAINING`）计为拒绝，普通 Unavailable、上游执行失败、传输失败与未知 ResourceExhausted 不计入；Gateway 在 Unary、Stream 建流与首帧前 Recv 三条路径使用同一判定；调度器 `ErrNoAvailableBackend` 仍由 `isSchedulerRejection` 计入拒绝。外部 HTTP/SSE 映射、D2 故障隔离、`api/`、`gen/` 不变，不匹配错误字符串。回归测试覆盖三条路径的普通 Unavailable 与结构化 DRAINING、调度无实例计数及 Worker 排空 ErrorInfo。
+
 ## D3 · 可观测性第一轮复审
 
 ### D3-01 · P1 · panic 恢复与 HTTP 指标结算顺序反转
