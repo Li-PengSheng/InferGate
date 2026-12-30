@@ -85,11 +85,14 @@ func TestNewHealthMux(t *testing.T) {
 }
 
 func TestServeDiagnosticsImmediateCloseOnShutdown(t *testing.T) {
-	// 触发条件：诊断 Handler 长时间阻塞且不响应请求 Context 取消（模拟长时间 CPU profile）。
-	// 可观察结果：停机信号到达后 ServeDiagnostics 立即关闭监听与连接并在短预算内返回，端口可重新绑定。
+	// 触发条件：诊断 Handler 通过 entered 通道确定性确认已进入执行，并无限期阻塞直至停机断言完成
+	// （release 只在断言结束后关闭，因此阻塞窗口显著长于 500ms 停机断言上界，模拟长时间诊断请求）。
+	// 可观察结果：停机信号到达后 ServeDiagnostics 有界返回、端口可重新绑定、客户端连接被立即解除；
+	// 本测试使用受控阻塞 Handler 验证停机边界，不声称真实 CPU profile 已启动；真实采集由 pprof 用例覆盖。
 	ln := newNotifyCloseListener(t)
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	handlerDone := make(chan struct{})
 	var (
 		enteredOnce sync.Once
 		releaseOnce sync.Once
@@ -99,6 +102,7 @@ func TestServeDiagnosticsImmediateCloseOnShutdown(t *testing.T) {
 	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		enteredOnce.Do(func() { close(entered) })
 		<-release
+		close(handlerDone)
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -139,11 +143,20 @@ func TestServeDiagnosticsImmediateCloseOnShutdown(t *testing.T) {
 	}
 	_ = rebind.Close()
 
+	select {
+	case err := <-reqDone:
+		if err == nil {
+			t.Fatal("diagnostics client unexpectedly received response after connection close")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("blocked diagnostics client did not observe connection release after shutdown")
+	}
+
 	unblock()
 	select {
-	case <-reqDone:
+	case <-handlerDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("blocked diagnostics client did not unblock after shutdown")
+		t.Fatal("blocked diagnostics handler did not exit after release")
 	}
 }
 
