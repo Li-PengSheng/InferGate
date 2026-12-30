@@ -168,8 +168,9 @@ func validateDesired(desired []Instance) (map[string]Instance, error) {
 //
 // 幂等与顺序：
 //   - 相同 ID、地址与容量不重新拨号、不重启探测，也不修改健康、FIFO 队列或 local_reserved；
+//   - 删除或换地址的已确认停派先于新连接创建执行，不能因同批新增失败而让旧实例继续接流；
 //   - 容量变化只调用调度器 UpdateInstanceCapacity，不更换连接与健康状态；
-//   - 新增实例在同一集合中先全部创建客户端，任一工厂失败则关闭本批已建客户端且不注册任何新实例；
+//   - 新增连接在 Registry 锁外批量创建；任一工厂失败只关闭本批已建客户端，不回滚已确认的删除/停派；
 //   - 删除实例在调度器临界区移出可派发集合，连接与解析映射保留到最后一个 Lease 释放和旧探测退出；
 //   - 同 ID 的换地址或快速移除再加入进入 pending，旧化身彻底回收前不得注册新化身；
 //   - 停机后拒绝任何协调，不重新激活实例。
@@ -185,24 +186,70 @@ func (r *Registry) Reconcile(desired []Instance) error {
 	r.reconcileMu.Lock()
 	defer r.reconcileMu.Unlock()
 
-	// 阶段 1：只读快照并决定哪些期望 ID 需要新连接；拨号严格在 Registry 锁外进行。
-	r.mu.RLock()
+	// 阶段 1：先在 Registry 临界区内应用不需要新连接的已确认变更：
+	//   - 删除或换地址的 active 立即退休，不等新连接创建成功；
+	//   - 不属于期望或配置已变化的 pending 关闭；
+	//   - 地址未变仅容量变化的 active 原子更新容量。
+	// 这些操作只改内存/调度账目，不拨号、不关闭连接。
+	var closeAfter []*managedInstance
+	r.mu.Lock()
 	if r.stopped || (r.started && r.ctx != nil && r.ctx.Err() != nil) {
-		r.mu.RUnlock()
+		r.mu.Unlock()
 		return ErrStopped
 	}
-	needClient := make([]Instance, 0, len(desired))
-	for _, want := range desired {
-		if active := r.active[want.ID]; active != nil && active.addr == want.Addr {
+	var applyErr error
+	for id, active := range r.active {
+		want, keep := desiredMap[id]
+		if keep && active.addr == want.Addr {
 			continue
 		}
-		if pending := r.pending[want.ID]; pending != nil && pending.addr == want.Addr && pending.capacity == want.Capacity {
-			continue
+		if retireErr := r.retireActiveLocked(active); retireErr != nil {
+			applyErr = retireErr
+			break
 		}
-		needClient = append(needClient, want)
 	}
-	r.mu.RUnlock()
+	if applyErr == nil {
+		for id, pending := range r.pending {
+			want, keep := desiredMap[id]
+			if keep && pending.addr == want.Addr && pending.capacity == want.Capacity {
+				continue
+			}
+			delete(r.pending, id)
+			closeAfter = append(closeAfter, pending)
+		}
+	}
+	if applyErr == nil {
+		for _, want := range desired {
+			active := r.active[want.ID]
+			if active == nil || active.addr != want.Addr || active.capacity == want.Capacity {
+				continue
+			}
+			if capErr := r.scheduler.UpdateInstanceCapacity(want.ID, want.Capacity); capErr != nil {
+				applyErr = fmt.Errorf("workerregistry: update capacity for %q: %w", want.ID, capErr)
+				break
+			}
+			active.capacity = want.Capacity
+		}
+	}
+	needClient := make([]Instance, 0, len(desired))
+	if applyErr == nil {
+		for _, want := range desired {
+			if active := r.active[want.ID]; active != nil && active.addr == want.Addr {
+				continue
+			}
+			if pending := r.pending[want.ID]; pending != nil && pending.addr == want.Addr && pending.capacity == want.Capacity {
+				continue
+			}
+			needClient = append(needClient, want)
+		}
+	}
+	r.mu.Unlock()
+	closeManagedInstancesList(closeAfter)
+	if applyErr != nil {
+		return reconcileError(applyErr)
+	}
 
+	// 阶段 2：拨号在 Registry 锁外完成；任一新增失败只回滚本批已建连接，不回滚已确认的删除/停派。
 	created := make(map[string]*managedInstance, len(needClient))
 	for _, want := range needClient {
 		client, createErr := r.newClient(want.Addr)
@@ -213,108 +260,85 @@ func (r *Registry) Reconcile(desired []Instance) error {
 		created[want.ID] = &managedInstance{id: want.ID, addr: want.Addr, capacity: want.Capacity, client: client}
 	}
 
-	// 阶段 2：在 mu 内一次性应用状态变更；关闭多余客户端在锁外完成。
+	// 阶段 3：在 mu 内发布新连接；清理协程可能已在阶段 2 期间完成退休/激活，因此逐项复核当前状态。
+	closeAfter = nil
 	r.mu.Lock()
 	if r.stopped || (r.started && r.ctx != nil && r.ctx.Err() != nil) {
 		r.mu.Unlock()
 		closeManagedInstances(created)
 		return ErrStopped
 	}
-	var (
-		closeAfter []*managedInstance
-		applyErr   error
-	)
-
-	// 已不再期望的 active 实例立即退休；期望但地址变化的实例在下方按 ID 处理。
-	for id, active := range r.active {
-		if _, keep := desiredMap[id]; keep {
-			continue
-		}
-		if retireErr := r.retireActiveLocked(active); retireErr != nil {
-			applyErr = retireErr
-			break
-		}
-	}
-
-	// 已不再期望的 pending 连接立即关闭（其旧化身的 retiring 清理仍会继续）。
-	if applyErr == nil {
-		for id, pending := range r.pending {
-			if _, keep := desiredMap[id]; keep {
-				continue
-			}
-			delete(r.pending, id)
-			closeAfter = append(closeAfter, pending)
-		}
-	}
-
-	if applyErr == nil {
-		for _, want := range desired {
-			active := r.active[want.ID]
-			if active != nil {
-				if active.addr != want.Addr {
-					if retireErr := r.retireActiveLocked(active); retireErr != nil {
-						applyErr = retireErr
+	for _, want := range desired {
+		active := r.active[want.ID]
+		if active != nil {
+			if active.addr != want.Addr {
+				if retireErr := r.retireActiveLocked(active); retireErr != nil {
+					applyErr = retireErr
+					break
+				}
+				active = nil
+			} else {
+				if active.capacity != want.Capacity {
+					if capErr := r.scheduler.UpdateInstanceCapacity(want.ID, want.Capacity); capErr != nil {
+						applyErr = fmt.Errorf("workerregistry: update capacity for %q: %w", want.ID, capErr)
 						break
 					}
-					active = nil
-				} else {
-					if active.capacity != want.Capacity {
-						if capErr := r.scheduler.UpdateInstanceCapacity(want.ID, want.Capacity); capErr != nil {
-							applyErr = fmt.Errorf("workerregistry: update capacity for %q: %w", want.ID, capErr)
-							break
-						}
-						active.capacity = want.Capacity
-					}
-					if redundant := created[want.ID]; redundant != nil {
-						delete(created, want.ID)
-						closeAfter = append(closeAfter, redundant)
-					}
-					if stalePending := r.pending[want.ID]; stalePending != nil {
-						delete(r.pending, want.ID)
-						closeAfter = append(closeAfter, stalePending)
-					}
-					continue
+					active.capacity = want.Capacity
 				}
-			}
-
-			pending := r.pending[want.ID]
-			if pending != nil && pending.addr == want.Addr && pending.capacity == want.Capacity {
 				if redundant := created[want.ID]; redundant != nil {
 					delete(created, want.ID)
 					closeAfter = append(closeAfter, redundant)
 				}
+				if stalePending := r.pending[want.ID]; stalePending != nil {
+					delete(r.pending, want.ID)
+					closeAfter = append(closeAfter, stalePending)
+				}
 				continue
-			}
-			if pending != nil {
-				delete(r.pending, want.ID)
-				closeAfter = append(closeAfter, pending)
-			}
-
-			next := created[want.ID]
-			if next == nil {
-				// 由于 reconcileMu 串行和 pending 激活只发生在清理协程，正常路径不会到这里；防御性返回错误并回收本批资源。
-				applyErr = fmt.Errorf("workerregistry: no client available while reconciling instance %q", want.ID)
-				break
-			}
-			delete(created, want.ID)
-			if _, waitingOld := r.retiring[want.ID]; waitingOld {
-				r.pending[want.ID] = next
-				continue
-			}
-			if activateErr := r.activateLocked(next); activateErr != nil {
-				closeAfter = append(closeAfter, next)
-				applyErr = activateErr
-				break
 			}
 		}
+		pending := r.pending[want.ID]
+		if pending != nil && pending.addr == want.Addr && pending.capacity == want.Capacity {
+			if redundant := created[want.ID]; redundant != nil {
+				delete(created, want.ID)
+				closeAfter = append(closeAfter, redundant)
+			}
+			continue
+		}
+		if pending != nil {
+			delete(r.pending, want.ID)
+			closeAfter = append(closeAfter, pending)
+		}
+		next := created[want.ID]
+		if next == nil {
+			// 阶段 1 的删除/停派已完成；若之后状态发生未预期变化，保留已有变更并回滚本批新连接。
+			applyErr = fmt.Errorf("workerregistry: no client available while reconciling instance %q", want.ID)
+			break
+		}
+		delete(created, want.ID)
+		if _, waitingOld := r.retiring[want.ID]; waitingOld {
+			r.pending[want.ID] = next
+			continue
+		}
+		if activateErr := r.activateLocked(next); activateErr != nil {
+			closeAfter = append(closeAfter, next)
+			applyErr = activateErr
+			break
+		}
 	}
-
 	for _, unused := range created {
 		closeAfter = append(closeAfter, unused)
 	}
 	r.mu.Unlock()
 	closeManagedInstancesList(closeAfter)
-	return applyErr
+	return reconcileError(applyErr)
+}
+
+// reconcileError 将调度器或 Prober 已停机导致的更新失败统一归类为 ErrStopped，便于调用方停止重试。
+func reconcileError(err error) error {
+	if err != nil && (errors.Is(err, scheduler.ErrClosed) || errors.Is(err, workerclient.ErrProberStopped)) {
+		return ErrStopped
+	}
+	return err
 }
 
 // Start 启动已注册实例的探测循环。Start 之前已协调的实例会一并启动；Stop 之后禁止启动。

@@ -845,6 +845,166 @@ func TestRegistryCanceledContextBlocksPendingActivation(t *testing.T) {
 	}
 }
 
+func TestRegistryClientCreationFailureStillRetiresRemovedInstance(t *testing.T) {
+	// P1-01：已确认删除的 A 必须先停止新派发，不能让 C 的连接创建失败阻止 A 退休；
+	// 未变化的 B 必须保持健康、连接与预留；A 的旧 Lease 仍可解析并完成，最后释放后连接只关闭一次。
+	sched := newRegistryTestScheduler(t, 4, 0, time.Second)
+	rec := &clientRecorder{}
+	reg := newRegistryTest(t, sched, rec.newClient)
+	if err := reg.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := reg.Reconcile([]Instance{
+		{ID: "uid-a", Addr: "addr-a", Capacity: 1},
+		{ID: "uid-b", Addr: "addr-b", Capacity: 1},
+	}); err != nil {
+		t.Fatalf("Reconcile A,B error = %v", err)
+	}
+	waitRegistryInstanceAvailable(t, sched, "uid-a")
+	waitRegistryInstanceAvailable(t, sched, "uid-b")
+	clientA := rec.byAddr("addr-a")[0]
+	clientB := rec.byAddr("addr-b")[0]
+
+	ctx := context.Background()
+	deadline := time.Now().Add(time.Hour)
+	leaseA, err := sched.Submit(ctx, "mock-chat", deadline)
+	if err != nil || leaseA.InstanceID() != "uid-a" {
+		t.Fatalf("Submit A = (%v, %v), want uid-a", leaseA, err)
+	}
+	t.Cleanup(leaseA.Release)
+	leaseB, err := sched.Submit(ctx, "mock-chat", deadline)
+	if err != nil || leaseB.InstanceID() != "uid-b" {
+		t.Fatalf("Submit B = (%v, %v), want uid-b", leaseB, err)
+	}
+	t.Cleanup(leaseB.Release)
+
+	failErr := errors.New("synthetic dial failure for C")
+	rec.mu.Lock()
+	rec.failAddr = "addr-c"
+	rec.failErr = failErr
+	rec.mu.Unlock()
+	err = reg.Reconcile([]Instance{
+		{ID: "uid-b", Addr: "addr-b", Capacity: 1},
+		{ID: "uid-c", Addr: "addr-c", Capacity: 1},
+	})
+	if !errors.Is(err, failErr) {
+		t.Fatalf("Reconcile failed batch err = %v, want wrapped %v", err, failErr)
+	}
+
+	// A 已不在期望集合中：其账目因在途 Lease 可暂时保留，但必须不可派发。
+	if snap, ok := sched.InstanceSnapshot("uid-a"); ok && snap.Available {
+		t.Fatalf("removed A remained available after failed batch reconcile: %+v", snap)
+	}
+	snapB, ok := sched.InstanceSnapshot("uid-b")
+	if !ok || !snapB.Available || snapB.LocalReserved != 1 {
+		t.Fatalf("unchanged B snapshot = (%+v, %v), want available with local_reserved=1", snapB, ok)
+	}
+	if clientB.closeCountValue() != 0 {
+		t.Fatal("unchanged B client was closed")
+	}
+	if u, _, ok := reg.Resolve("uid-b"); !ok || u != clientB {
+		t.Fatalf("Resolve(B) = (%v, %v), want retained B client", u, ok)
+	}
+	if u, _, ok := reg.Resolve("uid-a"); !ok || u != clientA {
+		t.Fatalf("Resolve(A) while lease held = (%v, %v), want old A client", u, ok)
+	}
+	if _, err := clientA.Generate(ctx, &inferencev1.GenerateRequest{Model: "mock-chat"}); err != nil {
+		t.Fatalf("old A lease Generate error = %v", err)
+	}
+
+	// 释放 A 的 Lease 后，A 不得重新承接新派发；B 仍然满载，因此立即拒绝。
+	leaseA.Release()
+	if _, err := sched.Submit(ctx, "mock-chat", deadline); !errors.Is(err, scheduler.ErrCapacityFull) {
+		t.Fatalf("Submit after releasing A lease err = %v, want ErrCapacityFull (A must not dispatch)", err)
+	}
+	waitRegistryClientClosed(t, clientA)
+	if got := clientA.closeCountValue(); got != 1 {
+		t.Fatalf("A client close count = %d, want 1", got)
+	}
+	waitRegistryResolve(t, reg, "uid-a", nil)
+	leaseB.Release()
+
+	// C 的工厂恢复后，后续协调可以正常创建并注册 C。
+	rec.mu.Lock()
+	rec.failErr = nil
+	rec.mu.Unlock()
+	if err := reg.Reconcile([]Instance{
+		{ID: "uid-b", Addr: "addr-b", Capacity: 1},
+		{ID: "uid-c", Addr: "addr-c", Capacity: 1},
+	}); err != nil {
+		t.Fatalf("retry Reconcile B,C error = %v", err)
+	}
+	waitRegistryInstanceAvailable(t, sched, "uid-c")
+	if clientB.closeCountValue() != 0 {
+		t.Fatal("unchanged B client was closed during retry")
+	}
+}
+
+func TestRegistrySameUIDAddressChangeFailureStillStopsOldInstance(t *testing.T) {
+	// P1-01：同 UID 更换地址时，新连接创建失败也不能让旧地址实例继续接流。
+	sched := newRegistryTestScheduler(t, 4, 0, time.Second)
+	rec := &clientRecorder{}
+	reg := newRegistryTest(t, sched, rec.newClient)
+	if err := reg.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := reg.Reconcile([]Instance{{ID: "uid-a", Addr: "addr-old", Capacity: 1}}); err != nil {
+		t.Fatalf("Reconcile old A error = %v", err)
+	}
+	waitRegistryInstanceAvailable(t, sched, "uid-a")
+	oldClient := rec.byAddr("addr-old")[0]
+	ctx := context.Background()
+	deadline := time.Now().Add(time.Hour)
+	lease, err := sched.Submit(ctx, "mock-chat", deadline)
+	if err != nil {
+		t.Fatalf("Submit old A error = %v", err)
+	}
+	t.Cleanup(lease.Release)
+
+	failErr := errors.New("synthetic replacement dial failure")
+	rec.mu.Lock()
+	rec.failAddr = "addr-new"
+	rec.failErr = failErr
+	rec.mu.Unlock()
+	err = reg.Reconcile([]Instance{{ID: "uid-a", Addr: "addr-new", Capacity: 1}})
+	if !errors.Is(err, failErr) {
+		t.Fatalf("replacement Reconcile err = %v, want wrapped %v", err, failErr)
+	}
+	if snap, ok := sched.InstanceSnapshot("uid-a"); ok && snap.Available {
+		t.Fatalf("old UID instance remained available after replacement client failure: %+v", snap)
+	}
+	if u, _, ok := reg.Resolve("uid-a"); !ok || u != oldClient {
+		t.Fatalf("Resolve(old A) = (%v, %v), want old client retained for lease", u, ok)
+	}
+	if _, err := oldClient.Generate(ctx, &inferencev1.GenerateRequest{Model: "mock-chat"}); err != nil {
+		t.Fatalf("old A lease Generate error = %v", err)
+	}
+	lease.Release()
+	waitRegistryClientClosed(t, oldClient)
+	if got := oldClient.closeCountValue(); got != 1 {
+		t.Fatalf("old A client close count = %d, want 1", got)
+	}
+	waitRegistryInstanceAbsent(t, sched, "uid-a")
+
+	// 新地址连接恢复后，同 UID 可以重新经过健康确认并接流。
+	rec.mu.Lock()
+	rec.failErr = nil
+	rec.mu.Unlock()
+	if err := reg.Reconcile([]Instance{{ID: "uid-a", Addr: "addr-new", Capacity: 1}}); err != nil {
+		t.Fatalf("replacement Reconcile retry error = %v", err)
+	}
+	waitRegistryInstanceAvailable(t, sched, "uid-a")
+	newClient := rec.byAddr("addr-new")[0]
+	if u, _, ok := reg.Resolve("uid-a"); !ok || u != newClient {
+		t.Fatalf("Resolve(new A) = (%v, %v), want new client", u, ok)
+	}
+	newLease, err := sched.Submit(ctx, "mock-chat", deadline)
+	if err != nil {
+		t.Fatalf("Submit new A error = %v", err)
+	}
+	newLease.Release()
+}
+
 func isExpectedRegistrySubmitErr(err error) bool {
 	return errors.Is(err, scheduler.ErrNoAvailableBackend) ||
 		errors.Is(err, scheduler.ErrCapacityFull) ||
