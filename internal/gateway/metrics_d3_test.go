@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	dto "github.com/prometheus/client_model/go"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -246,6 +249,16 @@ func TestGatewayMetricsRequestsTTFTStreamOutcomesAndNoSensitiveLabels(t *testing
 	if got := histogramSampleCount(byName["ttft_seconds"], map[string]string{"pool": "mock-chat", "kind": "tool"}); got != 1 {
 		t.Fatalf("ttft_seconds{kind=tool} count = %d, want 1", got)
 	}
+	// D3-T11：本地 gRPC 建流与 Recv 生命周期分开统计，completed 与 failed 终态各自结算一次。
+	if got := histogramSampleCount(byName["grpc_stream_open_seconds"], map[string]string{"pool": "mock-chat", "outcome": "ok"}); got != 3 {
+		t.Fatalf("grpc_stream_open_seconds{ok} count = %d, want 3", got)
+	}
+	if got := histogramSampleCount(byName["grpc_stream_recv_seconds"], map[string]string{"pool": "mock-chat", "outcome": "completed"}); got != 2 {
+		t.Fatalf("grpc_stream_recv_seconds{completed} count = %d, want 2", got)
+	}
+	if got := histogramSampleCount(byName["grpc_stream_recv_seconds"], map[string]string{"pool": "mock-chat", "outcome": "failed"}); got != 1 {
+		t.Fatalf("grpc_stream_recv_seconds{failed} count = %d, want 1", got)
+	}
 
 	// D3-T16：检查所有标签值绝不泄露 API Key 或用户输入。
 	for _, mf := range byName {
@@ -258,4 +271,319 @@ func TestGatewayMetricsRequestsTTFTStreamOutcomesAndNoSensitiveLabels(t *testing
 			}
 		}
 	}
+}
+
+const metricsTestAPIKey = "synthetic-secret-api-key-d3"
+
+func newMetricsTestScheduler(t *testing.T, capacity, queueCapacity int, maxQueueWait time.Duration) (*scheduler.Scheduler, *observability.GatewayMetrics) {
+	t.Helper()
+	sched, err := scheduler.New(scheduler.Config{
+		Instances: []scheduler.InstanceConfig{{ID: "w1", Capacity: capacity}},
+		Pools: []scheduler.PoolConfig{{
+			Name:          "mock-chat",
+			Capacity:      capacity,
+			QueueCapacity: queueCapacity,
+			MaxQueueWait:  maxQueueWait,
+			InstanceIDs:   []string{"w1"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("scheduler.New() error = %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+	gm, err := observability.NewGatewayMetrics(sched)
+	if err != nil {
+		t.Fatalf("NewGatewayMetrics() error = %v", err)
+	}
+	return sched, gm
+}
+
+func newMetricsTestRouter(t *testing.T, sched *scheduler.Scheduler, gm *observability.GatewayMetrics, unary UnaryWorkerClient, stream StreamWorkerClient, maxHandlers int, requestTimeout time.Duration) http.Handler {
+	t.Helper()
+	limiter, err := NewHandlerLimiter(maxHandlers)
+	if err != nil {
+		t.Fatalf("NewHandlerLimiter() error = %v", err)
+	}
+	router, err := NewRouter(RouterConfig{
+		ServiceName:        "gateway",
+		APIKey:             metricsTestAPIKey,
+		Pool:               StaticPoolConfig{ModelAlias: "mock-chat", UpstreamModel: "mock", DefaultMaxTokens: 64, MaxOutputTokens: 256},
+		RequestTimeout:     requestTimeout,
+		StreamWriteTimeout: time.Second,
+		Limiter:            limiter,
+		WorkerResolver:     fixedWorkerResolver(unary, stream),
+		Scheduler:          sched,
+		Metrics:            gm,
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRouter() error = %v", err)
+	}
+	return router
+}
+
+func doMetricsChatTo(router http.Handler, w http.ResponseWriter, apiKey, body string) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	router.ServeHTTP(w, req)
+}
+
+func doMetricsChat(router http.Handler, apiKey, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	doMetricsChatTo(router, rec, apiKey, body)
+	return rec
+}
+
+func rejectedTotal(mf *dto.MetricFamily) float64 {
+	if mf == nil {
+		return 0
+	}
+	var total float64
+	for _, m := range mf.GetMetric() {
+		total += m.GetCounter().GetValue()
+	}
+	return total
+}
+
+type panicAfterChunkStream struct {
+	chunks []*inferencev1.GenerateChunk
+	idx    int
+}
+
+func (s *panicAfterChunkStream) Recv() (*inferencev1.GenerateChunk, error) {
+	if s.idx < len(s.chunks) {
+		ch := s.chunks[s.idx]
+		s.idx++
+		return ch, nil
+	}
+	panic("simulated panic after committed sse frame")
+}
+
+func TestGatewayMetricsPanicSettlementOrdering(t *testing.T) {
+	// P1-01 回归：
+	//   - 未提交响应时 panic 由 Recovery 写成 500，requests_total 只能结算一次 5xx；
+	//   - 已提交 SSE 后 panic 不得篡改实际 HTTP 200，也不得重复结算请求。
+	t.Run("未提交响应的panic只结算一次5xx", func(t *testing.T) {
+		sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+		unary := &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			panic("simulated handler panic")
+		}}
+		router := newMetricsTestRouter(t, sched, gm, unary, nil, 4, 2*time.Second)
+
+		rec := doMetricsChat(router, metricsTestAPIKey, validChatBody())
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("panic status = %d, want 500", rec.Code)
+		}
+		byName := gatherMetricFamilies(t, gm)
+		if got := counterValue(byName["requests_total"], map[string]string{"pool": "mock-chat", "operation": "unary", "status_class": "5xx"}); got != 1 {
+			t.Fatalf("requests_total{5xx} = %v, want 1", got)
+		}
+		if got := counterValue(byName["requests_total"], map[string]string{"pool": "mock-chat", "operation": "unary", "status_class": "2xx"}); got != 0 {
+			t.Fatalf("requests_total{2xx} = %v, want 0", got)
+		}
+		if got := rejectedTotal(byName["rejected_total"]); got != 0 {
+			t.Fatalf("panic internal error must not be counted as rejection, got %v", got)
+		}
+	})
+
+	t.Run("已提交SSE后panic不篡改200且不重复结算", func(t *testing.T) {
+		sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+		text := "hello"
+		stream := &fnStreamWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+			return &panicAfterChunkStream{chunks: []*inferencev1.GenerateChunk{
+				{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: &text}}},
+			}}, nil
+		}}
+		unusedUnary := &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			t.Fatal("unary worker must not be called for stream request")
+			return nil, nil
+		}}
+		router := newMetricsTestRouter(t, sched, gm, unusedUnary, stream, 4, 2*time.Second)
+
+		body := `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`
+		rec := newDeadlineRecorder()
+		doMetricsChatTo(router, rec, metricsTestAPIKey, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("committed sse panic status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "hello") {
+			t.Fatalf("committed sse body = %q, want first delta preserved", rec.Body.String())
+		}
+		byName := gatherMetricFamilies(t, gm)
+		if got := counterValue(byName["requests_total"], map[string]string{"pool": "mock-chat", "operation": "stream", "status_class": "2xx"}); got != 1 {
+			t.Fatalf("requests_total{stream,2xx} = %v, want 1", got)
+		}
+		if got := counterValue(byName["requests_total"], map[string]string{"pool": "mock-chat", "operation": "stream", "status_class": "5xx"}); got != 0 {
+			t.Fatalf("requests_total{stream,5xx} = %v, want 0", got)
+		}
+	})
+}
+
+func TestGatewayMetricsPublicRouterDoesNotExposeMetrics(t *testing.T) {
+	// D3-T02：公开业务 Router 不注册 /metrics，且 /healthz、未知路径与错误方法不混入推理请求指标。
+	sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+	router := newMetricsTestRouter(t, sched, gm, &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+		t.Fatal("worker must not be called for non-inference routes")
+		return nil, nil
+	}}, nil, 4, 2*time.Second)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/metrics", http.StatusNotFound},
+		{http.MethodGet, "/healthz", http.StatusOK},
+		{http.MethodGet, "/v1/chat/completions", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/unknown", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s status = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+	}
+	byName := gatherMetricFamilies(t, gm)
+	if got := rejectedTotal(byName["requests_total"]); got != 0 {
+		t.Fatalf("non-business routes recorded requests_total = %v, want 0", got)
+	}
+}
+
+func TestGatewayMetricsRejectedTotalBoundary(t *testing.T) {
+	// P1-02 回归：仅入口校验/鉴权/限流、调度准入与 Worker 准入拒绝计入 rejected_total；
+	// 排队/请求超时、客户端取消、Worker 执行失败与 panic 内部错误均不得计入。
+	t.Run("鉴权失败计入拒绝", func(t *testing.T) {
+		sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+		router := newMetricsTestRouter(t, sched, gm, &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			t.Fatal("worker must not be called for unauthorized request")
+			return nil, nil
+		}}, nil, 4, 2*time.Second)
+		rec := doMetricsChat(router, "wrong-key", validChatBody())
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+		byName := gatherMetricFamilies(t, gm)
+		if got := counterValue(byName["rejected_total"], map[string]string{"pool": "unknown", "reason": "invalid_api_key"}); got != 1 {
+			t.Fatalf("rejected_total{invalid_api_key} = %v, want 1", got)
+		}
+	})
+
+	t.Run("队列满计入拒绝且排队超时不计入", func(t *testing.T) {
+		sched, gm := newMetricsTestScheduler(t, 1, 1, 40*time.Millisecond)
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		blocking := &fnUnaryWorker{fn: func(ctx context.Context, _ *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				out := "ok"
+				return &inferencev1.GenerateResponse{Model: "mock", Message: &inferencev1.Message{Role: "assistant", Content: &out}, FinishReason: "stop"}, nil
+			case <-ctx.Done():
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+		}}
+		router := newMetricsTestRouter(t, sched, gm, blocking, nil, 8, 2*time.Second)
+		defer unblock()
+
+		firstDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { firstDone <- doMetricsChat(router, metricsTestAPIKey, validChatBody()) }()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first request did not enter worker")
+		}
+
+		// 第二个请求占满唯一队列名额并等待排队超时；第三个请求立刻因队满被拒绝。
+		queuedDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { queuedDone <- doMetricsChat(router, metricsTestAPIKey, validChatBody()) }()
+		waitPoolQueued(t, sched, "mock-chat", 1, 2*time.Second)
+		rec := doMetricsChat(router, metricsTestAPIKey, validChatBody())
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"code":"queue_full"`) {
+			t.Fatalf("third request = %d %s, want 429 queue_full", rec.Code, rec.Body.String())
+		}
+		select {
+		case queuedRec := <-queuedDone:
+			if queuedRec.Code != http.StatusGatewayTimeout {
+				t.Fatalf("queued request status = %d, want 504 queue_timeout", queuedRec.Code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued request did not finish")
+		}
+		unblock()
+		<-firstDone
+		byName := gatherMetricFamilies(t, gm)
+		if got := counterValue(byName["rejected_total"], map[string]string{"pool": "mock-chat", "reason": "queue_full"}); got != 1 {
+			t.Fatalf("rejected_total{queue_full} = %v, want 1", got)
+		}
+		if got := counterValue(byName["rejected_total"], map[string]string{"pool": "mock-chat", "reason": "queue_timeout"}); got != 0 {
+			t.Fatalf("rejected_total{queue_timeout} = %v, want 0 (timeout is expiry, not rejection)", got)
+		}
+	})
+
+	t.Run("Worker准入拒绝计入排除上游执行失败", func(t *testing.T) {
+		sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+		capFull, _ := status.New(codes.ResourceExhausted, "full").WithDetails(&errdetails.ErrorInfo{Reason: "CAPACITY_FULL"})
+		unary := &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			return nil, capFull.Err()
+		}}
+		router := newMetricsTestRouter(t, sched, gm, unary, nil, 4, 2*time.Second)
+		rec := doMetricsChat(router, metricsTestAPIKey, validChatBody())
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"code":"capacity_full"`) {
+			t.Fatalf("worker capacity full = %d %s", rec.Code, rec.Body.String())
+		}
+		byName := gatherMetricFamilies(t, gm)
+		if got := counterValue(byName["rejected_total"], map[string]string{"pool": "mock-chat", "reason": "capacity_full"}); got != 1 {
+			t.Fatalf("rejected_total{capacity_full} = %v, want 1", got)
+		}
+	})
+
+	t.Run("Worker执行失败与请求超时客户端取消均不计入拒绝", func(t *testing.T) {
+		sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+		unary := &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			return nil, status.Error(codes.Internal, "execution failed")
+		}}
+		router := newMetricsTestRouter(t, sched, gm, unary, nil, 4, 2*time.Second)
+		if rec := doMetricsChat(router, metricsTestAPIKey, validChatBody()); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("worker internal error status = %d, want 500", rec.Code)
+		}
+
+		// 请求超时属于 expired，不是拒绝。
+		timeoutSched, timeoutGM := newMetricsTestScheduler(t, 2, 2, time.Second)
+		blocking := &fnUnaryWorker{fn: func(ctx context.Context, _ *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}}
+		timeoutRouter := newMetricsTestRouter(t, timeoutSched, timeoutGM, blocking, nil, 4, 40*time.Millisecond)
+		if rec := doMetricsChat(timeoutRouter, metricsTestAPIKey, validChatBody()); rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("timeout status = %d, want 504", rec.Code)
+		}
+
+		// 客户端主动取消不写响应，也不得计入拒绝。
+		cancelSched, cancelGM := newMetricsTestScheduler(t, 2, 2, time.Second)
+		cancelRouter := newMetricsTestRouter(t, cancelSched, cancelGM, &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			t.Fatal("worker must not be called for cancelled request")
+			return nil, nil
+		}}, nil, 4, 2*time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(validChatBody())).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+metricsTestAPIKey)
+		cancelRouter.ServeHTTP(httptest.NewRecorder(), req)
+
+		for name, gc := range map[string]*observability.GatewayMetrics{
+			"worker_internal": gm,
+			"request_timeout": timeoutGM,
+			"client_cancel":   cancelGM,
+		} {
+			byName := gatherMetricFamilies(t, gc)
+			if got := rejectedTotal(byName["rejected_total"]); got != 0 {
+				t.Fatalf("%s rejected_total = %v, want 0", name, got)
+			}
+		}
+	})
 }

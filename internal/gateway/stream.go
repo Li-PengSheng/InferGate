@@ -384,6 +384,9 @@ func serveStreamCompletion(
 			"grpc_code", status.Code(err).String(),
 		)
 		writeAPIError(c, mappedErr)
+		if isLocalGRPC && isWorkerAdmissionRejection(mappedErr.Code) {
+			observeGatewayRejection(c, mappedErr.Code)
+		}
 		return
 	}
 	if closer, ok := stream.(io.Closer); ok {
@@ -429,6 +432,9 @@ func serveStreamCompletion(
 				"grpc_code", grpcCode,
 			)
 			writeAPIError(c, apiErr)
+			if isLocalGRPC && isWorkerAdmissionRejection(apiErr.Code) {
+				observeGatewayRejection(c, apiErr.Code)
+			}
 			return
 		}
 		// 响应已提交为 HTTP 200 SSE：不能修改状态码；若下游仍可写则发一条 SSE error 事件后立即结束，

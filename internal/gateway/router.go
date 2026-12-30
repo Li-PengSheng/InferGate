@@ -206,6 +206,9 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	}
 
 	engine.Use(requestIDAndEntryDeadlineMiddleware(maxBodyTimeout, cfg.Now))
+	// 指标中间件必须位于 SafeRecovery 外层：panic 时由 Recovery 先写出 500 或保持已提交状态，
+	// 返回后指标 defer 才能读到真实最终状态，避免未提交 panic 被误记为默认 200。
+	engine.Use(inferenceMetricsMiddleware(cfg.Metrics))
 	engine.Use(safeRecoveryMiddleware(cfg.Logger))
 
 	engine.NoRoute(func(c *gin.Context) {
@@ -237,7 +240,6 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	})
 
 	v1 := engine.Group("/v1")
-	v1.Use(inferenceMetricsMiddleware(cfg.Metrics))
 	v1.Use(staticBearerAuthMiddleware(cfg.APIKey, cfg.Logger))
 	v1.Use(entryHandlerLimitMiddleware(cfg.Limiter, cfg.Logger))
 	v1.POST("/chat/completions", chatCompletionsHandler(cfg, pools, maxBodyTimeout))
@@ -309,7 +311,9 @@ func staticBearerAuthMiddleware(expectedKey string, logger *slog.Logger) gin.Han
 				"path", c.FullPath(),
 			)
 			closeHTTP1ConnIfUnreadBody(c)
-			writeAPIError(c, *newUnauthorizedError("invalid or missing bearer api key"))
+			apiErr := *newUnauthorizedError("invalid or missing bearer api key")
+			writeAPIError(c, apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			c.Abort()
 			return
 		}
@@ -335,7 +339,9 @@ func entryHandlerLimitMiddleware(limiter *HandlerLimiter, logger *slog.Logger) g
 				"path", c.FullPath(),
 			)
 			closeHTTP1ConnIfUnreadBody(c)
-			writeAPIError(c, *newMaxHandlersError())
+			apiErr := *newMaxHandlersError()
+			writeAPIError(c, apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			c.Abort()
 			return
 		}
@@ -380,7 +386,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		// 防止 net/http 在 finishRequest 时尝试排空未读请求体（最多 256 KiB）导致被慢客户端阻塞。
 		if c.Request.ContentLength > MaxRequestBodyBytes {
 			closeHTTP1Conn(c)
-			writeAPIError(c, *newRequestTooLargeError())
+			apiErr := *newRequestTooLargeError()
+			writeAPIError(c, apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxRequestBodyBytes)
@@ -419,6 +427,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				// 防止 net/http 在 finishRequest 阶段尝试排空未读字节导致再次阻塞或破坏 Keep-Alive 帧边界。
 				closeHTTP1Conn(c)
 				writeAPIError(c, *apiErr)
+				if apiErr.Status == http.StatusRequestEntityTooLarge {
+					observeGatewayRejection(c, apiErr.Code)
+				}
 				return
 			}
 			if errors.Is(reqCtx.Err(), context.Canceled) {
@@ -430,6 +441,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				return
 			}
 			writeAPIError(c, *apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			return
 		}
 
@@ -518,6 +530,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				"error_code", mappedErr.Code,
 			)
 			writeAPIError(c, mappedErr)
+			if isSchedulerRejection(schedErr) {
+				observeGatewayRejection(c, mappedErr.Code)
+			}
 			return
 		}
 		// 唯一预留释放路径：覆盖整个本地 Unary/SSE 或远程 Unary/SSE 执行生命周期，
@@ -622,6 +637,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				"grpc_code", status.Code(err).String(),
 			)
 			writeAPIError(c, mappedErr)
+			if isWorkerAdmissionRejection(mappedErr.Code) {
+				observeGatewayRejection(c, mappedErr.Code)
+			}
 			return
 		}
 
@@ -653,22 +671,65 @@ func extractBearerToken(header string) (string, bool) {
 }
 
 func writeAPIError(c *gin.Context, apiErr APIError) {
-	if c.GetBool(ctxKeyMetricsRoute) {
-		if m, ok := c.Get(ctxKeyMetricsObj); ok {
-			if gm, ok := m.(*observability.GatewayMetrics); ok && gm != nil {
-				pool, _ := c.Get(ctxKeyMetricsPool)
-				poolStr, _ := pool.(string)
-				gm.ObserveRejection(poolStr, apiErr.Code)
-			}
-		}
-	}
 	c.JSON(apiErr.Status, apiErr.Response())
 }
 
-// inferenceMetricsMiddleware 仅挂载在推理业务组 /v1 上，绝不包装 ResponseWriter
-// （完整保留底层 FlushError、Unwrap 与 SetWriteDeadline），在请求退出时唯一结算一次 requests_total。
+// observeGatewayRejection 记录一次已确认的入口校验/鉴权/限流、调度准入或 Worker 准入拒绝。
+// 仅由明确的拒绝判定分支调用：客户端取消、排队/请求超时、上游执行失败与内部错误不得计入，
+// 避免把所有 JSON 错误无条件当作拒绝。每个请求至多调用一次。
+func observeGatewayRejection(c *gin.Context, reason string) {
+	if !c.GetBool(ctxKeyMetricsRoute) {
+		return
+	}
+	v, ok := c.Get(ctxKeyMetricsObj)
+	if !ok {
+		return
+	}
+	gm, ok := v.(*observability.GatewayMetrics)
+	if !ok || gm == nil {
+		return
+	}
+	pool, _ := c.Get(ctxKeyMetricsPool)
+	poolStr, _ := pool.(string)
+	gm.ObserveRejection(poolStr, reason)
+}
+
+// isSchedulerRejection 判断调度器错误是否属于准入拒绝。
+// 队列满、容量满、无可用实例与停机停止准入属于拒绝；排队/请求超时是超时过期，
+// 未知调度错误属于内部错误，均不记入 rejected_total。
+func isSchedulerRejection(err error) bool {
+	switch {
+	case errors.Is(err, scheduler.ErrQueueFull),
+		errors.Is(err, scheduler.ErrCapacityFull),
+		errors.Is(err, scheduler.ErrNoAvailableBackend),
+		errors.Is(err, scheduler.ErrClosed):
+		return true
+	default:
+		return false
+	}
+}
+
+// isWorkerAdmissionRejection 判断本地 Worker 错误映射是否属于准入或请求校验拒绝。
+// Worker 参数校验、模型不存在、容量满、显存保护与排空/不可用表示请求未被准入执行；
+// Worker 内部错误、协议数据损坏、取消与超时属于执行失败，不记入 rejected_total。
+func isWorkerAdmissionRejection(code string) bool {
+	switch code {
+	case "invalid_request", "model_not_found", "capacity_full", "gpu_guard", "gpu_stale", "resource_exhausted", "worker_unavailable":
+		return true
+	default:
+		return false
+	}
+}
+
+// inferenceMetricsMiddleware 作为全局中间件仅对推理业务路由 /v1/chat/completions 结算指标，
+// /healthz、404/405 与 /metrics 不纳入。它绝不包装 ResponseWriter
+// （完整保留底层 FlushError、Unwrap 与 SetWriteDeadline），且在 Recovery 外层退出时唯一结算一次 requests_total。
 func inferenceMetricsMiddleware(m *observability.GatewayMetrics) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.FullPath() != "/v1/chat/completions" {
+			c.Next()
+			return
+		}
 		c.Set(ctxKeyMetricsRoute, true)
 		c.Set(ctxKeyMetricsPool, "unknown")
 		c.Set(ctxKeyMetricsOp, "unknown")
