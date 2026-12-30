@@ -3,7 +3,7 @@
 GO_SOURCES := $(shell find . -type f -name '*.go' -not -path './.git/*' -not -path './gen/*' -not -path './bin/*')
 PROTO_BREAKING_AGAINST ?=
 
-.PHONY: help fmt fmt-check proto-lint proto-gen proto-check proto-breaking mod-check vet test race build check run-gateway run-worker
+.PHONY: help fmt fmt-check proto-lint proto-gen proto-check proto-breaking mod-check vet test-fast test race build check run-gateway run-worker
 
 help: ## 显示可用 Make 目标说明
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -56,6 +56,9 @@ mod-check: ## 检查 go.mod / go.sum 依赖一致性（不修改文件）
 
 vet: ## 运行 go vet 静态分析
 	go vet ./...
+
+test-fast: ## 快速运行单元与契约测试（允许缓存，跳过多进程集成测试，用于日常开发内循环）
+	go test ./cmd/... ./internal/... ./tests/proto/...
 
 test: ## 运行全部单元测试、契约往返测试与真实双进程集成测试（禁用缓存）
 	go test -count=1 ./...
