@@ -36,9 +36,9 @@
 
 ### D2-05 · P2 · RouterConfig 旧单节点字段仅由历史测试使用
 
-**状态**　低影响 P2，记录为后续小型维护任务（本轮不批量改动 8 个历史测试文件）。
+**状态**　已在 C2/C4 阶段清理收敛（`83d65c4`），待复核关闭。
 
-**说明**　`RouterConfig.WorkerClient`、`StreamClient` 与 `legacySingleWorkerResolver` 在生产路径已全部由 `WorkerResolver` 取代，目前仅被 A4–C1 的 8 个历史测试文件（11 处）引用；后续维护可将这些兼容包装收敛至 `internal/gateway/*_test.go`。
+**说明**　`RouterConfig.WorkerClient`、`StreamClient` 与 `legacySingleWorkerResolver` 已从生产 [router.go](../internal/gateway/router.go) 移除，8 个历史测试文件统一迁移至 `internal/gateway/router_test.go` 的测试辅助函数 `fixedWorkerResolver`；同时 `3f35f24` 移除了无生产调用的 `Scheduler.SetInstanceAvailable`、`Prober.ProbeOnce` 与 `Prober.IsAvailable`。
 
 ## D1 · Worker GPU 显存保护
 
