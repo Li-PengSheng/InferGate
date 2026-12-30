@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1 已验收；F1 EndpointSlice/kind 已实现并完成实机验收记录，待审查）
+## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1、F1 已验收）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`；F1 待审）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`；F1 已验收）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -23,13 +23,13 @@
 - **可靠性合并回归与测试效率优化（C2/C4 已验收）**：复用 B3/C1/D2 与停机测试完成 `C2-01`–`C2-10`、`C4-01`–`C4-10` 合并可靠性回归，收敛 `RouterConfig.WorkerResolver`（关闭 `D2-05`）并移除仅测试使用的生产导出方法，新增可选日常开发目标 `make race-fast`（默认 `make check` 与 CI 保持不变）。验收映射与耗时对照见 [docs/verification/C2-C4.md](docs/verification/C2-C4.md)。
 
 - **隔离 Mock 下的背压对照实验（E1 已验收）**：固定执行容量与到达轨迹，对比 A 直接并发（QueueCapacity=0，429 `capacity_full`）、B 仅限制等待时间（256，突发出现 429 `queue_full`）、B′ 补充对照（512，独立三轮正式实验与一轮诊断）与 C 完整背压（16）；区分 HTTP 429 主动拒绝与 HTTP 504 排队超时，记录成功吞吐、拒绝/超时率、成功延迟、排队 P95 桶估算、两端采样观测峰值、IdleStableTime（含 1s 稳定确认窗口）与事后 OverloadRecoveryTime；原始数据持久化于仓库外（未提交）。详见 [docs/verification/E1.md](docs/verification/E1.md)。
-- **Kubernetes EndpointSlice 动态发现与 Worker 排空（F1 已实现，待审查）**：新增 [internal/k8sdiscovery](internal/k8sdiscovery) 使用 client-go v0.37.0 typed discovery client 与专用 EndpointSlice SharedInformer，显式 `INFERGATE_GATEWAY_DISCOVERY_MODE=kubernetes` 启用且与静态 Worker 配置互斥；List/Watch 按 `kubernetes.io/service-name` 过滤，启动等待缓存同步，回调仅发非阻塞合并通知，单协调循环读取全量缓存、按 Pod UID 聚合去重并幂等调用现有 Registry；同一 UID 同时出现 ready 与 terminating/未就绪/异常端口时由非可派发状态阻断，两个不同 UID 共享同一 IP:port 时全部保守阻断，缺失 targetRef/UID、IPv6/FQDN 与未使用命名端口的端点跳过。Worker 管理端口新增内部 `GET /readyz` 与仅接受回环 `RemoteAddr` 的幂等 `GET /drain`；preStop 通过同一 worker 二进制的 `worker drain` 子命令在容器内触发，SIGTERM 仍走现有有界 GracefulStop；[deploy/kind](deploy/kind/README.md) 提供固定版本、独立集群/namespace/context、最小权限 EndpointSlice list/watch RBAC、探针、preStop、requests/limits 与清理脚本。已通过 fake client/informer 测试与真实 kind v1.37.0 的 1→2→4→2→1→0→1、Pod 删除重建、Unary/Stream 与逐 Pod 指标验收；详细时间线、Pod UID 与证据边界见 [docs/verification/F1.md](docs/verification/F1.md)。**F1 尚未合并、未推送，ROADMAP 未勾选。**
+- **Kubernetes EndpointSlice 动态发现与 Worker 排空（F1 已验收）**：新增 [internal/k8sdiscovery](internal/k8sdiscovery) 使用 client-go v0.37.0 typed discovery client 与专用 EndpointSlice SharedInformer，显式 `INFERGATE_GATEWAY_DISCOVERY_MODE=kubernetes` 启用且与静态 Worker 配置互斥；List/Watch 按 `kubernetes.io/service-name` 过滤，启动等待缓存同步，回调仅发非阻塞合并通知，单协调循环读取全量缓存、按 Pod UID 聚合去重并幂等调用现有 Registry；同一 UID 同时出现 ready 与 terminating/未就绪/异常端口时由非可派发状态阻断，两个不同 UID 共享同一 IP:port 时全部保守阻断，缺失 targetRef/UID、IPv6/FQDN 与未使用命名端口的端点跳过。Worker 管理端口新增内部 `GET /readyz` 与仅接受回环 `RemoteAddr` 的幂等 `GET /drain`；preStop 通过同一 worker 二进制的 `worker drain` 子命令在容器内触发，SIGTERM 仍走现有有界 GracefulStop；[deploy/kind](deploy/kind/README.md) 提供固定版本、独立集群/namespace/context、最小权限 EndpointSlice list/watch RBAC、探针、preStop、requests/limits 与清理脚本。已通过 fake client/informer 测试与真实 kind v1.37.0 的 1→2→4→2→1→0→1、Pod 删除重建、Unary/Stream 与逐 Pod 指标验收；详细时间线、Pod UID 与证据边界见 [docs/verification/F1.md](docs/verification/F1.md)。已通过 GPT 最终源码复审与用户验收，按收尾流程合并至 `main`，ROADMAP 中 F1 已勾选；保留 D1 真机待验、IPv4 限制、watch 真实断网未验证与 preStop 证据边界。
 
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
 - Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；D3.1 本地 pprof 已通过最终复审与验收并合并 main（详见 [docs/verification/D3.1.md](docs/verification/D3.1.md)）。
-- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1 已在本分支完成实现、fake 测试与 kind 实机验收，等待审查（未勾选 ROADMAP，详见 [docs/verification/F1.md](docs/verification/F1.md)）；F2/F3（每 Pod Mock Worker 指标、ServiceMonitor/Prometheus Adapter 与 HPA）待后续实现。
+- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1 已通过 GPT 最终复审与验收并合并 main（详见 [docs/verification/F1.md](docs/verification/F1.md)）；F2/F3（每 Pod Mock Worker 指标、ServiceMonitor/Prometheus Adapter 与 HPA）待后续实现。
 
 ## 目标架构
 
@@ -43,7 +43,7 @@ flowchart TD
     W --> O[Ollama]
 ```
 
-只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–C1（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 推理、单层有界 FIFO 队列与原子容量预留及跨层取消回收）；F1 已接入 EndpointSlice 动态 Worker 与 kind 部署（待审），本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
+只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–C1（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 推理、单层有界 FIFO 队列与原子容量预留及跨层取消回收）；F1 已通过最终复审并接入 EndpointSlice 动态 Worker 与 kind 部署，本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
 
 ## 开发环境（WSL Debian + mise）
 

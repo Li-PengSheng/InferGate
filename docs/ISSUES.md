@@ -10,7 +10,7 @@
 
 ### F1-01 · P1 · 新增连接失败阻止已移除旧实例停派
 
-**状态**　已实际复现、修复并经定向测试验证，待 GPT 复审（`9c84373`）。
+**状态**　已实际复现、修复并经定向测试验证，已通过 GPT 最终源码复审关闭（`9c84373`）。
 
 **触发与复现**　原 [Reconcile](../internal/workerregistry/registry.go) 先批量创建新连接，再处理旧实例退休。定向测试 `TestRegistryClientCreationFailureStillRetiresRemovedInstance` 在健康 A、B 均已持有 Lease 时协调 B、C 且 C 的 ClientFactory 返回错误：修复前 A 仍为 `Available=true` 并继续可派发；`TestRegistrySameUIDAddressChangeFailureStillStopsOldInstance` 同样复现同 UID 换地址时旧实例未停派。
 
@@ -18,7 +18,7 @@
 
 ### F1-02 · P1 · Registry.Close 依赖退休协程无界等待
 
-**状态**　已实际复现、修复并经定向测试验证，待 GPT 复审（`c111fa1`）。
+**状态**　已实际复现、修复并经定向测试验证，已通过 GPT 最终源码复审关闭（`c111fa1`）。
 
 **触发与复现**　原 `Close` 直接 `cleanupWG.Wait()`，退休协程又无界等待 `<-probeDone` 与 `<-drain`。修复前用 200ms 超时的探测测试复现：持有 Lease 调用 `Close()` 超过 200ms 仍不返回，释放 Lease 后才完成；最终回归 `TestRegistryCloseTimesOutWithHeldLeaseAndReclaimsSafely` 验证同场景在预算内返回 `ErrCloseTimeout`、执行强制回收且 pending 不激活。
 
@@ -26,7 +26,7 @@
 
 ### F1-03 · P2 · Gateway 重复初始化 OpenTelemetry TracerProvider
 
-**状态**　已静态确认、修复并经定向测试验证，待审查（`807ee27`）。
+**状态**　已静态确认、修复并经定向测试验证，已通过 GPT 最终源码复审关闭（`807ee27`）。
 
 **触发与复现**　源码检查 [cmd/gateway/main.go](../cmd/gateway/main.go) 可见 `runWithDeps` 与 `serveGateway` 各调用一次 `observability.InitTracing`，启动过程中会创建第二个 TracerProvider 并覆盖全局 provider，前一个的 Shutdown/Exporter 失去所有者。未构造 provider 计数测试；静态确认启动路径中两处均存在且无测试直接调用 `serveGateway`。修复后 `grep -n InitTracing cmd/gateway/main.go` 仅剩进程级一处。
 
@@ -34,7 +34,7 @@
 
 ### F1-04 · P2 · Docker 构建器 Go 版本与 go.mod 不一致
 
-**状态**　已静态确认、修复并实际完成镜像构建与 kind 部署（`3a594d8`）。
+**状态**　已静态确认、修复并实际完成镜像构建与 kind 部署，已通过 GPT 最终源码复审关闭（`3a594d8`）。
 
 **触发与复现**　[Dockerfile](../Dockerfile) builder 原为 `golang:1.26-bookworm`，而 `go.mod`/`mise.toml` 要求 Go `1.27.5`；构建依赖 `ENV GOTOOLCHAIN=auto` 额外下载工具链，增加网络与可重复性风险。F1 kind 验收构建镜像前静态确认。
 
@@ -42,7 +42,7 @@
 
 ### F1-05 · P1 · EndpointSlice 聚合丢失 terminating/未就绪冲突与重复 IP:port 容量风险
 
-**状态**　已实际复现、修复并经定向测试与独立 kind 复测验证，待复审（`1f62d80`）。
+**状态**　已实际复现、修复并经定向测试与独立 kind 复测验证，已通过 GPT 最终源码复审关闭（`1f62d80`）。
 
 **触发与复现**　原 [aggregate.go](../internal/k8sdiscovery/aggregate.go) 先调用 `endpointReady` 再按 UID 去重。失败测试 `TestCollectInstancesNonDispatchableUIDStateWinsRegardlessOfOrder` 构造同一 Pod UID 的 ready 切片与 terminating、Ready=false、Ready=nil、Serving=false 切片（两种遍历顺序）：修复前仍返回 `uid-a` 可派发实例；`TestCollectInstancesMalformedEndpointOrPortBlocksSameUID` 与 `TestCollectInstancesRejectsDuplicateAddressAcrossDifferentUIDs` 同样复现异常端口/地址被忽略、两个不同 UID 共享 IP:port 时返回两个实例（会被 Registry 按实例重复核算容量）。
 
@@ -50,7 +50,7 @@
 
 ### F1-06 · P1 · Worker `/drain` 非本地可触发不可逆排空
 
-**状态**　已实际复现、修复并经定向测试与独立 kind 复测验证，待复审（`22e2b23`）。
+**状态**　已实际复现、修复并经定向测试与独立 kind 复测验证，已通过 GPT 最终源码复审关闭（`22e2b23`）。
 
 **触发与复现**　原 `GET /drain` 无条件调用 `BeginDrain` 与 Health Shutdown，未检查请求来源；管理端口绑定 `0.0.0.0:9091`。失败测试 `TestWorkerDrainRequiresLoopbackRemoteAddr` 以非回环 `RemoteAddr`（含伪造 `X-Forwarded-For: 127.0.0.1`）请求：修复前返回 200 并进入 draining。
 
@@ -58,7 +58,7 @@
 
 ### F1-07 · P2 · discovery 同步失败原因被主动 cancel 覆盖
 
-**状态**　已实际复现、修复并经定向测试验证，待复审（`c61011b`）。
+**状态**　已实际复现、修复并经定向测试验证，已通过 GPT 最终源码复审关闭（`c61011b`）。
 
 **触发与复现**　原 [discovery.go](../internal/k8sdiscovery/discovery.go) `Start` 在同步失败后先调用 `cancel()` 再读取 `runCtx.Err()`；失败测试模拟 List 持续失败触发同步超时，修复前错误为 `wait for EndpointSlice cache sync: context canceled`，把本地同步超时误归因为父 Context 取消。
 
@@ -66,7 +66,7 @@
 
 ### F1-08 · P2 · 旧 F1 Stream 证据被截断，HTTP 200 不能当作流式成功
 
-**状态**　已只读核对原始记录并更正文档，未修改旧证据（新复测 `F1-review-fixes`，代码提交 `1f62d80`/`c61011b`/`22e2b23`）。
+**状态**　已只读核对原始记录并更正文档、完成独立 kind 终态复测，已通过 GPT 最终源码复审关闭（新复测 `F1-review-fixes`；代码提交 `1f62d80`/`c61011b`/`22e2b23`）。
 
 **触发与复现**　只读审计旧 `/home/lmy/verification-data/InferGate/F1/requests/drain421.jsonl`：48 条 Stream 均 HTTP 200 且 `done=true`（旧 harness 采集时观测到 `[DONE]`），但每条 `response_sample` 恰为 1024 字符并截断，无法回读 `finish_reason` 或确认无 SSE error；52 条 Unary 的 `response_sample` 完整（241 字符）且含 `finish_reason=stop`。
 
