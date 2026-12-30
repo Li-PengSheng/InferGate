@@ -178,7 +178,7 @@ func TestD1GPUGuardDualProcessRejectHysteresisAndRecovery(t *testing.T) {
 	unaryBody := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":16}`, localAlias)
 	streamBody := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":16,"stream":true}`, localAlias)
 
-	// 阶段 1：无首样本（STALE）-> Gateway Unary/Stream 均返回 503 gpu_stale，不触达 Ollama。
+	// 阶段 1：无首样本（STALE）-> 等待 Gateway 首次探测同步 GPU_STALE 原因后，Unary/Stream 均返回 503 gpu_stale，不触达 Ollama。
 	st := waitForWorkerGPUStatus(t, wkRPC, 3*time.Second, func(s *inferencev1.StatusResponse) bool {
 		return s.GpuGuardEnabled && s.GpuGuardState == inferencev1.GpuGuardState_GPU_GUARD_STATE_STALE && !s.AcceptingRequests
 	}, "initial GPU STALE")
@@ -186,16 +186,9 @@ func TestD1GPUGuardDualProcessRejectHysteresisAndRecovery(t *testing.T) {
 		t.Fatalf("optional GPU fields must be nil before first valid sample: %+v", st)
 	}
 
-	code, _, body, err := doChatRequest(t, context.Background(), httpClient, gwAddr, auth, strings.NewReader(unaryBody), false)
-	if err != nil {
-		t.Fatalf("unary while STALE failed: %v", err)
-	}
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("unary while STALE status = %d, want 503 (body=%s)", code, string(body))
-	}
-	assertErrorEnvelope(t, body, "gpu_stale")
+	waitForGatewayErrorCode(t, httpClient, gwAddr, auth, unaryBody, http.StatusServiceUnavailable, "gpu_stale", 4*time.Second)
 
-	code, _, body, err = doChatRequest(t, context.Background(), httpClient, gwAddr, auth, strings.NewReader(streamBody), false)
+	code, _, body, err := doChatRequest(t, context.Background(), httpClient, gwAddr, auth, strings.NewReader(streamBody), false)
 	if err != nil {
 		t.Fatalf("stream while STALE failed: %v", err)
 	}
@@ -207,13 +200,14 @@ func TestD1GPUGuardDualProcessRejectHysteresisAndRecovery(t *testing.T) {
 		t.Fatalf("ollama hits while STALE = %d, want 0", got)
 	}
 
-	// 阶段 2：样本恢复 40.96%（OK）-> 发起在途请求 -> 显存升至 91%（PAUSED）-> 新请求 503 gpu_guard，在途请求正常完成。
+	// 阶段 2：样本恢复 40.96%（OK）-> 等待 Gateway 连续两次探测恢复接流 -> 发起在途请求 -> 显存升至 91%（PAUSED）-> 新请求 503 gpu_guard，在途请求正常完成。
 	writeAtomicFile(t, stateFile, boundUUID+", 4096, 10000\n")
 	waitForWorkerGPUStatus(t, wkRPC, 4*time.Second, func(s *inferencev1.StatusResponse) bool {
 		return s.GpuGuardState == inferencev1.GpuGuardState_GPU_GUARD_STATE_OK &&
 			s.AcceptingRequests &&
 			s.GpuMemoryUsedBytes != nil && *s.GpuMemoryUsedBytes == 4096*mib
 	}, "GPU OK at 4096/10000 MiB")
+	waitForGatewayLocalPoolReady(t, httpClient, gwAddr, localAlias, true, 6*time.Second)
 
 	inFlightRelease := make(chan struct{})
 	inFlightEntered := make(chan struct{})
@@ -300,6 +294,7 @@ func TestD1GPUGuardDualProcessRejectHysteresisAndRecovery(t *testing.T) {
 	waitForWorkerGPUStatus(t, wkRPC, 4*time.Second, func(s *inferencev1.StatusResponse) bool {
 		return s.GpuGuardState == inferencev1.GpuGuardState_GPU_GUARD_STATE_OK && s.AcceptingRequests
 	}, "GPU recovered OK at 8500/10000 MiB")
+	waitForGatewayLocalPoolReady(t, httpClient, gwAddr, localAlias, true, 6*time.Second)
 
 	code, _, body, err = doChatRequest(t, context.Background(), httpClient, gwAddr, auth, strings.NewReader(unaryBody), false)
 	if err != nil || code != http.StatusOK || !strings.Contains(string(body), "gpu-unary-ok") {
