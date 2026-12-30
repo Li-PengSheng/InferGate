@@ -3,6 +3,7 @@ module github.com/Li-PengSheng/InferGate
 go 1.27.5
 
 require (
+	github.com/NVIDIA/go-nvml v0.13.5-1
 	github.com/gin-gonic/gin v1.13.0
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459
 	google.golang.org/grpc v1.86.0

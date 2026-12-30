@@ -14,7 +14,7 @@ import (
 // 契约约束：
 //   - ReadMemory 不在任何 Guard/Admission 锁内调用；实现应尽量响应 ctx 取消/超时（nvidia-smi 由
 //     exec.CommandContext + 进程组强杀；NVML C 调用为同步阻塞，依赖采样协程独占关闭与外层有界 Wait）。
-//   - Close 负责释放底层句柄（如 nvmlShutdown / dlclose），应幂等安全。
+//   - Close 负责释放底层句柄（如 nvml.Shutdown），应幂等安全。
 type Reader interface {
 	ReadMemory(ctx context.Context) (Sample, error)
 	io.Closer
@@ -47,7 +47,7 @@ func WithSamplerLogger(logger *slog.Logger) SamplerOption {
 //   - 未调用 Start 时：由调用方通过 Close() 释放 Reader（覆盖端口绑定失败等启动错误路径）。
 //   - 一旦 Start(ctx) 成功：Reader 生命周期完全移交给唯一采样协程独占；
 //     采样循环退出后，由该协程串行调用 reader.Close()，关闭完成后才关闭 doneCh。
-//     因此绝不会在 NVML ReadMemory 仍执行时并发 dlclose，也不派生额外协程。
+//     因此绝不会在 NVML ReadMemory 仍执行时并发 nvml.Shutdown，也不派生额外协程。
 //   - 停机时调用方仅取消 ctx 并在有限预算内 Wait(waitCtx)；若 ReadMemory 或 reader.Close()
 //     因底层驱动卡死导致 Wait 超时，调用方应直接返回错误退出进程，此后调用 Close() 也不会再次同步阻塞。
 type Sampler struct {
