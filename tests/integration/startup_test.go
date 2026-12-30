@@ -385,7 +385,41 @@ func assertReadyzNotOK(t *testing.T, addr string) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
-		t.Fatalf("GET /readyz unexpectedly returned 200 in A1; readiness must not be faked")
+		t.Fatalf("GET /readyz unexpectedly returned 200; Gateway /readyz is not implemented in A1/A4")
+	}
+}
+
+// assertWorkerReadyzOK 验证真实 Worker 的 readiness 来自准入状态而非固定成功响应：
+// HTTP 200 且 accepting_requests=true、draining=false；满载与排空行为由 Worker 包内测试覆盖。
+func assertWorkerReadyzOK(t *testing.T, addr string) {
+	t.Helper()
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Get("http://" + addr + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz on %s failed: %v", addr, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /readyz body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /readyz status = %d, want 200 (body=%q)", resp.StatusCode, string(body))
+	}
+	var payload struct {
+		AcceptingRequests bool `json:"accepting_requests"`
+		Draining          bool `json:"draining"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decode /readyz body %q: %v", string(body), err)
+	}
+	if !payload.AcceptingRequests || payload.Draining {
+		t.Fatalf("/readyz payload = %+v, want accepting_requests=true draining=false", payload)
 	}
 }
 
@@ -468,7 +502,7 @@ func TestReserveLoopbackAddrsUnique(t *testing.T) {
 
 func TestWorkerStandaloneStartupAndSIGTERM(t *testing.T) {
 	// 触发条件：单独启动真实 Worker 二进制，不启动 Gateway。
-	// 可观察结果：管理端口 /healthz 返回 200 JSON，/readyz 不伪造成功，
+	// 可观察结果：管理端口 /healthz 返回 200 JSON，/readyz 返回由真实准入状态派生的 200 与 accepting_requests=true，
 	// gRPC 端口标准 Health 返回 SERVING，收到 SIGTERM 后退出码为 0 且管理端口与 gRPC 端口均可复用。
 	addrs := reserveLoopbackAddrs(t, 2)
 	adminAddr, grpcAddr := addrs[0], addrs[1]
@@ -479,7 +513,7 @@ func TestWorkerStandaloneStartupAndSIGTERM(t *testing.T) {
 	})
 
 	waitForHealthz(t, proc, adminAddr, "worker", 5*time.Second)
-	assertReadyzNotOK(t, adminAddr)
+	assertWorkerReadyzOK(t, adminAddr)
 
 	// A3 迁移自 A1 断言：验证运行时 gRPC Health 可调用且为 SERVING。
 	conn := dialWorkerGRPC(t, grpcAddr)

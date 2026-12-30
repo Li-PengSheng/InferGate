@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Gateway 配置环境变量名与内置默认值。
@@ -47,6 +49,14 @@ const (
 	EnvGatewayLocalMaxConcurrency = "INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY"
 	// EnvGatewayWorkerCapacity 指定 Gateway 静态登记的本地 Worker 实例容量上限（单位：请求数，不读取 Worker 进程环境变量）。
 	EnvGatewayWorkerCapacity = "INFERGATE_GATEWAY_WORKER_CAPACITY"
+	// EnvGatewayDiscoveryMode 指定本地 Worker 实例来源："static"（默认）或 "kubernetes"，两者互斥。
+	EnvGatewayDiscoveryMode = "INFERGATE_GATEWAY_DISCOVERY_MODE"
+	// EnvGatewayK8sNamespace 指定 EndpointSlice 发现的命名空间，仅 kubernetes 模式必填。
+	EnvGatewayK8sNamespace = "INFERGATE_GATEWAY_K8S_NAMESPACE"
+	// EnvGatewayK8sService 指定 EndpointSlice 发现的目标 Service 名称，仅 kubernetes 模式必填。
+	EnvGatewayK8sService = "INFERGATE_GATEWAY_K8S_SERVICE"
+	// EnvGatewayK8sPortName 指定目标 Service 的命名 TCP 端口，仅 kubernetes 模式使用，默认 "grpc"。
+	EnvGatewayK8sPortName = "INFERGATE_GATEWAY_K8S_PORT_NAME"
 	// EnvGatewayLocalQueueCapacity 指定本地模型池单层有界 FIFO 等待队列上限（单位：等待请求数，范围 [0, 65536]，0 显式禁用排队）。
 	EnvGatewayLocalQueueCapacity = "INFERGATE_GATEWAY_LOCAL_QUEUE_CAPACITY"
 	// EnvGatewayLocalMaxQueueWait 指定本地模型池单次请求的最长排队时间（Go duration，须 > 0，实际取与总截止时间的较早者）。
@@ -104,6 +114,12 @@ const (
 	DefaultGatewayLocalMaxConcurrency = 4
 	// DefaultGatewayWorkerCapacity 是 Gateway 静态登记的单 Worker 默认实例容量（C1 工程初值，部署时应与 Worker 并发上限匹配）。
 	DefaultGatewayWorkerCapacity = 4
+	// DiscoveryModeStatic 是默认模式：Worker 实例来自静态配置（WORKER_ADDR/WORKERS）。
+	DiscoveryModeStatic = "static"
+	// DiscoveryModeKubernetes 表示通过 EndpointSlice 动态发现 Worker 实例。
+	DiscoveryModeKubernetes = "kubernetes"
+	// DefaultGatewayK8sPortName 是 kubernetes 模式默认匹配的 Service 端口名。
+	DefaultGatewayK8sPortName = "grpc"
 	// DefaultGatewayLocalQueueCapacity 是本地池默认单层 FIFO 等待队列容量（C1 工程初值，0 表示显式禁用排队）。
 	DefaultGatewayLocalQueueCapacity = 16
 	// DefaultGatewayLocalMaxQueueWait 是本地池默认最长排队时间（C1 工程初值，须 <= 请求总预算才单独生效）。
@@ -161,6 +177,17 @@ type WorkerInstanceConfig struct {
 	Capacity int
 }
 
+// KubernetesDiscoveryConfig 保存通过 EndpointSlice 动态发现 Worker 的参数。
+// 仅在 GatewayConfig.DiscoveryMode == DiscoveryModeKubernetes 时生效；静态模式不会读取。
+type KubernetesDiscoveryConfig struct {
+	// Namespace 为监听 EndpointSlice 的命名空间（DNS-1123 label）。
+	Namespace string
+	// Service 为目标 Service 名称（DNS-1035 label），List/Watch 按 kubernetes.io/service-name 标签过滤。
+	Service string
+	// PortName 为必须存在的命名 TCP 端口名（IANA_SVC_NAME），不使用 Ports[0]。
+	PortName string
+}
+
 // GatewayConfig 保存 Gateway 进程的启动配置。
 // 零值结构体不合法，必须通过 LoadGateway 加载并校验后使用。
 // 注意：包含敏感字段 APIKey，禁止直接打印整个结构体到日志或错误输出。
@@ -173,7 +200,7 @@ type GatewayConfig struct {
 	MaxHandlers int
 	// APIKey 为静态 Bearer 鉴权密钥（必填，无默认值，严禁日志输出或透传至 Worker）。
 	APIKey string
-	// WorkerAddr 为静态 Worker gRPC 拨号地址（明确 host:port，默认 "127.0.0.1:50051"）。
+	// WorkerAddr 为静态 Worker gRPC 拨号地址（明确 host:port，默认 "127.0.0.1:50051"）；kubernetes 模式为空。
 	WorkerAddr string
 	// ModelAlias 为对外接受的静态模型别名（默认 "mock-chat"）。
 	ModelAlias string
@@ -193,8 +220,13 @@ type GatewayConfig struct {
 	LocalMaxConcurrency int
 	// WorkerCapacity 为 Gateway 静态登记的本地 Worker 实例容量上限（默认 4，范围 [1, math.MaxInt32]）。
 	WorkerCapacity int
-	// Workers 为规范化后的静态本地 Worker 实例列表（单节点旧配置与 INFERGATE_GATEWAY_WORKERS 均统一收敛于此，至少包含 1 项）。
+	// Workers 为规范化后的静态本地 Worker 实例列表（单节点旧配置与 INFERGATE_GATEWAY_WORKERS 均统一收敛于此，静态模式至少包含 1 项）。
+	// kubernetes 模式为 nil，动态实例由 EndpointSlice 发现后调用 Registry.Reconcile 投递。
 	Workers []WorkerInstanceConfig
+	// DiscoveryMode 指定本地 Worker 实例来源："static"（默认）或 "kubernetes"，两种模式互斥。
+	DiscoveryMode string
+	// Kubernetes 仅在 DiscoveryMode == DiscoveryModeKubernetes 时非 nil。
+	Kubernetes *KubernetesDiscoveryConfig
 	// LocalQueueCapacity 为本地池单层有界 FIFO 等待队列上限（默认 16，范围 [0, 65536]，0 表示显式禁用排队）。
 	LocalQueueCapacity int
 	// LocalMaxQueueWait 为本地池单次请求的最长排队时间（默认 2s，必须 > 0）。
@@ -249,7 +281,15 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, err
 	}
 
-	workers, workerAddr, workerCap, err := loadStaticWorkers()
+	discoveryMode, err := loadDiscoveryMode()
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	workers, workerAddr, workerCap, err := loadWorkers(discoveryMode)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	kubernetesDiscovery, err := loadKubernetesDiscovery(discoveryMode)
 	if err != nil {
 		return GatewayConfig{}, err
 	}
@@ -396,6 +436,8 @@ func LoadGateway() (GatewayConfig, error) {
 		LocalMaxConcurrency: localMaxConc,
 		WorkerCapacity:      workerCap,
 		Workers:             workers,
+		DiscoveryMode:       discoveryMode,
+		Kubernetes:          kubernetesDiscovery,
 		LocalQueueCapacity:  localQueueCap,
 		LocalMaxQueueWait:   localMaxQueueWait,
 		Remote:              remoteCfg,
@@ -556,6 +598,82 @@ type rawWorkerInstanceConfig struct {
 	ID       *string          `json:"id"`
 	Addr     *string          `json:"addr"`
 	Capacity *json.RawMessage `json:"capacity"`
+}
+
+// loadDiscoveryMode 读取并校验本地 Worker 实例来源；未设置时为 static。
+func loadDiscoveryMode() (string, error) {
+	mode, err := lookupOrDefault(EnvGatewayDiscoveryMode, DiscoveryModeStatic)
+	if err != nil {
+		return "", err
+	}
+	switch mode {
+	case DiscoveryModeStatic, DiscoveryModeKubernetes:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("%s: must be %q or %q", EnvGatewayDiscoveryMode, DiscoveryModeStatic, DiscoveryModeKubernetes)
+	}
+}
+
+// loadWorkers 按发现模式解析实例配置：
+//   - static：沿用 loadStaticWorkers 的完整校验；
+//   - kubernetes：拒绝显式静态实例/地址配置，保留 WORKER_CAPACITY 作为每个发现实例的容量。
+func loadWorkers(discoveryMode string) ([]WorkerInstanceConfig, string, int, error) {
+	if discoveryMode != DiscoveryModeKubernetes {
+		return loadStaticWorkers()
+	}
+	if _, ok := os.LookupEnv(EnvGatewayWorkers); ok {
+		return nil, "", 0, fmt.Errorf("%s: must not be set when %s=%q", EnvGatewayWorkers, EnvGatewayDiscoveryMode, DiscoveryModeKubernetes)
+	}
+	if _, ok := os.LookupEnv(EnvGatewayWorkerAddr); ok {
+		return nil, "", 0, fmt.Errorf("%s: must not be set when %s=%q", EnvGatewayWorkerAddr, EnvGatewayDiscoveryMode, DiscoveryModeKubernetes)
+	}
+	workerCapRaw, err := lookupOrDefault(EnvGatewayWorkerCapacity, strconv.Itoa(DefaultGatewayWorkerCapacity))
+	if err != nil {
+		return nil, "", 0, err
+	}
+	workerCap, err := parsePositiveInt(EnvGatewayWorkerCapacity, workerCapRaw)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if workerCap > math.MaxInt32 {
+		return nil, "", 0, fmt.Errorf("%s: must not exceed %d", EnvGatewayWorkerCapacity, math.MaxInt32)
+	}
+	return nil, "", workerCap, nil
+}
+
+// loadKubernetesDiscovery 按发现模式解析 EndpointSlice 配置，并强制两种模式的专用变量互斥。
+// 静态模式下任何 INFERGATE_GATEWAY_K8S_* 变量都视为误配置而拒绝，避免被静默忽略。
+func loadKubernetesDiscovery(discoveryMode string) (*KubernetesDiscoveryConfig, error) {
+	if discoveryMode != DiscoveryModeKubernetes {
+		for _, key := range []string{EnvGatewayK8sNamespace, EnvGatewayK8sService, EnvGatewayK8sPortName} {
+			if _, ok := os.LookupEnv(key); ok {
+				return nil, fmt.Errorf("%s: only valid when %s=%q", key, EnvGatewayDiscoveryMode, DiscoveryModeKubernetes)
+			}
+		}
+		return nil, nil
+	}
+	namespace, err := lookupRequired(EnvGatewayK8sNamespace)
+	if err != nil {
+		return nil, err
+	}
+	service, err := lookupRequired(EnvGatewayK8sService)
+	if err != nil {
+		return nil, err
+	}
+	portName, err := lookupOrDefault(EnvGatewayK8sPortName, DefaultGatewayK8sPortName)
+	if err != nil {
+		return nil, err
+	}
+	if errs := validation.IsDNS1123Label(namespace); len(errs) > 0 {
+		return nil, fmt.Errorf("%s: %s", EnvGatewayK8sNamespace, strings.Join(errs, "; "))
+	}
+	if errs := validation.IsDNS1035Label(service); len(errs) > 0 {
+		return nil, fmt.Errorf("%s: %s", EnvGatewayK8sService, strings.Join(errs, "; "))
+	}
+	if errs := validation.IsValidPortName(portName); len(errs) > 0 {
+		return nil, fmt.Errorf("%s: %s", EnvGatewayK8sPortName, strings.Join(errs, "; "))
+	}
+	return &KubernetesDiscoveryConfig{Namespace: namespace, Service: service, PortName: portName}, nil
 }
 
 // loadStaticWorkers 统一解析静态本地 Worker 列表：

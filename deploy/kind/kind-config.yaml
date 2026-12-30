@@ -1,0 +1,5 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+# 单控制面节点即可验证 F1 的动态发现与优雅排空；node 镜像与集群名由 up.sh 显式固定。
+nodes:
+  - role: control-plane

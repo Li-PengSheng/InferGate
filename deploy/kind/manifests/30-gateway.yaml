@@ -1,0 +1,126 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infergate-gateway
+  namespace: infergate
+  labels:
+    app: infergate-gateway
+    app.kubernetes.io/name: infergate
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: infergate-gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: infergate-gateway
+    spec:
+      serviceAccountName: infergate-gateway
+      # 覆盖 HTTP 排空 5s、Registry.Close 2s 与探测退出；单 Gateway 固定副本，不配置 HPA。
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: infergate:kind-f1-v1
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/gateway"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9092
+              protocol: TCP
+          env:
+            - name: INFERGATE_GATEWAY_HTTP_ADDR
+              value: 0.0.0.0:8080
+            - name: INFERGATE_GATEWAY_ADMIN_ADDR
+              value: 0.0.0.0:9092
+            - name: INFERGATE_GATEWAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infergate-gateway-api
+                  key: api-key
+            # 显式启用 EndpointSlice 动态发现；与静态 WORKERS/WORKER_ADDR 互斥。
+            - name: INFERGATE_GATEWAY_DISCOVERY_MODE
+              value: kubernetes
+            - name: INFERGATE_GATEWAY_K8S_NAMESPACE
+              value: infergate
+            - name: INFERGATE_GATEWAY_K8S_SERVICE
+              value: mock-llm-worker
+            - name: INFERGATE_GATEWAY_K8S_PORT_NAME
+              value: grpc
+            # 本地池总并发固定 16，每个被发现的 Mock Worker 实例容量 4。
+            - name: INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY
+              value: "16"
+            - name: INFERGATE_GATEWAY_WORKER_CAPACITY
+              value: "4"
+            - name: INFERGATE_GATEWAY_LOCAL_QUEUE_CAPACITY
+              value: "64"
+            - name: INFERGATE_GATEWAY_LOCAL_MAX_QUEUE_WAIT
+              value: 2s
+            - name: INFERGATE_GATEWAY_REQUEST_TIMEOUT
+              value: 30s
+            - name: INFERGATE_GATEWAY_MODEL_ALIAS
+              value: mock-chat
+            - name: INFERGATE_GATEWAY_UPSTREAM_MODEL
+              value: mock
+          readinessProbe:
+            # Gateway 当前不提供 /readyz；HTTP 监听开始服务前配置、调度器与 Registry 已启动，
+            # 停机时监听关闭，因此 /healthz 只会在此装配完成且未停止时返回 200。
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infergate-gateway
+  namespace: infergate
+  labels:
+    app: infergate-gateway
+spec:
+  # 仅集群内部可达；实验时通过 kubectl port-forward 使用，管理端口 9092 不进入 Service。
+  type: ClusterIP
+  selector:
+    app: infergate-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

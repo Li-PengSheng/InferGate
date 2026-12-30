@@ -1,0 +1,115 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-llm-worker
+  namespace: infergate
+  labels:
+    app: mock-llm-worker
+    app.kubernetes.io/name: infergate
+    app.kubernetes.io/component: mock-llm-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mock-llm-worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: mock-llm-worker
+    spec:
+      automountServiceAccountToken: false
+      # 预留给 preStop 触发排空、10s 优雅排空与 2s 强制回收；preStop 本身立即返回，不阻塞终止流程。
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: infergate:kind-f1-v1
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/worker"]
+          ports:
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+            - name: admin
+              containerPort: 9091
+              protocol: TCP
+          env:
+            # Pod 名在单 Pod 生命周期内稳定且集群内唯一，避免 Gateway 探测发现 worker_id 变化而反复清零。
+            - name: INFERGATE_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: INFERGATE_WORKER_BACKEND
+              value: mock
+            - name: INFERGATE_WORKER_ADMIN_ADDR
+              value: 0.0.0.0:9091
+            - name: INFERGATE_WORKER_GRPC_ADDR
+              value: 0.0.0.0:50051
+            - name: INFERGATE_WORKER_MAX_CONCURRENCY
+              value: "4"
+            - name: INFERGATE_WORKER_MOCK_DELAY
+              value: 1s
+            - name: INFERGATE_WORKER_SHUTDOWN_TIMEOUT
+              value: 10s
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+              scheme: HTTP
+            periodSeconds: 1
+            timeoutSeconds: 1
+            failureThreshold: 1
+            successThreshold: 1
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              # 仅容器内本地回环调用：worker 子命令默认以 127.0.0.1:<admin port>/drain 触发排空并立即返回；
+              # 服务端 /drain 拒绝非回环 RemoteAddr，不信任 X-Forwarded-For；随后 kubelet 发送 SIGTERM 进入限时 GracefulStop。
+              exec:
+                command: ["/usr/local/bin/worker", "drain"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-llm-worker
+  namespace: infergate
+  labels:
+    app: mock-llm-worker
+spec:
+  # 仅集群内部可达；管理端口 9091 不进入 Service，由 kubelet 通过 Pod 网络探活。
+  type: ClusterIP
+  selector:
+    app: mock-llm-worker
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      protocol: TCP

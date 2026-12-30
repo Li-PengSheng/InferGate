@@ -24,7 +24,8 @@
 
 - [x] E1 隔离 Mock 下对比直接并发、仅限等待、完整背压。固定执行容量与到达轨迹，限制压测端并发，记录成功吞吐、拒绝率、排队 P95、两端在途峰值、堆、goroutine 及恢复时间。性能基准与开启 CPU 采样的诊断轮分开。
   - **验收记录**：压测工具提交 `ffca039`、清理 `e8e2df4`、离线恢复分析 `468c581`、复审文档 `7124a7c`（B′ 为第一轮审查后独立补充，运行 HEAD `0c85e1e`）；已通过 GPT 最终复审、`mise exec -- make check`、`git diff --check 36dcc46...HEAD` 与 `api/`/`gen/` 零变更核对，并本地 `--no-ff` 合并至 `main`；证据见 [docs/verification/E1.md](verification/E1.md)。A/B/B′/C 原始结果保留；HTTP 429 主动拒绝与 HTTP 504 排队超时分别统计；恢复按 1s 稳定确认窗口判定。原始数据持久化于仓库外 `/home/lmy/verification-data/InferGate/E1`（301 个文件，`SHA256SUMS` 301/301 校验通过，未提交 Git）。保留 D1 真机待验状态；未进入 F1。
-- [ ] F1 kind 部署单 Gateway 与 Mock Worker。用 EndpointSlice 增删实例，复用 D2 连接和调度账目。验证新 Pod 接流、终止节点停派、在途排空及发现恢复。
+- [x] F1 kind 部署单 Gateway 与 Mock Worker。用 EndpointSlice 增删实例，复用 D2 连接和调度账目。验证新 Pod 接流、终止节点停派、在途排空及发现恢复。
+  - **验收记录**：第一阶段 `729c6a7`、`6922133`、`f950608`、`fadb2a2`、`ecad588`、`f98e37f`、`9c84373`、`c111fa1`；第二阶段 `807ee27`、`ef171cb`、`ff95847`、`05e6a46`、`9e034da`、`2443a46`、`3a594d8`、`084e9bb`、`7754309`；第一轮审查修复 `1f62d80`、`c61011b`、`22e2b23`；文档 `9e1f232`、`4e2d8d9`、`a4bb643`、`89ba141` 及收尾同步。实现 HEAD `89ba141` 已通过 GPT 最终源码复审、`mise exec -- make check`、`git diff --check aedeeb0...HEAD` 与 `api/`/`gen/` 零变更核对，并本地 `--no-ff` 合并至 `main`；收尾仅文档变更。证据见 [docs/verification/F1.md](verification/F1.md)。两份原始证据保留且未提交 Git：`/home/lmy/verification-data/InferGate/F1`（96 个文件，`SHA256SUMS` 校验通过）与 `/home/lmy/verification-data/InferGate/F1-review-fixes`（50 个文件，`SHA256SUMS` 校验通过）。保留 D1 真机待验；F1 限定 IPv4，watch 真实断网未验证（仅 fake client 覆盖重连恢复），preStop 成功执行以清单/同命令/缩容行为交叉验证而非 kubelet 日志；未进入 F2。
 - [ ] F2 ServiceMonitor、Prometheus Adapter 与每 Pod 的 mock_worker_active_requests。逐层核对原始指标、自定义指标 API 和 HPA 读数，空闲 Pod 返回零。
 - [ ] F3 按 SPEC 第 6 节对比固定单副本与 Worker HPA。记录实际扩缩时间线、各 Pod 完成量、排队 P95、拒绝率与成功吞吐。1→4→1 是目标。提交复现和清理命令、原始数据位置、README 与架构取舍。
 

@@ -309,7 +309,7 @@ func TestServeDualSharedGracefulBudget(t *testing.T) {
 
 		serveDone := make(chan error, 1)
 		go func() {
-			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, adminHandler, cfg, adm, funcExecutor{}, discardLogger(), 50*time.Millisecond)
+			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, adminHandler, nil, cfg, adm, funcExecutor{}, discardLogger(), 50*time.Millisecond)
 		}()
 
 		type httpRes struct {
@@ -444,7 +444,7 @@ func TestServeDualSharedGracefulBudget(t *testing.T) {
 
 		serveDone := make(chan error, 1)
 		go func() {
-			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), 50*time.Millisecond)
+			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), nil, cfg, adm, exec, discardLogger(), 50*time.Millisecond)
 		}()
 
 		conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -563,7 +563,7 @@ func TestServeDualSharedGracefulBudget(t *testing.T) {
 
 		serveDone := make(chan error, 1)
 		go func() {
-			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, adminHandler, cfg, adm, funcExecutor{}, discardLogger(), 150*time.Millisecond)
+			serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, adminHandler, nil, cfg, adm, funcExecutor{}, discardLogger(), 150*time.Millisecond)
 		}()
 
 		client := &http.Client{
@@ -659,7 +659,7 @@ func TestServeDualForcedStopIgnoresCancelBoundedExit(t *testing.T) {
 
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), 100*time.Millisecond)
+		serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), nil, cfg, adm, exec, discardLogger(), 100*time.Millisecond)
 	}()
 
 	conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -774,7 +774,7 @@ func TestServeDualForcedStopDelayedCancelReclaimsCleanly(t *testing.T) {
 
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), 2*time.Second)
+		serveDone <- serveDualWithConfig(ctx, adminLn, grpcLn, httpserver.NewHealthMux(serviceName), nil, cfg, adm, exec, discardLogger(), 2*time.Second)
 	}()
 
 	conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -862,7 +862,7 @@ func TestServeDualUnexpectedAcceptErrorDrainsActiveConnections(t *testing.T) {
 
 		serveDone := make(chan error, 1)
 		go func() {
-			serveDone <- serveDualWithConfig(context.Background(), adminLn, grpcLn, httpserver.NewHealthMux(serviceName), cfg, adm, exec, discardLogger(), time.Second)
+			serveDone <- serveDualWithConfig(context.Background(), adminLn, grpcLn, httpserver.NewHealthMux(serviceName), nil, cfg, adm, exec, discardLogger(), time.Second)
 		}()
 
 		conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -951,7 +951,7 @@ func TestServeDualUnexpectedAcceptErrorDrainsActiveConnections(t *testing.T) {
 
 		serveDone := make(chan error, 1)
 		go func() {
-			serveDone <- serveDualWithConfig(context.Background(), adminLn, grpcLn, adminHandler, cfg, adm, funcExecutor{}, discardLogger(), time.Second)
+			serveDone <- serveDualWithConfig(context.Background(), adminLn, grpcLn, adminHandler, nil, cfg, adm, funcExecutor{}, discardLogger(), time.Second)
 		}()
 
 		httpClient := &http.Client{

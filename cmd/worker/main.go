@@ -2,8 +2,10 @@
 //
 // A3 阶段职责边界：
 //   - 加载并校验 Worker 配置（管理 HTTP 地址、gRPC 地址、最大并发、Mock 时延、实例 ID 与停机预算）。
-//   - 同时运行管理 HTTP（GET /healthz，默认 :9091）与内部 gRPC 服务（Generate、GetStatus 及标准
+//   - 同时运行管理 HTTP（GET /healthz、/readyz、/metrics 与仅接受回环 RemoteAddr 的幂等 GET /drain，
+//     默认 :9091）与内部 gRPC 服务（Generate、GetStatus 及标准
 //     grpc.health.v1.Health，默认 :50051）；仅做非阻塞本地并发准入，绝不维护第二层等待队列。
+//   - `worker drain` 子命令供 Kubernetes exec preStop 在容器内通过回环管理端口触发排空并立即退出。
 //   - 监听 SIGINT / SIGTERM 或任一服务运行期故障：先停新准入并置 gRPC Health 为 NOT_SERVING，
 //     在共享优雅排空预算内并发排空管理 HTTP 与 gRPC；超时进入有限的强制回收预算（取消执行器并
 //     调用 grpc.Server.Stop），保证完整停机过程严格受 ShutdownTimeout + forceReclaimTimeout
@@ -46,6 +48,10 @@ const (
 // main 通过 runMain 返回退出码后再调用 os.Exit，
 // 确保 signal.NotifyContext 的 stop 等 defer 清理在进程退出前一定执行，不被 os.Exit 跳过。
 func main() {
+	// `worker drain` 是 preStop/运维使用的本地回环排空子命令；其余参数启动常驻 Worker。
+	if len(os.Args) > 1 && os.Args[1] == "drain" {
+		os.Exit(runDrainCLI(os.Args[2:], os.Stderr))
+	}
 	os.Exit(runMain())
 }
 
@@ -240,8 +246,10 @@ func runWithConfig(
 	if err != nil {
 		return fmt.Errorf("init worker metrics: %w", err)
 	}
-	adminMux := httpserver.NewHealthMux(serviceName)
-	adminMux.Handle("GET /metrics", workerMetrics.Handler())
+	// 管理端口仅 Pod 内部使用：/readyz 反映是否仍可接收新请求，/drain 供 preStop 幂等触发排空；
+	// 两者都复用每个进程唯一的 Admission 与 gRPC Health 实例。
+	healthSrv := health.NewServer()
+	adminMux := newWorkerAdminMux(adm, healthSrv, workerMetrics.Handler())
 
 	// 可选的独立 pprof 诊断服务：仅在配置开启时启动；停机时立即关闭，
 	// 不等待长时间 CPU profile 等诊断请求完成，避免拖延 Worker 业务排空与进程退出。
@@ -270,6 +278,7 @@ func runWithConfig(
 		adminLn,
 		grpcLn,
 		adminMux,
+		healthSrv,
 		cfg,
 		adm,
 		exec,
@@ -314,6 +323,7 @@ func serveDual(
 		adminLn,
 		grpcLn,
 		httpserver.NewHealthMux(serviceName),
+		nil,
 		cfg,
 		adm,
 		exec,
@@ -341,6 +351,7 @@ func serveDualWithConfig(
 	adminLn net.Listener,
 	grpcLn net.Listener,
 	adminHandler http.Handler,
+	healthSrv *health.Server,
 	cfg config.WorkerConfig,
 	adm *worker.Admission,
 	exec worker.UnaryExecutor,
@@ -383,7 +394,9 @@ func serveDualWithConfig(
 	grpcSrv := grpc.NewServer(grpc.StatsHandler(observability.GRPCServerStatsHandler()))
 	inferencev1.RegisterInferenceServiceServer(grpcSrv, infSrv)
 
-	healthSrv := health.NewServer()
+	if healthSrv == nil {
+		healthSrv = health.NewServer()
+	}
 	healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthSrv.SetServingStatus(grpcserver.InferenceServiceName, healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(grpcSrv, healthSrv)

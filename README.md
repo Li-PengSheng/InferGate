@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1 已验收）
+## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1、F1 已验收）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`；F1 已验收）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -23,12 +23,13 @@
 - **可靠性合并回归与测试效率优化（C2/C4 已验收）**：复用 B3/C1/D2 与停机测试完成 `C2-01`–`C2-10`、`C4-01`–`C4-10` 合并可靠性回归，收敛 `RouterConfig.WorkerResolver`（关闭 `D2-05`）并移除仅测试使用的生产导出方法，新增可选日常开发目标 `make race-fast`（默认 `make check` 与 CI 保持不变）。验收映射与耗时对照见 [docs/verification/C2-C4.md](docs/verification/C2-C4.md)。
 
 - **隔离 Mock 下的背压对照实验（E1 已验收）**：固定执行容量与到达轨迹，对比 A 直接并发（QueueCapacity=0，429 `capacity_full`）、B 仅限制等待时间（256，突发出现 429 `queue_full`）、B′ 补充对照（512，独立三轮正式实验与一轮诊断）与 C 完整背压（16）；区分 HTTP 429 主动拒绝与 HTTP 504 排队超时，记录成功吞吐、拒绝/超时率、成功延迟、排队 P95 桶估算、两端采样观测峰值、IdleStableTime（含 1s 稳定确认窗口）与事后 OverloadRecoveryTime；原始数据持久化于仓库外（未提交）。详见 [docs/verification/E1.md](docs/verification/E1.md)。
+- **Kubernetes EndpointSlice 动态发现与 Worker 排空（F1 已验收）**：新增 [internal/k8sdiscovery](internal/k8sdiscovery) 使用 client-go v0.37.0 typed discovery client 与专用 EndpointSlice SharedInformer，显式 `INFERGATE_GATEWAY_DISCOVERY_MODE=kubernetes` 启用且与静态 Worker 配置互斥；List/Watch 按 `kubernetes.io/service-name` 过滤，启动等待缓存同步，回调仅发非阻塞合并通知，单协调循环读取全量缓存、按 Pod UID 聚合去重并幂等调用现有 Registry；同一 UID 同时出现 ready 与 terminating/未就绪/异常端口时由非可派发状态阻断，两个不同 UID 共享同一 IP:port 时全部保守阻断，缺失 targetRef/UID、IPv6/FQDN 与未使用命名端口的端点跳过。Worker 管理端口新增内部 `GET /readyz` 与仅接受回环 `RemoteAddr` 的幂等 `GET /drain`；preStop 通过同一 worker 二进制的 `worker drain` 子命令在容器内触发，SIGTERM 仍走现有有界 GracefulStop；[deploy/kind](deploy/kind/README.md) 提供固定版本、独立集群/namespace/context、最小权限 EndpointSlice list/watch RBAC、探针、preStop、requests/limits 与清理脚本。已通过 fake client/informer 测试与真实 kind v1.37.0 的 1→2→4→2→1→0→1、Pod 删除重建、Unary/Stream 与逐 Pod 指标验收；详细时间线、Pod UID 与证据边界见 [docs/verification/F1.md](docs/verification/F1.md)。已通过 GPT 最终源码复审与用户验收，按收尾流程合并至 `main`，ROADMAP 中 F1 已勾选；保留 D1 真机待验、IPv4 限制、watch 真实断网未验证与 preStop 证据边界。
 
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
 - Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；D3.1 本地 pprof 已通过最终复审与验收并合并 main（详见 [docs/verification/D3.1.md](docs/verification/D3.1.md)）。
-- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1/F2/F3（节点发现、每 Pod Mock Worker 指标与 HPA）待后续实现。
+- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1 已通过 GPT 最终复审与验收并合并 main（详见 [docs/verification/F1.md](docs/verification/F1.md)）；F2/F3（每 Pod Mock Worker 指标、ServiceMonitor/Prometheus Adapter 与 HPA）待后续实现。
 
 ## 目标架构
 
@@ -42,7 +43,7 @@ flowchart TD
     W --> O[Ollama]
 ```
 
-只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–C1（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 推理、单层有界 FIFO 队列与原子容量预留及跨层取消回收），本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
+只有 Gateway 排队，Worker 独立执行并发硬上限；v1 限定单 Gateway，Kubernetes 扩缩容实验仅针对 Mock Worker。当前已完成 A1–C1（支持 Mock、本地 Ollama 与可选远程 OpenAI 兼容模型池的 Unary/SSE 推理、单层有界 FIFO 队列与原子容量预留及跨层取消回收）；F1 已通过最终复审并接入 EndpointSlice 动态 Worker 与 kind 部署，本地开发使用明文 gRPC（仅限受控本机/内网测试环境）。
 
 ## 开发环境（WSL Debian + mise）
 
@@ -73,8 +74,10 @@ mise exec -- protoc-gen-go-grpc --version
 ├── api/proto/inference/v1/inference.proto
 ├── cmd/
 │   ├── gateway/{main.go, main_test.go}         # Gateway Gin HTTP + 共享 Worker ClientConn 装配与停机
-│   └── worker/{main.go, main_test.go}          # Worker 管理 HTTP + gRPC 双服务装配与停机协调
+│   └── worker/{main.go, admin.go, drain.go, main_test.go} # Worker 管理 HTTP（含 /readyz、回环 /drain）、drain 子命令 + gRPC 装配与停机
+├── deploy/kind/                                # F1 kind 清单、固定版本、RBAC 与启停脚本（不进入默认 CI）
 ├── docs/{ISSUES.md, InferGate-Handbook.md, ROADMAP.md, SPEC.md}
+├── docs/verification/                           # 各阶段验收记录（含 F1.md）
 ├── gen/inference/v1/{inference.pb.go, inference_grpc.pb.go}
 ├── internal/
 │   ├── backend/                                # Mock、Ollama HTTP 与远程 OpenAI 兼容 HTTP 执行器
@@ -82,12 +85,13 @@ mise exec -- protoc-gen-go-grpc --version
 │   ├── gateway/                                # Gin 路由、鉴权、入口限流、DTO、错误映射与串行 SSE 状态机
 │   ├── grpcserver/                             # Generate / GenerateStream / GetStatus RPC 与结构化错误映射
 │   ├── httpserver/                             # 公共 HTTP /healthz 与优雅停机
+│   ├── k8sdiscovery/                           # EndpointSlice typed client + SharedInformer 与 Registry 全量协调（F1）
 │   ├── scheduler/                              # 每池单层有界 FIFO 队列、local_reserved 原子预留与跨池唤醒（C1）
 │   ├── gpuguard/                               # Worker GPU 显存双阈值保护、采样器及 NVML/nvidia-smi Reader
 │   ├── worker/                                 # 非阻塞硬并发准入与执行器小接口
 │   └── workerclient/                           # 可复用单实例 Worker gRPC Unary/Stream 客户端
 ├── tests/
-│   ├── integration/                            # 真实双进程 TCP 集成测试（A1–C1）
+│   ├── integration/                            # 真实双进程 TCP 集成测试（A1–C1、D2、F1）
 │   └── proto/inference_test.go
 ├── AGENTS.md
 ├── GEMINI.md
@@ -99,7 +103,7 @@ mise exec -- protoc-gen-go-grpc --version
 └── mise.toml
 ```
 
-## 环境变量配置（A1–C1）
+## 环境变量配置（A1–F1）
 
 仅支持通过环境变量覆盖内置默认值，不读取 `.env` 或 YAML，不支持热更新。显式空值、非法地址/端口、越界容量或非法时长均会在启动期直接报错并非零退出（仅报告出错字段，不打印完整配置或密钥）。详细校验规则以 [docs/SPEC.md](docs/SPEC.md) 第 1 节为准。
 
@@ -117,12 +121,16 @@ mise exec -- protoc-gen-go-grpc --version
 | Worker | `INFERGATE_WORKER_PPROF_ADDR` | `127.0.0.1:6061` | pprof 监听地址（仅允许显式回环 IP:port，不得与管理 HTTP/gRPC 端口冲突） |
 | Gateway | `INFERGATE_GATEWAY_MAX_HANDLERS` | `64` | 入口活跃业务 Handler 非阻塞并发上限 |
 | Gateway | `INFERGATE_GATEWAY_API_KEY` | **必填（无默认）** | 静态 Bearer 鉴权密钥（仅可见 ASCII、无空白/逗号/换行；请求须仅携带唯一 `Authorization` Header） |
-| Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态单 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC；与 `INFERGATE_GATEWAY_WORKERS` 互斥） |
-| Gateway | `INFERGATE_GATEWAY_WORKERS` | 未设置（兼容单节点旧变量） | 静态多 Worker JSON 数组（`[{"id":"worker-a","addr":"127.0.0.1:50051","capacity":2}]`）；与显式 `WORKER_ADDR`/`WORKER_CAPACITY` 互斥 |
+| Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态单 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC；与 `INFERGATE_GATEWAY_WORKERS` 互斥；`kubernetes` 发现模式禁用） |
+| Gateway | `INFERGATE_GATEWAY_WORKERS` | 未设置（兼容单节点旧变量） | 静态多 Worker JSON 数组（`[{"id":"worker-a","addr":"127.0.0.1:50051","capacity":2}]`）；与显式 `WORKER_ADDR`/`WORKER_CAPACITY` 互斥；`kubernetes` 发现模式禁用 |
+| Gateway | `INFERGATE_GATEWAY_DISCOVERY_MODE` | `static` | 本地实例来源：`static` 或 `kubernetes`；静态模式出现任何 `INFERGATE_GATEWAY_K8S_*` 均拒绝启动 |
+| Gateway | `INFERGATE_GATEWAY_K8S_NAMESPACE` | `kubernetes` 模式必填 | EndpointSlice 监听 namespace（DNS-1123 label） |
+| Gateway | `INFERGATE_GATEWAY_K8S_SERVICE` | `kubernetes` 模式必填 | 目标 Service 名称（DNS-1035 label）；List/Watch 使用 `kubernetes.io/service-name` 标签过滤 |
+| Gateway | `INFERGATE_GATEWAY_K8S_PORT_NAME` | `grpc` | 必须存在的命名 TCP 端口（IANA 端口名），不使用 `Ports[0]` |
 | Gateway | `INFERGATE_GATEWAY_MODEL_ALIAS` | `mock-chat` | 对外暴露的静态模型别名 |
 | Gateway | `INFERGATE_GATEWAY_UPSTREAM_MODEL` | `mock` | 转发给 Worker 的实际模型名 |
 | Gateway | `INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY` | `4` | 本地池运行并发上限（范围 `[1, 2147483647]`，C1 工程初值） |
-| Gateway | `INFERGATE_GATEWAY_WORKER_CAPACITY` | `4` | Gateway 侧静态 Worker 实例容量上限（维护本地 `local_reserved`，不读取 Worker 环境变量，C1 工程初值） |
+| Gateway | `INFERGATE_GATEWAY_WORKER_CAPACITY` | `4` | Gateway 侧每个本地 Worker 实例的容量上限（静态模式与 `kubernetes` 发现模式均使用；维护本地 `local_reserved`，不读取 Worker 环境变量，C1 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_LOCAL_QUEUE_CAPACITY` | `16` | 本地池单层 FIFO 等待队列上限（范围 `[0, 65536]`；`0` 显式禁用排队，C1 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_LOCAL_MAX_QUEUE_WAIT` | `2s` | 本地池最长排队时间（须 `> 0`，同时受总超时约束，C1 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_DEFAULT_MAX_TOKENS` | `512` | 省略 `max_tokens` 时的池默认输出上限（A4 工程初值） |
@@ -140,7 +148,7 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway | `INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS` | `2048` | 远程池省略 `max_tokens` 时的默认输出上限（SPEC 初值） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_OUTPUT_TOKENS` | `4096` | 远程池显式 `max_tokens` 允许上限（B2 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT` | `14s` | 远程池端到端请求总超时预算（SPEC 初值） |
-| Worker | `INFERGATE_WORKER_ADMIN_ADDR` | `:9091` | Worker 管理 HTTP 监听地址（`GET /healthz`） |
+| Worker | `INFERGATE_WORKER_ADMIN_ADDR` | `:9091` | Worker 管理 HTTP 监听地址（`GET /healthz`、`/readyz`、`/metrics` 与仅接受回环 `RemoteAddr` 的幂等 `GET /drain`；preStop 使用 `worker drain` 子命令） |
 | Worker | `INFERGATE_WORKER_GRPC_ADDR` | `:50051` | Worker 内部 gRPC 监听地址（`InferenceService` + 标准 `Health`） |
 | Worker | `INFERGATE_WORKER_BACKEND` | `mock` | Worker 执行器类型（`mock` 或 `ollama`，单进程仅启用一种） |
 | Worker | `INFERGATE_WORKER_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama 本地 HTTP API 基础地址（B2 工程初值） |
@@ -273,6 +281,26 @@ docker compose down
 
 本地演示凭据仅用于回环地址演示，禁止用于生产或对外共享环境：Gateway 使用合成 API Key `infergate-demo-synthetic-key-do-not-use-in-prod`；Grafana 管理员为 `admin` / `infergate-demo-admin`，并默认开启匿名 Viewer。
 
+### 5. kind 动态 Worker 验收（F1，不在默认 CI）
+
+仓库提供 [deploy/kind](deploy/kind/README.md) 固定版本与独立集群脚本：kind `v0.33.0`、kubectl `v1.37.0`、`kindest/node:v1.37.0@sha256:a1ed…`、应用镜像 `infergate:kind-f1-v1`；使用独立集群 `infergate-f1`、独立 kubeconfig `~/.kube/infergate-f1.kubeconfig`、context `kind-infergate-f1` 与 namespace `infergate`，不修改用户默认 kubeconfig 或其他集群。清单包含固定 1 副本 Gateway（本地池 16、每实例容量 4）、1 副本 Mock Worker（容量 4）、仅 EndpointSlice list/watch 的最小 RBAC、ServiceAccount、ClusterIP Service、readiness/liveness、Worker preStop 与 requests/limits；不包含 F2 的 ServiceMonitor、Prometheus Adapter 或 HPA。GitHub Actions 的 `make check` 不执行这项真实集群实验。
+
+```bash
+./deploy/kind/up.sh
+
+# 全部 kubectl 命令显式指定本项目 context
+export KUBECONFIG="$HOME/.kube/infergate-f1.kubeconfig"
+export CTX=kind-infergate-f1
+kubectl --context "$CTX" -n infergate get pods -o wide
+kubectl --context "$CTX" -n infergate port-forward --address 127.0.0.1 svc/infergate-gateway 18080:8080
+# Gateway 使用 manifests/15-secret.yaml 中的合成演示密钥，Unary/Stream 示例见 deploy/kind/README.md
+
+# 实验结束只清理本项目创建的资源
+./deploy/kind/down.sh
+```
+
+实验步骤、Pod UID 时间线、逐 Pod 执行计数、缩容排空、0 副本恢复、Pod 重建、RBAC 检查与原始数据位置见 [docs/verification/F1.md](docs/verification/F1.md)。
+
 ## Makefile 与测试命令
 
 在仓库根目录通过 `mise exec -- make <target>` 运行：
@@ -309,8 +337,10 @@ mise exec -- go test -count=10 ./tests/integration/...
 - [D3 可观测性验收记录](docs/verification/D3.md)：记录指标契约、跨进程 OpenTelemetry Trace、Prometheus/Grafana/Jaeger 集成与五服务 Docker Compose 实验证据。
 - [D3.1 本地 pprof 验收记录](docs/verification/D3.1.md)：记录按需诊断端口契约、自动化测试、两轮真实本地 CPU/heap/goroutine 采样与 E1 可复用采集分析命令。
 - [E1 背压对照实验验收记录](docs/verification/E1.md)：记录 A/B/B′/C 的真实结果与证据边界、HTTP 429 主动拒绝与 HTTP 504 排队超时区分、恢复时间离线判据、原始数据持久化位置与复现命令。
+- [F1 EndpointSlice 动态发现与 kind 验收记录](docs/verification/F1.md)：记录发现与排空实现、固定版本、Pod UID 时间线、逐 Pod 执行证据、4→2→1 排空、0 副本快速 503 与恢复、Pod 重建、RBAC、清理及证据边界。
+- [F1 kind 部署说明](deploy/kind/README.md)：部署资产、版本校验和、快速启动、访问与清理命令。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
-- [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
+- [技术规格](docs/SPEC.md)：A1–F1 契约、HTTP/gRPC 协议、调度规格与 Kubernetes 验收要求。
 - [开发路线](docs/ROADMAP.md)：春招版三个 Sprint 与历史验收记录。
 - [协作约定](AGENTS.md)：本地 Git 自动化提交、Go 中文注释规范、审查分级与完成标准。
 - [Gemini 入口](GEMINI.md)：主开发流程与交审格式。

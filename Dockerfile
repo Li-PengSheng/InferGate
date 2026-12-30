@@ -2,7 +2,7 @@
 
 # 多阶段构建：默认构建 CGO_ENABLED=0 的 Mock/CPU 通用二进制，无需宿主 NVIDIA 驱动。
 # 若后续需要容器内 NVML 支持，可在 linux && cgo 环境显式开启 CGO_ENABLED=1 构建。
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.27.5-bookworm AS builder
 
 ENV GOTOOLCHAIN=auto
 WORKDIR /src
