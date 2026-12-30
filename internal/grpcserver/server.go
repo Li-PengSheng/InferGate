@@ -16,6 +16,7 @@ import (
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
+	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
@@ -63,6 +64,13 @@ func WithForceStopContext(ctx context.Context) Option {
 	}
 }
 
+// WithMetrics 注入 Worker 独立 Prometheus 指标收集器（可选，nil 时静默跳过）。
+func WithMetrics(m *observability.WorkerMetrics) Option {
+	return func(s *InferenceServer) {
+		s.metrics = m
+	}
+}
+
 // InferenceServer 实现 inference.v1.InferenceServiceServer 的 Unary、Streaming 与状态查询能力。
 // 嵌入 UnimplementedInferenceServiceServer 保持协议前向兼容。
 type InferenceServer struct {
@@ -73,6 +81,7 @@ type InferenceServer struct {
 	executor     worker.UnaryExecutor
 	now          func() time.Time
 	forceStopCtx context.Context
+	metrics      *observability.WorkerMetrics
 }
 
 // NewInferenceServer 装配 InferenceServer；workerID、admission、executor 均不可为空。
@@ -117,6 +126,7 @@ func (s *InferenceServer) Generate(ctx context.Context, req *inferencev1.Generat
 	}
 
 	if err := validateGenerateRequest(req); err != nil {
+		s.metrics.ObserveRejection("unary", "invalid_argument")
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
@@ -125,6 +135,7 @@ func (s *InferenceServer) Generate(ctx context.Context, req *inferencev1.Generat
 	if validator, ok := s.executor.(worker.RequestValidator); ok {
 		if err := validator.Validate(req); err != nil {
 			if errors.Is(err, worker.ErrInvalidRequest) {
+				s.metrics.ObserveRejection("unary", "invalid_argument")
 				return nil, status.Error(codes.InvalidArgument, "invalid generate request")
 			}
 			return nil, status.Error(codes.Internal, "request validation failed")
@@ -133,6 +144,7 @@ func (s *InferenceServer) Generate(ctx context.Context, req *inferencev1.Generat
 
 	release, err := s.admission.Acquire()
 	if err != nil {
+		s.metrics.ObserveRejection("unary", admissionRejectionReason(err))
 		return nil, mapAdmissionError(err)
 	}
 	// 唯一释放路径：仅在 Generate 函数返回（即执行器已经真实返回）时释放名额。
@@ -155,13 +167,18 @@ func (s *InferenceServer) Generate(ctx context.Context, req *inferencev1.Generat
 		defer stopAfter()
 	}
 
+	execStart := time.Now()
 	resp, err := s.executor.Generate(execCtx, req)
+	execDur := time.Since(execStart)
 	if err != nil {
+		s.metrics.ObserveExecution("unary", executionOutcome(ctx, err), execDur)
 		return nil, s.mapExecutorError(ctx, err)
 	}
 	if resp == nil {
+		s.metrics.ObserveExecution("unary", "error", execDur)
 		return nil, status.Error(codes.Internal, "inference executor returned empty response")
 	}
+	s.metrics.ObserveExecution("unary", "ok", execDur)
 	return resp, nil
 }
 
@@ -187,11 +204,13 @@ func (s *InferenceServer) GenerateStream(req *inferencev1.GenerateRequest, strea
 	// 必要参数与执行器前置校验必须发生在 Acquire 之前：
 	// 防止非法请求在满载时误报 CAPACITY_FULL，也避免非法输入短暂占用执行名额。
 	if err := validateGenerateRequest(req); err != nil {
+		s.metrics.ObserveRejection("stream", "invalid_argument")
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	if validator, ok := s.executor.(worker.RequestValidator); ok {
 		if err := validator.Validate(req); err != nil {
 			if errors.Is(err, worker.ErrInvalidRequest) {
+				s.metrics.ObserveRejection("stream", "invalid_argument")
 				return status.Error(codes.InvalidArgument, "invalid generate request")
 			}
 			return status.Error(codes.Internal, "request validation failed")
@@ -200,6 +219,7 @@ func (s *InferenceServer) GenerateStream(req *inferencev1.GenerateRequest, strea
 
 	release, err := s.admission.Acquire()
 	if err != nil {
+		s.metrics.ObserveRejection("stream", admissionRejectionReason(err))
 		return mapAdmissionError(err)
 	}
 	// 唯一释放路径：仅在 GenerateStream 返回（即 streamExec.GenerateStream 已真正退出）时归还名额，
@@ -253,16 +273,21 @@ func (s *InferenceServer) GenerateStream(req *inferencev1.GenerateRequest, strea
 		return nil
 	}
 
+	execStart := time.Now()
 	if err := streamExec.GenerateStream(execCtx, req, emit); err != nil {
+		s.metrics.ObserveExecution("stream", executionOutcome(ctx, err), time.Since(execStart))
 		return s.mapStreamError(ctx, sendErr, err)
 	}
 	// 防御执行器吞掉 emit 返回的校验/取消/Send 错误而返回 nil，避免向 Gateway 发出正常 EOF 掩盖故障。
 	if emitErr != nil {
+		s.metrics.ObserveExecution("stream", executionOutcome(ctx, emitErr), time.Since(execStart))
 		return s.mapStreamError(ctx, sendErr, emitErr)
 	}
 	if !finalSent {
+		s.metrics.ObserveExecution("stream", "error", time.Since(execStart))
 		return status.Error(codes.Internal, "stream executor completed without final chunk")
 	}
+	s.metrics.ObserveExecution("stream", "ok", time.Since(execStart))
 	return nil
 }
 
@@ -458,4 +483,29 @@ func mapContextError(err error) error {
 		return status.Error(codes.DeadlineExceeded, "request deadline exceeded")
 	}
 	return status.Error(codes.Canceled, "request canceled")
+}
+
+func admissionRejectionReason(err error) string {
+	switch {
+	case errors.Is(err, worker.ErrDraining):
+		return "draining"
+	case errors.Is(err, worker.ErrGPUGuard):
+		return "gpu_guard"
+	case errors.Is(err, worker.ErrGPUStale):
+		return "gpu_stale"
+	case errors.Is(err, worker.ErrCapacityFull):
+		return "capacity_full"
+	default:
+		return "unknown"
+	}
+}
+
+func executionOutcome(ctx context.Context, err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return "cancelled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "expired"
+	}
+	return "error"
 }
