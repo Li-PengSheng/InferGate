@@ -2,13 +2,13 @@
 //
 // 当前阶段职责边界：
 //   - 从环境变量加载并校验 Gateway 启动配置（监听地址、入口 Handler 上限、静态 Bearer 密钥、
-//     静态单/多 Worker 实例列表、静态模型别名映射、max_tokens 边界、请求总超时与 SSE 安全上限）。
+//     静态初始 Worker 实例列表、静态模型别名映射、max_tokens 边界、请求总超时与 SSE 安全上限）。
 //   - 使用 gin.New() 挂载 GET /healthz（存活检查）与 POST /v1/chat/completions（非流式 Unary 与流式 SSE），
 //     复用 internal/httpserver.Serve 管理 HTTP 监听与优雅停机，不伪造 /readyz 就绪状态。
-//   - 为每个静态 Worker 实例创建并复用唯一 grpc.ClientConn（同一连接承载 Generate、GenerateStream、
-//     Health.Check 与 GetStatus），启动每实例独立的健康探测循环（连续两次正常后开放接流，5 秒过期停派），
-//     由 runWithDeps 唯一持有全部连接与探测器的生命周期：启动中途失败立即释放已建连接，
-//     正常停机按“停派 -> 取消探测 -> 排空在途请求 -> 关闭全部 ClientConn”顺序收口。
+//   - 由 internal/workerregistry 为每个已注册 Worker 实例创建并复用唯一 grpc.ClientConn（同一连接承载
+//     Generate、GenerateStream、Health.Check 与 GetStatus），运行连续两次健康确认与 5 秒过期停派；
+//     runWithDeps 统一持有 Registry 生命周期：启动中途失败立即释放本批已建连接，正常停机按
+//     “停派 -> 停探测 -> 排空在途请求 -> 等待最后 Lease 并关闭 ClientConn”顺序收口，并为后续动态实例协调保留单一入口。
 package main
 
 import (
@@ -30,37 +30,18 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"github.com/Li-PengSheng/InferGate/internal/workerclient"
+	"github.com/Li-PengSheng/InferGate/internal/workerregistry"
 )
 
 const serviceName = "gateway"
 
-// readonlyWorkerClient 仅供 serveGateway 借用，包含 Unary 与 Streaming 调用能力但不暴露 Close。
-type readonlyWorkerClient interface {
-	gateway.UnaryWorkerClient
-	gateway.StreamWorkerClient
-}
-
-// closableWorkerClient 仅在连接所有者（runWithDeps）内部使用，统一管理共享 ClientConn 的推理、健康探测与唯一关闭。
-type closableWorkerClient interface {
-	readonlyWorkerClient
-	workerclient.ProbeTarget
-	io.Closer
-}
+// closableWorkerClient 保留既有装配测试使用的接口别名；连接与健康探测生命周期由 workerregistry 唯一持有。
+type closableWorkerClient = workerregistry.Client
 
 // closableRemoteClient 统一管理远程 OpenAI 兼容 HTTP 客户端的创建与排空后空闲连接清理。
 type closableRemoteClient interface {
 	gateway.RemotePoolClient
 	io.Closer
-}
-
-// workerClientAdapter 在装配层桥接 workerclient.Client 与 gateway.StreamWorkerClient，
-// 保持 internal/workerclient 与 internal/gateway 互不依赖。
-type workerClientAdapter struct {
-	*workerclient.Client
-}
-
-func (a workerClientAdapter) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error) {
-	return a.Client.GenerateStream(ctx, req)
 }
 
 // remoteClientAdapter 在装配层桥接 backend.OpenAICompatClient 与 gateway.RemotePoolClient，
@@ -73,33 +54,7 @@ func (a remoteClientAdapter) GenerateStream(ctx context.Context, req *inferencev
 	return a.OpenAICompatClient.GenerateStream(ctx, req, includeUsage)
 }
 
-// staticWorkerResolver 按调度器颁发的 Lease.InstanceID 精确解析对应静态 Worker 的复用客户端，
-// 绝不静默回退到默认或首个 Worker。
-type staticWorkerResolver struct {
-	clients map[string]readonlyWorkerClient
-}
-
-func (r staticWorkerResolver) Resolve(instanceID string) (gateway.UnaryWorkerClient, gateway.StreamWorkerClient, bool) {
-	c, ok := r.clients[instanceID]
-	if !ok || c == nil {
-		return nil, nil, false
-	}
-	return c, c, true
-}
-
-// proberHealthReporter 在装配层桥接 workerclient.Prober 与 gateway.InstanceHealthReporter。
-type proberHealthReporter struct {
-	prober *workerclient.Prober
-}
-
-func (r proberHealthReporter) ReportFailure(instanceID string, reason scheduler.UnavailableReason) {
-	if r.prober == nil {
-		return
-	}
-	r.prober.ReportFailure(instanceID, workerclient.HealthReason(reason))
-}
-
-type workerClientFactory func(target string) (closableWorkerClient, error)
+type workerClientFactory = workerregistry.ClientFactory
 type listenerFactory func(network, address string) (net.Listener, error)
 
 // main 通过 runMain 返回退出码后再调用 os.Exit，
@@ -132,13 +87,7 @@ func run(ctx context.Context, logger *slog.Logger, shutdownTimeout time.Duration
 	return runWithDeps(
 		ctx,
 		cfg,
-		func(target string) (closableWorkerClient, error) {
-			c, err := workerclient.New(target)
-			if err != nil {
-				return nil, err
-			}
-			return workerClientAdapter{Client: c}, nil
-		},
+		workerregistry.NewWorkerClient,
 		net.Listen,
 		logger,
 		shutdownTimeout,
@@ -158,15 +107,14 @@ func effectiveWorkers(cfg config.GatewayConfig) []config.WorkerInstanceConfig {
 	}
 }
 
-// runWithDeps 是全部共享 Worker ClientConn、健康探测器与调度器的唯一生命周期所有者。
+// runWithDeps 是共享 Worker 连接、健康探测与调度器的唯一生命周期所有者。
 //
 // 所有权与关闭顺序保证（defer LIFO）：
-//  1. 按静态列表创建每实例唯一的 ClientConn；任一失败立即关闭此前已建连接；
-//  2. 创建调度器（静态实例初始为 Unavailable，待连续两次健康探测成功后开放）与每实例独立 Prober；
-//  3. 收到停机信号时立即关闭调度器新准入（唤醒未派发队列）并取消健康探测；
+//  1. 创建调度器（本地池初始零实例）与 workerregistry；Registry 统一创建每实例唯一 ClientConn 与探测循环；
+//  2. 通过 Registry.Reconcile 同步静态期望集合；任一客户端创建失败时 Registry 关闭本批已建连接且不注册新实例；
+//  3. 收到停机信号时立即关闭调度器新准入（唤醒未派发队列），并让 Registry 停止协调和健康探测；
 //  4. httpserver.Serve 停止监听并排空在途 HTTP/RPC 请求；
-//  5. httpserver.Serve 返回后依次执行：prober.Stop()（等待探测协程全退出）-> sched.Close()
-//     -> remoteClient.Close() -> 关闭全部 Worker ClientConn，绝不提前撕毁在途 RPC 连接。
+//  5. 排空后 Registry 等待最后一个 Lease 释放并关闭全部 Worker ClientConn，随后回收调度器与远程客户端。
 func runWithDeps(
 	ctx context.Context,
 	cfg config.GatewayConfig,
@@ -196,68 +144,16 @@ func runWithDeps(
 
 	workers := effectiveWorkers(cfg)
 
-	// 阶段 2：为每个静态 Worker 实例创建长期复用的 gRPC Client（延迟建连，不要求 Worker 已在线）。
-	clients := make(map[string]closableWorkerClient, len(workers))
-	readonlyClients := make(map[string]readonlyWorkerClient, len(workers))
-	probeTargets := make(map[string]workerclient.ProbeTarget, len(workers))
-	closeAllClients := func() {
-		for id, c := range clients {
-			if closeErr := c.Close(); closeErr != nil {
-				logger.Warn("close worker client conn failed", "instance_id", id, "err", closeErr)
-			}
-		}
-	}
-
-	for _, w := range workers {
-		c, err := newClient(w.Addr)
-		if err != nil {
-			closeAllClients()
-			return fmt.Errorf("init worker client %s: %w", w.ID, err)
-		}
-		clients[w.ID] = c
-		readonlyClients[w.ID] = c
-		probeTargets[w.ID] = c
-	}
-	defer closeAllClients()
-
-	// 阶段 2b：若配置了可选远程兼容池，创建复用的远程 HTTP 客户端并登记排空后唯一清理入口。
-	var remoteClient closableRemoteClient
-	if cfg.Remote != nil {
-		rc, err := backend.NewOpenAICompatClient(cfg.Remote.BaseURL, cfg.Remote.APIKey)
-		if err != nil {
-			return fmt.Errorf("init remote pool client: %w", err)
-		}
-		remoteClient = remoteClientAdapter{OpenAICompatClient: rc}
-		defer func() {
-			if closeErr := remoteClient.Close(); closeErr != nil {
-				logger.Warn("close remote pool client failed", "err", closeErr)
-			}
-		}()
-	}
-
-	// 阶段 2c：创建 Gateway 模型池单层有界 FIFO 调度器并登记停机清理。
-	// 所有静态本地 Worker 初始标记为 Unavailable=true，必须通过连续两次健康探测（Health SERVING + 有效 GetStatus）后才允许接流。
-	schedInstances := make([]scheduler.InstanceConfig, 0, len(workers))
-	localInstanceIDs := make([]string, 0, len(workers))
-	for _, w := range workers {
-		schedInstances = append(schedInstances, scheduler.InstanceConfig{
-			ID:                w.ID,
-			Capacity:          w.Capacity,
-			Unavailable:       true,
-			UnavailableReason: scheduler.UnavailableReasonUnavailable,
-		})
-		localInstanceIDs = append(localInstanceIDs, w.ID)
-	}
+	// 阶段 2：创建 Gateway 模型池单层有界 FIFO 调度器。本地池接受动态实例且初始零实例；
+	// 静态配置也通过 Registry 的幂等期望集合注册，静态与动态共用同一条连接/探测路径。
 	schedCfg := scheduler.Config{
-		Instances: schedInstances,
 		Pools: []scheduler.PoolConfig{
 			{
-				Name:          cfg.ModelAlias,
-				Capacity:      cfg.LocalMaxConcurrency,
-				QueueCapacity: cfg.LocalQueueCapacity,
-				MaxQueueWait:  cfg.LocalMaxQueueWait,
-				Direct:        false,
-				InstanceIDs:   localInstanceIDs,
+				Name:             cfg.ModelAlias,
+				Capacity:         cfg.LocalMaxConcurrency,
+				QueueCapacity:    cfg.LocalQueueCapacity,
+				MaxQueueWait:     cfg.LocalMaxQueueWait,
+				DynamicInstances: true,
 			},
 		},
 	}
@@ -280,28 +176,50 @@ func runWithDeps(
 		}
 	}()
 
-	// 阶段 2d：创建每实例独立的健康探测器（携带单调版本号与样本有效截止时间单向同步至调度器，并在推理故障时支持同步隔离）。
-	prober := workerclient.NewProber(
-		probeTargets,
-		func(instanceID string, update workerclient.HealthUpdate) {
-			sched.UpdateInstanceHealth(instanceID, scheduler.InstanceHealthUpdate{
-				Version:          update.Version,
-				Available:        update.Available,
-				Reason:           scheduler.UnavailableReason(update.Reason),
-				StatusValidUntil: update.StatusValidUntil,
-				GPUValidUntil:    update.GPUValidUntil,
-			})
-		},
-		proberOpts...,
-	)
-	defer prober.Stop()
+	// 阶段 2b：创建动态实例协调器，它是全部 Worker ClientConn、健康探测与解析映射的唯一所有者。
+	registry, err := workerregistry.New(workerregistry.Config{
+		Scheduler:     sched,
+		NewClient:     newClient,
+		ProberOptions: proberOpts,
+	})
+	if err != nil {
+		return fmt.Errorf("init worker registry: %w", err)
+	}
+	defer func() {
+		if closeErr := registry.Close(); closeErr != nil {
+			logger.Warn("close worker registry failed", "err", closeErr)
+		}
+	}()
+
+	// 阶段 2c：同步启动时的静态 Worker 期望集合；后续动态发现复用同一 Reconcile 入口。
+	desired := make([]workerregistry.Instance, 0, len(workers))
+	for _, w := range workers {
+		desired = append(desired, workerregistry.Instance{ID: w.ID, Addr: w.Addr, Capacity: w.Capacity})
+	}
+	if err := registry.Reconcile(desired); err != nil {
+		return fmt.Errorf("init worker registry desired instances: %w", err)
+	}
+
+	// 阶段 2d：若配置了可选远程兼容池，创建复用的远程 HTTP 客户端并登记排空后唯一清理入口。
+	var remoteClient closableRemoteClient
+	if cfg.Remote != nil {
+		rc, err := backend.NewOpenAICompatClient(cfg.Remote.BaseURL, cfg.Remote.APIKey)
+		if err != nil {
+			return fmt.Errorf("init remote pool client: %w", err)
+		}
+		remoteClient = remoteClientAdapter{OpenAICompatClient: rc}
+		defer func() {
+			if closeErr := remoteClient.Close(); closeErr != nil {
+				logger.Warn("close remote pool client failed", "err", closeErr)
+			}
+		}()
+	}
 
 	// 阶段 2e：创建 Gateway 独立 Prometheus Registry（queue_depth / inflight 直读 sched 快照）。
 	gwMetrics, err := observability.NewGatewayMetrics(sched)
 	if err != nil {
 		return fmt.Errorf("init gateway metrics: %w", err)
 	}
-
 	// 阶段 3：同步绑定公开 HTTP 与内部管理 HTTP（仅暴露 /metrics 与 /healthz）端口。
 	// 若任一端口绑定失败，必须立即关闭另一已绑定 Listener 并触发上方 defer 清理全部连接资源。
 	ln, err := listen("tcp", cfg.HTTPAddr)
@@ -330,22 +248,23 @@ func runWithDeps(
 		}
 	}
 
-	// 收到停机信号时立即停止调度器新准入（唤醒未派发等待者返回 503）并停止健康探测，
-	// 已派发在途请求仍持有 Lease 并在 httpserver.Serve 排空窗口内完成退出。
+	// 先启动探测循环，再登记停机回调；即使 ctx 已取消，AfterFunc 也会立即执行。
+	if err := registry.Start(ctx); err != nil {
+		return fmt.Errorf("start worker registry: %w", err)
+	}
+	// 收到停机信号时立即停止调度器新准入（唤醒未派发等待者返回 503），并停止协调与健康探测；
+	// 已派发在途请求仍持有 Lease，待 httpserver.Serve 排空后由 registry.Close 回收连接。
 	stopOnShutdown := context.AfterFunc(ctx, func() {
 		_ = sched.Close()
-		prober.Stop()
+		registry.Stop()
 	})
 	defer stopOnShutdown()
 
-	prober.Start(ctx)
-
-	// 阶段 4：运行公开 HTTP 与内部管理 HTTP 服务并等待排空退出；返回后由 defer 按序收尾探测、调度器、远程连接与全部 Worker ClientConn。
+	// 阶段 4：运行公开 HTTP 与内部管理 HTTP 服务并等待排空退出；返回后由 defer 按序收尾协调器、调度器与远程连接。
 	return serveGateway(
 		ctx,
 		cfg,
-		staticWorkerResolver{clients: readonlyClients},
-		proberHealthReporter{prober: prober},
+		registry,
 		remoteClient,
 		sched,
 		gwMetrics,
@@ -357,13 +276,12 @@ func runWithDeps(
 	)
 }
 
-// serveGateway 借用只读的本地/远程后端客户端与调度器装配 Gin Router 并运行 HTTP 生命周期。
-// 本函数不持有也不关闭后端客户端、探测器或调度器，确保资源释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
+// serveGateway 借用只读的 Registry、远程客户端与调度器装配 Gin Router 并运行 HTTP 生命周期。
+// 本函数不持有也不关闭 Registry、远程客户端或调度器，确保资源释放严格发生在 httpserver.Serve 退出之后且仅由所有者执行一次。
 func serveGateway(
 	ctx context.Context,
 	cfg config.GatewayConfig,
-	workerResolver gateway.WorkerClientResolver,
-	healthReporter gateway.InstanceHealthReporter,
+	workerRegistry *workerregistry.Registry,
 	remoteClient gateway.RemotePoolClient,
 	sched *scheduler.Scheduler,
 	gwMetrics *observability.GatewayMetrics,
@@ -398,8 +316,8 @@ func serveGateway(
 		StreamWriteTimeout: cfg.StreamWriteTimeout,
 		MaxSSEEventBytes:   cfg.MaxSSEEventBytes,
 		Limiter:            limiter,
-		WorkerResolver:     workerResolver,
-		HealthReporter:     healthReporter,
+		WorkerResolver:     workerRegistry,
+		HealthReporter:     workerRegistry,
 		Scheduler:          sched,
 		Metrics:            gwMetrics,
 		Logger:             logger,

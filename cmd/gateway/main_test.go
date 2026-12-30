@@ -16,7 +16,9 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"github.com/Li-PengSheng/InferGate/internal/workerclient"
+	"github.com/Li-PengSheng/InferGate/internal/workerregistry"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
@@ -656,12 +658,31 @@ func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testin
 		}
 	})
 
-	t.Run("staticWorkerResolver 未知 ID 不回退默认 Worker", func(t *testing.T) {
+	t.Run("workerregistry resolver 未知 ID 不回退默认 Worker", func(t *testing.T) {
 		clientA := &orderTrackingWorkerClient{}
-		resolver := staticWorkerResolver{
-			clients: map[string]readonlyWorkerClient{
-				"worker-a": clientA,
-			},
+		sched, err := scheduler.New(scheduler.Config{
+			Pools: []scheduler.PoolConfig{{
+				Name:             "mock-chat",
+				Capacity:         1,
+				QueueCapacity:    0,
+				MaxQueueWait:     time.Second,
+				DynamicInstances: true,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("scheduler.New() error = %v", err)
+		}
+		t.Cleanup(func() { _ = sched.Close() })
+		resolver, err := workerregistry.New(workerregistry.Config{
+			Scheduler: sched,
+			NewClient: func(string) (workerregistry.Client, error) { return clientA, nil },
+		})
+		if err != nil {
+			t.Fatalf("workerregistry.New() error = %v", err)
+		}
+		t.Cleanup(func() { _ = resolver.Close() })
+		if err := resolver.Reconcile([]workerregistry.Instance{{ID: "worker-a", Addr: "127.0.0.1:50051", Capacity: 1}}); err != nil {
+			t.Fatalf("Reconcile error = %v", err)
 		}
 		if u, s, ok := resolver.Resolve("worker-a"); !ok || u != clientA || s != clientA {
 			t.Fatalf("Resolve(worker-a) = (%v, %v, %v), want clientA", u, s, ok)
