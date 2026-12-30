@@ -61,13 +61,32 @@ func runMain() int {
 	return 0
 }
 
-// run 装配 Worker 的配置、准入控制、Mock 执行器、双端口监听与双服务生命周期。
+// run 装配 Worker 的配置、准入控制、执行器、可选 GPU 采样器、双端口监听与双服务生命周期。
 // 任一监听失败时立即关闭另一已成功绑定的 Listener，防止端口泄漏。
 func run(ctx context.Context, logger *slog.Logger) error {
 	// 阶段 1：加载并校验配置（仅报出错字段，不打印完整配置）。
 	cfg, err := config.LoadWorker()
 	if err != nil {
 		return fmt.Errorf("load worker config: %w", err)
+	}
+
+	return runWithConfig(ctx, cfg, gpuguard.NewReader, defaultForceReclaimTimeout, logger)
+}
+
+type gpuReaderConstructor func(mode, uuid string, logger *slog.Logger) (gpuguard.Reader, error)
+
+func runWithConfig(
+	ctx context.Context,
+	cfg config.WorkerConfig,
+	newGPUReader gpuReaderConstructor,
+	forceReclaimTimeout time.Duration,
+	logger *slog.Logger,
+) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if forceReclaimTimeout <= 0 {
+		forceReclaimTimeout = defaultForceReclaimTimeout
 	}
 
 	var (
@@ -77,7 +96,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	)
 	if cfg.GPUGuardEnabled {
 		guard := gpuguard.NewGuard()
-		reader, err := gpuguard.NewReader(cfg.GPUReader, cfg.GPUUUID, logger)
+		reader, err := newGPUReader(cfg.GPUReader, cfg.GPUUUID, logger)
 		if err != nil {
 			return fmt.Errorf("init worker gpu reader: %w", err)
 		}
@@ -103,7 +122,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("init worker admission: %w", err)
 	}
 	if gpuSampler != nil {
-		// 兜底保证后端初始化或端口绑定提前失败时释放底层 Reader（如 NVML 句柄）。
+		// 仅在采样器尚未 Start 的启动失败路径中同步释放 Reader；
+		// 一旦 Start，Reader 由采样协程独占关闭，此处绝不在 Wait 超时后再次同步阻塞。
 		defer func() {
 			if closeErr := gpuSampler.Close(); closeErr != nil {
 				logger.Warn("close worker gpu sampler failed", "err", closeErr)
@@ -184,13 +204,24 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 
 	// 阶段 4：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
-	serveErr := serveDual(ctx, adminLn, grpcLn, cfg, adm, exec, logger)
+	serveErr := serveDualWithConfig(
+		ctx,
+		adminLn,
+		grpcLn,
+		httpserver.NewHealthMux(serviceName),
+		cfg,
+		adm,
+		exec,
+		logger,
+		forceReclaimTimeout,
+	)
 
-	// 阶段 5：双服务退出后再取消并有界等待后台采样协程结束，随后由上方 defer 关闭底层 Reader。
+	// 阶段 5：双服务退出后取消采样协程并在有界预算内等待其退出及完成 Reader 关闭；
+	// 若超时则直接返回错误退出，不再同步调用 Reader.Close()，保证停机总时长严格有界。
 	var samplerStopErr error
 	if gpuSampler != nil {
 		cancelSampler()
-		waitCtx, cancelWait := context.WithTimeout(context.Background(), defaultForceReclaimTimeout)
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), forceReclaimTimeout)
 		defer cancelWait()
 		if err := gpuSampler.Wait(waitCtx); err != nil {
 			logger.Warn("worker gpu sampler did not exit within shutdown budget", "err", err)

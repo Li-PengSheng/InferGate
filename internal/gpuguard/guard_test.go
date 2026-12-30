@@ -394,3 +394,182 @@ func TestGuardConcurrentRecordAndSnapshotRace(t *testing.T) {
 	close(start)
 	wg.Wait()
 }
+
+// lockedBlockingReader 模拟 nvmlReader 的锁行为：ReadMemory 与 Close 竞争同一把互斥锁 mu，
+// 并在受控阻塞通道上暂停，用于复现“Wait 超时后同步 Close 再次无限阻塞”的停机缺陷。
+type lockedBlockingReader struct {
+	mu           sync.Mutex
+	readEntered  chan struct{}
+	readRelease  chan struct{}
+	closeEntered chan struct{}
+	closeRelease chan struct{}
+	closed       atomic.Int32
+	enterOnce    sync.Once
+	closeEntOnce sync.Once
+}
+
+func (r *lockedBlockingReader) ReadMemory(_ context.Context) (Sample, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.readEntered != nil {
+		r.enterOnce.Do(func() { close(r.readEntered) })
+	}
+	if r.readRelease != nil {
+		<-r.readRelease
+	}
+	return Sample{UsedBytes: 500, TotalBytes: 1000}, nil
+}
+
+func (r *lockedBlockingReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closeEntered != nil {
+		r.closeEntOnce.Do(func() { close(r.closeEntered) })
+	}
+	if r.closeRelease != nil {
+		<-r.closeRelease
+	}
+	r.closed.Add(1)
+	return nil
+}
+
+func TestSamplerBoundedShutdownWhenReadMemoryOrCloseBlocks(t *testing.T) {
+	t.Run("ReadMemory 持锁忽略 ctx 阻塞时 Wait 超时且后续 Close 不得再次阻塞", func(t *testing.T) {
+		g := NewGuard()
+		reader := &lockedBlockingReader{
+			readEntered: make(chan struct{}),
+			readRelease: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		unblockRead := func() { releaseOnce.Do(func() { close(reader.readRelease) }) }
+		t.Cleanup(unblockRead)
+
+		sampler, err := NewSampler(g, reader, WithSampleInterval(10*time.Millisecond))
+		if err != nil {
+			t.Fatalf("NewSampler: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		sampler.Start(ctx)
+
+		select {
+		case <-reader.readEntered:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("reader.ReadMemory did not start")
+		}
+
+		cancel()
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelWait()
+		if err := sampler.Wait(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Wait() = %v, want context.DeadlineExceeded", err)
+		}
+
+		// 关键断言（P1-01）：Wait 超时后调用 Close 必须立即有界返回，绝不能因争抢 r.mu 再次无限阻塞。
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- sampler.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close() after Wait timeout error: %v", err)
+			}
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("sampler.Close() blocked after Wait timeout while ReadMemory held lock")
+		}
+
+		// 测试主动放行阻塞的 ReadMemory，确认采样协程最终正常退出并恰好关闭 Reader 一次。
+		unblockRead()
+		reclaimCtx, cancelReclaim := context.WithTimeout(context.Background(), time.Second)
+		defer cancelReclaim()
+		if err := sampler.Wait(reclaimCtx); err != nil {
+			t.Fatalf("Wait() after unblocking ReadMemory: %v", err)
+		}
+		if got := reader.closed.Load(); got != 1 {
+			t.Fatalf("reader.Close() call count = %d, want 1", got)
+		}
+	})
+
+	t.Run("Reader.Close 自身阻塞时 Wait 有界返回且后续 Close 不阻塞", func(t *testing.T) {
+		g := NewGuard()
+		reader := &lockedBlockingReader{
+			readEntered:  make(chan struct{}),
+			closeEntered: make(chan struct{}),
+			closeRelease: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		unblockClose := func() { releaseOnce.Do(func() { close(reader.closeRelease) }) }
+		t.Cleanup(unblockClose)
+
+		sampler, err := NewSampler(g, reader, WithSampleInterval(time.Hour))
+		if err != nil {
+			t.Fatalf("NewSampler: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		sampler.Start(ctx)
+
+		select {
+		case <-reader.readEntered:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("initial ReadMemory did not run")
+		}
+
+		cancel()
+		select {
+		case <-reader.closeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("sampler goroutine did not enter reader.Close() on shutdown")
+		}
+
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelWait()
+		if err := sampler.Wait(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Wait() while Close blocked = %v, want context.DeadlineExceeded", err)
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- sampler.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("sampler.Close() returned error: %v", err)
+			}
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("sampler.Close() blocked while sampler goroutine was inside reader.Close()")
+		}
+
+		unblockClose()
+		reclaimCtx, cancelReclaim := context.WithTimeout(context.Background(), time.Second)
+		defer cancelReclaim()
+		if err := sampler.Wait(reclaimCtx); err != nil {
+			t.Fatalf("Wait() after unblocking Close: %v", err)
+		}
+		if got := reader.closed.Load(); got != 1 {
+			t.Fatalf("reader.Close() call count = %d, want 1", got)
+		}
+	})
+
+	t.Run("采样器未启动时调用 Close 正确释放 Reader", func(t *testing.T) {
+		g := NewGuard()
+		reader := &lockedBlockingReader{}
+		sampler, err := NewSampler(g, reader)
+		if err != nil {
+			t.Fatalf("NewSampler: %v", err)
+		}
+		if err := sampler.Close(); err != nil {
+			t.Fatalf("Close() before Start: %v", err)
+		}
+		if err := sampler.Close(); err != nil {
+			t.Fatalf("second Close() before Start: %v", err)
+		}
+		if got := reader.closed.Load(); got != 1 {
+			t.Fatalf("reader.Close() call count = %d, want 1", got)
+		}
+	})
+}

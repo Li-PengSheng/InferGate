@@ -12,8 +12,8 @@ import (
 // Reader 抽象单块已绑定 GPU UUID 的显存采样后端（Fake、NVML 或 nvidia-smi）。
 //
 // 契约约束：
-//   - ReadMemory 不在任何锁内调用；实现应尽量响应 ctx 取消/超时（nvidia-smi 由 exec.CommandContext
-//     强杀子进程；NVML C 调用为同步阻塞，依赖健康驱动快速返回，停机时由外层施加有界等待）。
+//   - ReadMemory 不在任何 Guard/Admission 锁内调用；实现应尽量响应 ctx 取消/超时（nvidia-smi 由
+//     exec.CommandContext + 进程组强杀；NVML C 调用为同步阻塞，依赖采样协程独占关闭与外层有界 Wait）。
 //   - Close 负责释放底层句柄（如 nvmlShutdown / dlclose），应幂等安全。
 type Reader interface {
 	ReadMemory(ctx context.Context) (Sample, error)
@@ -43,19 +43,23 @@ func WithSamplerLogger(logger *slog.Logger) SamplerOption {
 
 // Sampler 维护唯一一个后台采样 goroutine，按周期读取显存并写入 Guard。
 //
-// Goroutine 与资源生命周期：
-//   - Start(ctx) 至多启动 1 个采样 goroutine（sync.Once 保护），禁止每次采样派生新协程；
-//   - 采样循环在启动时立即尝试获取首个样本，随后每 interval 采样一次，所有 Reader I/O
-//     均在 Guard 锁外执行，仅在写入样本时短时持有 Guard.mu；
-//   - 当 Start 传入的 ctx 被取消时，采样循环退出并关闭 doneCh；
-//   - 调用方在 Worker 停机时通过 cancel() + Wait(stopCtx) 等待采样协程退出，再调用 Close() 释放 Reader。
+// Reader 生命周期与停机边界（单所有者模型）：
+//   - 未调用 Start 时：由调用方通过 Close() 释放 Reader（覆盖端口绑定失败等启动错误路径）。
+//   - 一旦 Start(ctx) 成功：Reader 生命周期完全移交给唯一采样协程独占；
+//     采样循环退出后，由该协程串行调用 reader.Close()，关闭完成后才关闭 doneCh。
+//     因此绝不会在 NVML ReadMemory 仍执行时并发 dlclose，也不派生额外协程。
+//   - 停机时调用方仅取消 ctx 并在有限预算内 Wait(waitCtx)；若 ReadMemory 或 reader.Close()
+//     因底层驱动卡死导致 Wait 超时，调用方应直接返回错误退出进程，此后调用 Close() 也不会再次同步阻塞。
 type Sampler struct {
 	guard    *Guard
 	reader   Reader
 	interval time.Duration
 	logger   *slog.Logger
 
-	startOnce sync.Once
+	mu      sync.Mutex
+	started bool
+	closed  bool
+
 	doneCh    chan struct{}
 	closeOnce sync.Once
 	closeErr  error
@@ -85,17 +89,30 @@ func NewSampler(guard *Guard, reader Reader, opts ...SamplerOption) (*Sampler, e
 	return s, nil
 }
 
-// Start 启动唯一后台采样 goroutine。ctx 取消时退出并关闭 doneCh。
+// Start 启动唯一后台采样 goroutine，并将 Reader 的关闭所有权移交给该协程。
+// 若采样器已启动或已在未启动状态下关闭，则直接返回。
 func (s *Sampler) Start(ctx context.Context) {
-	s.startOnce.Do(func() {
-		// 唯一采样 goroutine：由调用方取消 ctx 驱动退出，退出后关闭 s.doneCh，
-		// 调用方通过 s.Wait(stopCtx) 有界等待其结束。
-		go s.run(ctx)
-	})
+	s.mu.Lock()
+	if s.started || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
+
+	// 唯一采样 goroutine：由调用方取消 ctx 驱动退出，串行关闭 Reader 后关闭 s.doneCh。
+	go s.run(ctx)
 }
 
 func (s *Sampler) run(ctx context.Context) {
-	defer close(s.doneCh)
+	defer func() {
+		// 在采样协程内串行关闭 Reader，保证与 ReadMemory 永不并发，
+		// 且在 Reader 关闭完成后才关闭 doneCh，使 Wait() 返回即代表全部资源回收完成。
+		if err := s.closeReaderOnce(); err != nil {
+			s.logger.Warn("close gpu reader failed", "err", err)
+		}
+		close(s.doneCh)
+	}()
 
 	// 启动时尽快采集首个样本，避免冷启动白等 1 秒停留在 STALE。
 	s.sampleOnce(ctx)
@@ -131,7 +148,8 @@ func (s *Sampler) sampleOnce(ctx context.Context) {
 	}
 }
 
-// Wait 有界等待后台采样 goroutine 退出；若未曾调用 Start，请勿调用 Wait。
+// Wait 有界等待后台采样 goroutine 退出并完成 Reader 关闭。
+// 若 ReadMemory 或 Reader.Close 阻塞超出 ctx 预算，立即返回 ctx.Err()，绝不无限等待。
 func (s *Sampler) Wait(ctx context.Context) error {
 	select {
 	case <-s.doneCh:
@@ -141,8 +159,31 @@ func (s *Sampler) Wait(ctx context.Context) error {
 	}
 }
 
-// Close 幂等地关闭底层 Reader（应在采样协程已退出或强停兜底后调用）。
+// Close 仅在采样器尚未启动时同步关闭 Reader（覆盖启动失败路径）。
+// 一旦 Start 已调用，Reader 关闭由采样协程独占完成，此处绝不再同步调用 reader.Close()，
+// 避免在 Wait 超时后因底层驱动持锁阻塞而破坏 Worker 的有界停机。
 func (s *Sampler) Close() error {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		select {
+		case <-s.doneCh:
+			return s.closeErr
+		default:
+			return nil
+		}
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return s.closeErr
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	return s.closeReaderOnce()
+}
+
+func (s *Sampler) closeReaderOnce() error {
 	s.closeOnce.Do(func() {
 		s.closeErr = s.reader.Close()
 	})

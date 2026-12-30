@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
+	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
 	"google.golang.org/grpc"
@@ -1271,6 +1273,262 @@ func TestServeDualGracefulDrainAndForcedStop(t *testing.T) {
 
 		if got := adm.Snapshot().ActiveRequests; got != 0 {
 			t.Fatalf("final active = %d after forced stop, want 0", got)
+		}
+	})
+}
+
+type workerBlockingGPUReader struct {
+	mu           sync.Mutex
+	readEntered  chan struct{}
+	readRelease  chan struct{}
+	closeEntered chan struct{}
+	closeRelease chan struct{}
+	closedCh     chan struct{}
+	closed       atomic.Int32
+	readOnce     sync.Once
+	closeEntOnce sync.Once
+	closedOnce   sync.Once
+}
+
+func (r *workerBlockingGPUReader) ReadMemory(_ context.Context) (gpuguard.Sample, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.readEntered != nil {
+		r.readOnce.Do(func() { close(r.readEntered) })
+	}
+	if r.readRelease != nil {
+		<-r.readRelease
+	}
+	return gpuguard.Sample{UsedBytes: 400, TotalBytes: 1000}, nil
+}
+
+func (r *workerBlockingGPUReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closeEntered != nil {
+		r.closeEntOnce.Do(func() { close(r.closeEntered) })
+	}
+	if r.closeRelease != nil {
+		<-r.closeRelease
+	}
+	r.closed.Add(1)
+	if r.closedCh != nil {
+		r.closedOnce.Do(func() { close(r.closedCh) })
+	}
+	return nil
+}
+
+func reserveTwoLoopbackAddrs(t *testing.T) (string, string) {
+	t.Helper()
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port 1: %v", err)
+	}
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = ln1.Close()
+		t.Fatalf("reserve port 2: %v", err)
+	}
+	a1, a2 := ln1.Addr().String(), ln2.Addr().String()
+	_ = ln1.Close()
+	_ = ln2.Close()
+	return a1, a2
+}
+
+func testWorkerGPUConfig(adminAddr, grpcAddr string) config.WorkerConfig {
+	return config.WorkerConfig{
+		AdminAddr:       adminAddr,
+		GRPCAddr:        grpcAddr,
+		MaxConcurrency:  2,
+		MockDelay:       0,
+		WorkerID:        "worker-gpu-shutdown-test",
+		ShutdownTimeout: 100 * time.Millisecond,
+		Backend:         config.WorkerBackendOllama,
+		OllamaBaseURL:   "http://127.0.0.1:11434",
+		GPUGuardEnabled: true,
+		GPUUUID:         "GPU-shutdown-test-0001",
+		GPUReader:       config.WorkerGPUReaderAuto,
+	}
+}
+
+func TestWorkerRunWithGPUSamplerShutdownBoundaries(t *testing.T) {
+	t.Run("正常停机时采样器退出并恰好关闭 Reader 一次", func(t *testing.T) {
+		adminAddr, grpcAddr := reserveTwoLoopbackAddrs(t)
+		reader := &workerBlockingGPUReader{
+			readEntered: make(chan struct{}),
+			closedCh:    make(chan struct{}),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- runWithConfig(
+				ctx,
+				testWorkerGPUConfig(adminAddr, grpcAddr),
+				func(string, string, *slog.Logger) (gpuguard.Reader, error) { return reader, nil },
+				200*time.Millisecond,
+				discardLogger(),
+			)
+		}()
+
+		select {
+		case <-reader.readEntered:
+		case err := <-done:
+			t.Fatalf("runWithConfig exited prematurely: %v", err)
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("sampler did not perform initial read")
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runWithConfig normal shutdown error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWithConfig did not exit on cancel")
+		}
+		if got := reader.closed.Load(); got != 1 {
+			t.Fatalf("reader.Close() call count = %d, want 1", got)
+		}
+	})
+
+	t.Run("端口监听失败时未启动采样器仍正确关闭 Reader 一次", func(t *testing.T) {
+		occupied, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("bind occupied listener: %v", err)
+		}
+		t.Cleanup(func() { _ = occupied.Close() })
+		_, grpcAddr := reserveTwoLoopbackAddrs(t)
+
+		reader := &workerBlockingGPUReader{closedCh: make(chan struct{})}
+		err = runWithConfig(
+			context.Background(),
+			testWorkerGPUConfig(occupied.Addr().String(), grpcAddr),
+			func(string, string, *slog.Logger) (gpuguard.Reader, error) { return reader, nil },
+			200*time.Millisecond,
+			discardLogger(),
+		)
+		if err == nil {
+			t.Fatal("expected listen error, got nil")
+		}
+		if got := reader.closed.Load(); got != 1 {
+			t.Fatalf("reader.Close() call count on listen failure = %d, want 1", got)
+		}
+	})
+
+	t.Run("ReadMemory 持锁阻塞时 Worker 在有界预算内返回错误且放行后完成回收", func(t *testing.T) {
+		adminAddr, grpcAddr := reserveTwoLoopbackAddrs(t)
+		reader := &workerBlockingGPUReader{
+			readEntered: make(chan struct{}),
+			readRelease: make(chan struct{}),
+			closedCh:    make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		unblockRead := func() { releaseOnce.Do(func() { close(reader.readRelease) }) }
+		t.Cleanup(unblockRead)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- runWithConfig(
+				ctx,
+				testWorkerGPUConfig(adminAddr, grpcAddr),
+				func(string, string, *slog.Logger) (gpuguard.Reader, error) { return reader, nil },
+				80*time.Millisecond,
+				discardLogger(),
+			)
+		}()
+
+		select {
+		case <-reader.readEntered:
+		case err := <-done:
+			t.Fatalf("runWithConfig exited prematurely: %v", err)
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("sampler did not enter ReadMemory")
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("runWithConfig err = %v, want DeadlineExceeded", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Worker runWithConfig hung on defer Close after Wait timeout")
+		}
+
+		// 放行阻塞的 ReadMemory，验证后台采样协程最终正常关闭 Reader 恰好一次。
+		unblockRead()
+		select {
+		case <-reader.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("reader did not close after unblocking ReadMemory")
+		}
+		if got := reader.closed.Load(); got != 1 {
+			t.Fatalf("reader.Close() call count = %d, want 1", got)
+		}
+	})
+
+	t.Run("Reader.Close 自身阻塞时 Worker 仍按有界预算返回错误且放行后完成回收", func(t *testing.T) {
+		adminAddr, grpcAddr := reserveTwoLoopbackAddrs(t)
+		reader := &workerBlockingGPUReader{
+			readEntered:  make(chan struct{}),
+			closeEntered: make(chan struct{}),
+			closeRelease: make(chan struct{}),
+			closedCh:     make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		unblockClose := func() { releaseOnce.Do(func() { close(reader.closeRelease) }) }
+		t.Cleanup(unblockClose)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- runWithConfig(
+				ctx,
+				testWorkerGPUConfig(adminAddr, grpcAddr),
+				func(string, string, *slog.Logger) (gpuguard.Reader, error) { return reader, nil },
+				80*time.Millisecond,
+				discardLogger(),
+			)
+		}()
+
+		select {
+		case <-reader.readEntered:
+		case err := <-done:
+			t.Fatalf("runWithConfig exited prematurely: %v", err)
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("sampler did not perform initial read")
+		}
+
+		cancel()
+		select {
+		case <-reader.closeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("sampler did not enter reader.Close()")
+		}
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("runWithConfig err = %v, want DeadlineExceeded", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Worker runWithConfig hung while reader.Close() blocked")
+		}
+
+		unblockClose()
+		select {
+		case <-reader.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("reader did not finish Close after unblock")
+		}
+		if got := reader.closed.Load(); got != 1 {
+			t.Fatalf("reader.Close() call count = %d, want 1", got)
 		}
 	})
 }
