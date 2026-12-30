@@ -72,14 +72,13 @@ func (c runConfig) validate() (runConfig, error) {
 }
 
 type samplerOutput struct {
-	Samples       []metricsSample
-	ErrorSamples  int
-	Satisfied     bool
-	FirstZeroAt   time.Time
-	RecoveryAt    time.Time
-	FinalSample   metricsSample
-	FinalGateway  gatewayMetrics
-	FinalScrapeOK bool
+	Samples      []metricsSample
+	ErrorSamples int
+	Satisfied    bool
+	FirstZeroAt  time.Time
+	RecoveryAt   time.Time
+	FinalSample  metricsSample
+	FinalGateway gatewayMetrics
 }
 
 type unsentCollector struct {
@@ -214,7 +213,7 @@ func newMetricsClient() (*http.Client, *http.Transport) {
 	return &http.Client{Transport: transport, Timeout: 2 * time.Second}, transport
 }
 
-func executeRequest(client *http.Client, url string, payload []byte, apiKey, model string, start time.Time, plan PlannedRequest) requestRecord {
+func executeRequest(client *http.Client, url string, payload []byte, apiKey string, start time.Time, plan PlannedRequest) requestRecord {
 	rec := requestRecord{
 		Index: plan.Index, OriginPhase: plan.Phase,
 		ScheduledOffsetMs: roundMs(float64(plan.At) / float64(time.Millisecond)),
@@ -255,26 +254,6 @@ func executeRequest(client *http.Client, url string, payload []byte, apiKey, mod
 	return rec
 }
 
-func waitHTTPReady(client *http.Client, target string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	var last error
-	for time.Now().Before(deadline) {
-		resp, err := client.Get(target)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
-			}
-			last = fmt.Errorf("status %d", resp.StatusCode)
-		} else {
-			last = err
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("wait %s: %w", target, last)
-}
-
 func boundaryFromGateway(label string, offsetMs float64, m gatewayMetrics) boundaryRecord {
 	return boundaryRecord{
 		Label: label, OffsetMs: offsetMs, At: time.Now().UTC().Format(time.RFC3339Nano),
@@ -296,7 +275,6 @@ func runSampler(start, scheduleEnd time.Time, cfg runConfig, client *http.Client
 	var firstZeroAt time.Time
 	var lastSample metricsSample
 	var lastGW gatewayMetrics
-	lastOK := false
 	errorSamples := 0
 	doSample := func() (metricsSample, gatewayMetrics, time.Time, bool) {
 		sampleAt := time.Now()
@@ -314,7 +292,6 @@ func runSampler(start, scheduleEnd time.Time, cfg runConfig, client *http.Client
 			sample.WorkerActiveRequests = wm.ActiveRequests
 			sample.WorkerMockActive = wm.MockActiveRequests
 			lastGW = gw
-			lastOK = true
 		}
 		lastSample = sample
 		samples = append(samples, sample)
@@ -341,7 +318,7 @@ func runSampler(start, scheduleEnd time.Time, cfg runConfig, client *http.Client
 				if sampleAt.Sub(zeroSince) >= cfg.RecoveryWindow {
 					out <- samplerOutput{
 						Samples: samples, ErrorSamples: errorSamples, Satisfied: true,
-						FirstZeroAt: firstZeroAt, RecoveryAt: sampleAt, FinalSample: sample, FinalGateway: lastGW, FinalScrapeOK: lastOK,
+						FirstZeroAt: firstZeroAt, RecoveryAt: sampleAt, FinalSample: sample, FinalGateway: lastGW,
 					}
 					return
 				}
@@ -352,7 +329,7 @@ func runSampler(start, scheduleEnd time.Time, cfg runConfig, client *http.Client
 			if time.Now().After(scheduleEnd.Add(cfg.DrainTimeout)) {
 				out <- samplerOutput{
 					Samples: samples, ErrorSamples: errorSamples, Satisfied: false,
-					FinalSample: lastSample, FinalGateway: lastGW, FinalScrapeOK: lastOK,
+					FinalSample: lastSample, FinalGateway: lastGW,
 				}
 				return
 			}
@@ -446,7 +423,7 @@ func executeRun(cfg runConfig, eventWriter io.Writer) error {
 		go func(p PlannedRequest) {
 			defer wg.Done()
 			defer func() { <-slots }()
-			rec := executeRequest(client, requestURL, payload, cfg.APIKey, cfg.Model, start, p)
+			rec := executeRequest(client, requestURL, payload, cfg.APIKey, start, p)
 			recordsMu.Lock()
 			records = append(records, rec)
 			recordsMu.Unlock()

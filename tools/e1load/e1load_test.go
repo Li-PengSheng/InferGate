@@ -217,7 +217,7 @@ func TestExecuteRequestAndToolRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildPayload() error = %v", err)
 	}
-	rec := executeRequest(client, srv.URL+"/v1/chat/completions", payload, "test-key", "mock-chat", time.Now(), PlannedRequest{Index: 7, Phase: "warmup", At: 0})
+	rec := executeRequest(client, srv.URL+"/v1/chat/completions", payload, "test-key", time.Now(), PlannedRequest{Index: 7, Phase: "warmup", At: 0})
 	if rec.Outcome != outcomeSuccess || rec.Status != 200 || !rec.ValidBusiness || rec.Index != 7 || hits.Load() != 1 {
 		t.Fatalf("executeRequest record = %+v hits=%d", rec, hits.Load())
 	}
