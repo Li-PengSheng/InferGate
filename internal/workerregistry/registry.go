@@ -444,7 +444,7 @@ func (r *Registry) ReportFailure(instanceID string, reason scheduler.Unavailable
 // 读锁与退休/停止/替换写锁串行，确保 Stop 返回后不再发布可用状态，且旧实例不会更新新账目。
 func (r *Registry) onHealth(instanceID string, update workerclient.HealthUpdate) {
 	r.mu.RLock()
-	if r.stopped || r.active[instanceID] == nil {
+	if r.stopped || (r.started && r.ctx != nil && r.ctx.Err() != nil) || r.active[instanceID] == nil {
 		r.mu.RUnlock()
 		return
 	}
@@ -525,7 +525,7 @@ func (r *Registry) finishRetirement(inst *managedInstance) {
 	if cur := r.retiring[inst.id]; cur == inst {
 		delete(r.retiring, inst.id)
 	}
-	if !r.stopped {
+	if !r.stopped && !(r.started && r.ctx != nil && r.ctx.Err() != nil) {
 		if pending := r.pending[inst.id]; pending != nil {
 			if activateErr := r.activateLocked(pending); activateErr != nil {
 				delete(r.pending, inst.id)

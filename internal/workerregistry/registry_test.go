@@ -784,6 +784,67 @@ func TestRegistryStopRejectsReconcileAndRestart(t *testing.T) {
 	}
 }
 
+func TestRegistryCanceledContextBlocksPendingActivation(t *testing.T) {
+	// 父上下文取消但 Stop 尚未执行时，退休清理也不得把同 UID 的 pending 新实例激活。
+	sched := newRegistryTestScheduler(t, 4, 0, time.Second)
+	rec := &clientRecorder{}
+	reg := newRegistryTest(t, sched, rec.newClient)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := reg.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := reg.Reconcile([]Instance{{ID: "w1", Addr: "addr-old", Capacity: 1}}); err != nil {
+		t.Fatalf("Reconcile old error = %v", err)
+	}
+	waitRegistryInstanceAvailable(t, sched, "w1")
+	oldClient := rec.byAddr("addr-old")[0]
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	var enteredOnce sync.Once
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(probeRelease) }) })
+	oldClient.setHealthFn(func(context.Context) (healthpb.HealthCheckResponse_ServingStatus, error) {
+		enteredOnce.Do(func() { close(probeEntered) })
+		<-probeRelease
+		return healthpb.HealthCheckResponse_SERVING, nil
+	})
+	select {
+	case <-probeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old probe did not enter blocked health check")
+	}
+
+	if err := reg.Reconcile(nil); err != nil {
+		t.Fatalf("Reconcile removing old error = %v", err)
+	}
+	if err := reg.Reconcile([]Instance{{ID: "w1", Addr: "addr-new", Capacity: 1}}); err != nil {
+		t.Fatalf("Reconcile pending replacement error = %v", err)
+	}
+	pendingClient := rec.byAddr("addr-new")[0]
+	if rec.dialCount() != 2 {
+		t.Fatalf("dialCount = %d, want 2", rec.dialCount())
+	}
+
+	cancel()
+	releaseOnce.Do(func() { close(probeRelease) })
+	waitRegistryClientClosed(t, oldClient)
+	waitRegistryResolve(t, reg, "w1", nil)
+	if _, ok := sched.InstanceSnapshot("w1"); ok {
+		t.Fatal("pending instance was activated after parent context cancellation")
+	}
+	if pendingClient.closeCountValue() != 0 {
+		t.Fatal("pending client closed before explicit Close")
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if got := pendingClient.closeCountValue(); got != 1 {
+		t.Fatalf("pending client close count = %d, want 1", got)
+	}
+}
+
 func isExpectedRegistrySubmitErr(err error) bool {
 	return errors.Is(err, scheduler.ErrNoAvailableBackend) ||
 		errors.Is(err, scheduler.ErrCapacityFull) ||
