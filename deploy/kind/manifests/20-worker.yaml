@@ -79,11 +79,10 @@ spec:
             failureThreshold: 3
           lifecycle:
             preStop:
-              # 幂等触发排空并立即返回；随后 kubelet 发送 SIGTERM 进入限时 GracefulStop。
-              httpGet:
-                path: /drain
-                port: admin
-                scheme: HTTP
+              # 仅容器内本地回环调用：worker 子命令默认以 127.0.0.1:<admin port>/drain 触发排空并立即返回；
+              # 服务端 /drain 拒绝非回环 RemoteAddr，不信任 X-Forwarded-For；随后 kubelet 发送 SIGTERM 进入限时 GracefulStop。
+              exec:
+                command: ["/usr/local/bin/worker", "drain"]
           resources:
             requests:
               cpu: 100m

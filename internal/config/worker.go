@@ -13,7 +13,7 @@ import (
 
 // Worker 配置环境变量名与内置默认值。
 const (
-	// EnvWorkerAdminAddr 指定 Worker 管理 HTTP 监听地址（提供 /healthz、/readyz、/metrics 与 /drain）。
+	// EnvWorkerAdminAddr 指定 Worker 管理 HTTP 监听地址（提供 /healthz、/readyz、/metrics 与仅接受回环请求的 /drain）。
 	EnvWorkerAdminAddr = "INFERGATE_WORKER_ADMIN_ADDR"
 	// EnvWorkerGRPCAddr 指定 Worker 内部 gRPC 监听地址。
 	EnvWorkerGRPCAddr = "INFERGATE_WORKER_GRPC_ADDR"

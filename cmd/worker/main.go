@@ -2,9 +2,10 @@
 //
 // A3 阶段职责边界：
 //   - 加载并校验 Worker 配置（管理 HTTP 地址、gRPC 地址、最大并发、Mock 时延、实例 ID 与停机预算）。
-//   - 同时运行管理 HTTP（GET /healthz、/readyz、/metrics 与供 preStop 幂等触发的 GET /drain，
+//   - 同时运行管理 HTTP（GET /healthz、/readyz、/metrics 与仅接受回环 RemoteAddr 的幂等 GET /drain，
 //     默认 :9091）与内部 gRPC 服务（Generate、GetStatus 及标准
 //     grpc.health.v1.Health，默认 :50051）；仅做非阻塞本地并发准入，绝不维护第二层等待队列。
+//   - `worker drain` 子命令供 Kubernetes exec preStop 在容器内通过回环管理端口触发排空并立即退出。
 //   - 监听 SIGINT / SIGTERM 或任一服务运行期故障：先停新准入并置 gRPC Health 为 NOT_SERVING，
 //     在共享优雅排空预算内并发排空管理 HTTP 与 gRPC；超时进入有限的强制回收预算（取消执行器并
 //     调用 grpc.Server.Stop），保证完整停机过程严格受 ShutdownTimeout + forceReclaimTimeout
@@ -47,6 +48,10 @@ const (
 // main 通过 runMain 返回退出码后再调用 os.Exit，
 // 确保 signal.NotifyContext 的 stop 等 defer 清理在进程退出前一定执行，不被 os.Exit 跳过。
 func main() {
+	// `worker drain` 是 preStop/运维使用的本地回环排空子命令；其余参数启动常驻 Worker。
+	if len(os.Args) > 1 && os.Args[1] == "drain" {
+		os.Exit(runDrainCLI(os.Args[2:], os.Stderr))
+	}
 	os.Exit(runMain())
 }
 

@@ -27,10 +27,84 @@ import (
 
 func adminRequest(t *testing.T, mux http.Handler, method, target string) (int, string) {
 	t.Helper()
+	return adminRequestFrom(t, mux, method, target, "127.0.0.1:43210", nil)
+}
+
+func adminRequestFrom(t *testing.T, mux http.Handler, method, target, remoteAddr string, headers map[string]string) (int, string) {
+	t.Helper()
 	req := httptest.NewRequest(method, target, nil)
+	if remoteAddr != "" {
+		req.RemoteAddr = remoteAddr
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	return rec.Code, rec.Body.String()
+}
+
+func TestWorkerDrainRequiresLoopbackRemoteAddr(t *testing.T) {
+	// 普通非本地请求即使伪造 X-Forwarded-For 为回环，也不得触发不可逆排空；
+	// 回环请求即使携带外部 X-Forwarded-For 仍按 RemoteAddr 判断，不信任代理头。
+	for _, tc := range []struct {
+		name       string
+		remoteAddr string
+		xff        string
+	}{
+		{name: "外部地址伪造回环 X-Forwarded-For", remoteAddr: "10.0.0.5:1234", xff: "127.0.0.1"},
+		{name: "外部地址无代理头", remoteAddr: "203.0.113.10:5000"},
+		{name: "IPv4-mapped 非回环", remoteAddr: "[::ffff:203.0.113.10]:5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adm, healthSrv, mux := newAdminTestMux(t)
+			headers := map[string]string{}
+			if tc.xff != "" {
+				headers["X-Forwarded-For"] = tc.xff
+			}
+			code, body := adminRequestFrom(t, mux, http.MethodGet, "/drain", tc.remoteAddr, headers)
+			if code != http.StatusForbidden {
+				t.Fatalf("/drain from %s = (%d, %s), want 403", tc.remoteAddr, code, body)
+			}
+			if code, _ := adminRequestFrom(t, mux, http.MethodGet, "/readyz", tc.remoteAddr, nil); code != http.StatusOK {
+				t.Fatalf("/readyz after rejected drain = %d, want 200", code)
+			}
+			if check, err := healthSrv.Check(context.Background(), &healthpb.HealthCheckRequest{Service: grpcserver.InferenceServiceName}); err != nil || check.Status != healthpb.HealthCheckResponse_SERVING {
+				t.Fatalf("gRPC health after rejected drain = (%v, %v), want SERVING", check, err)
+			}
+			if _, err := adm.Acquire(); err != nil {
+				t.Fatalf("Acquire() after rejected drain err = %v, want success", err)
+			}
+		})
+	}
+
+	for _, remoteAddr := range []string{"127.0.0.1:43210", "[::1]:43210"} {
+		t.Run("回环允许 "+remoteAddr, func(t *testing.T) {
+			adm, healthSrv, mux := newAdminTestMux(t)
+			code, body := adminRequestFrom(t, mux, http.MethodGet, "/drain", remoteAddr, map[string]string{"X-Forwarded-For": "203.0.113.9"})
+			if code != http.StatusOK || !strings.Contains(body, `"draining":true`) {
+				t.Fatalf("/drain from %s = (%d, %s), want 200", remoteAddr, code, body)
+			}
+			if !adm.Snapshot().Draining {
+				t.Fatal("admission was not switched to draining")
+			}
+			if check, err := healthSrv.Check(context.Background(), &healthpb.HealthCheckRequest{Service: grpcserver.InferenceServiceName}); err != nil || check.Status != healthpb.HealthCheckResponse_NOT_SERVING {
+				t.Fatalf("gRPC health after loopback drain = (%v, %v), want NOT_SERVING", check, err)
+			}
+		})
+	}
+}
+
+func newAdminTestMux(t *testing.T) (*worker.Admission, *health.Server, *http.ServeMux) {
+	t.Helper()
+	adm, err := worker.NewAdmission(2)
+	if err != nil {
+		t.Fatalf("NewAdmission() error = %v", err)
+	}
+	healthSrv := health.NewServer()
+	healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	healthSrv.SetServingStatus(grpcserver.InferenceServiceName, healthpb.HealthCheckResponse_SERVING)
+	return adm, healthSrv, newWorkerAdminMux(adm, healthSrv, http.NotFoundHandler())
 }
 
 func TestWorkerAdminReadinessAndDrainHandlers(t *testing.T) {
