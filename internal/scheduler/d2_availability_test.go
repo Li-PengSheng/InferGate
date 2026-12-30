@@ -64,7 +64,7 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 	//   2. 节点 A 恢复可用 -> 立即接流，占满后新请求进入 FIFO 排队；
 	//   3. 排队期间节点 B 恢复 -> 立即唤醒队首并分配给节点 B；
 	//   4. 所有节点全部下线 -> 仍在排队的请求立即返回 ErrNoAvailableBackend，绝不干等到 queue_timeout；
-	//   5. 节点标记不可用不销毁在途 Lease 或重置 local_reserved；停机后 SetInstanceAvailable(true) 不得重新开放。
+	//   5. 节点标记不可用不销毁在途 Lease 或重置 local_reserved；停机后 UpdateInstanceHealth(Available: true) 不得重新开放。
 	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	sched, err := New(Config{
 		Now: func() time.Time { return base },
@@ -97,15 +97,15 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 	}
 
 	// 混合故障（worker-a GPU_GUARD + worker-b worker_unavailable）回退为 worker_unavailable。
-	sched.SetInstanceAvailable("worker-b", false, UnavailableReasonUnavailable)
+	sched.UpdateInstanceHealth("worker-b", InstanceHealthUpdate{Available: false, Reason: UnavailableReasonUnavailable})
 	_, err = sched.Submit(context.Background(), "local-chat", base.Add(5*time.Second))
 	if !errors.As(err, &unavailErr) || unavailErr.Reason != UnavailableReasonUnavailable {
 		t.Fatalf("expected mixed fault to map to worker_unavailable, got %v", err)
 	}
 
 	// 恢复 worker-a 并占满其容量 1。
-	if !sched.SetInstanceAvailable("worker-a", true, UnavailableReasonNone) {
-		t.Fatal("SetInstanceAvailable(worker-a, true) returned false")
+	if !sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{Available: true}) {
+		t.Fatal("UpdateInstanceHealth(worker-a, true) returned false")
 	}
 	leaseA, err := sched.Submit(context.Background(), "local-chat", base.Add(5*time.Second))
 	if err != nil {
@@ -124,7 +124,7 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 	waitUntilPoolQueued(t, sched, "local-chat", 1)
 
 	// 恢复 worker-b -> 立即唤醒 waiter1 并分配给 worker-b。
-	sched.SetInstanceAvailable("worker-b", true, UnavailableReasonNone)
+	sched.UpdateInstanceHealth("worker-b", InstanceHealthUpdate{Available: true})
 	select {
 	case res := <-w1Ch:
 		if res.err != nil || res.lease == nil || res.lease.InstanceID() != "worker-b" {
@@ -144,8 +144,8 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 	waitUntilPoolQueued(t, sched, "local-chat", 1)
 
 	// 两个节点先后标记不可用（全部不可用）-> waiter2 必须立即结束并返回 ErrNoAvailableBackend，不干等 10s queue_timeout。
-	sched.SetInstanceAvailable("worker-a", false, UnavailableReasonGPUStale)
-	sched.SetInstanceAvailable("worker-b", false, UnavailableReasonGPUStale)
+	sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{Available: false, Reason: UnavailableReasonGPUStale})
+	sched.UpdateInstanceHealth("worker-b", InstanceHealthUpdate{Available: false, Reason: UnavailableReasonGPUStale})
 
 	// 在途 Lease 的 local_reserved 绝不能被清零。
 	snapA, _ := sched.InstanceSnapshot("worker-a")
@@ -169,8 +169,8 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 	if err := sched.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	if sched.SetInstanceAvailable("worker-a", true, UnavailableReasonNone) {
-		t.Fatal("SetInstanceAvailable(true) must not reopen instance after Close()")
+	if sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{Available: true}) {
+		t.Fatal("UpdateInstanceHealth(true) must not reopen instance after Close()")
 	}
 	snapA, _ = sched.InstanceSnapshot("worker-a")
 	if snapA.Available {

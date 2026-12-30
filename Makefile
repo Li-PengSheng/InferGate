@@ -3,7 +3,7 @@
 GO_SOURCES := $(shell find . -type f -name '*.go' -not -path './.git/*' -not -path './gen/*' -not -path './bin/*')
 PROTO_BREAKING_AGAINST ?=
 
-.PHONY: help fmt fmt-check proto-lint proto-gen proto-check proto-breaking mod-check vet test-fast test race build check run-gateway run-worker
+.PHONY: help fmt fmt-check proto-lint proto-gen proto-check proto-breaking mod-check vet test-fast test race race-fast build check run-gateway run-worker
 
 help: ## 显示可用 Make 目标说明
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -63,8 +63,11 @@ test-fast: ## 快速运行单元与契约测试（允许缓存，跳过多进程
 test: ## 运行全部单元测试、契约往返测试与真实双进程集成测试（禁用缓存）
 	go test -count=1 ./...
 
-race: ## 启用竞态检测运行全部测试（禁用缓存）
+race: ## 启用竞态检测运行全部测试（禁用缓存，默认完整基准）
 	go test -race -count=1 ./...
+
+race-fast: ## 启用竞态检测并设置 GORACE=atexit_sleep_ms=0 消除多进程测试退出等待（可选日常开发快速竞态回归）
+	GORACE="atexit_sleep_ms=0" go test -race -count=1 ./...
 
 build: ## 编译 gateway 与 worker 可执行文件到 bin/
 	mkdir -p bin

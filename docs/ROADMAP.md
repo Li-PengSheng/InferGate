@@ -10,7 +10,8 @@
   - **软件实现与离线验收状态（已通过 GPT 第二轮复核，真机待验故保持未勾选；允许独立推进 D2）**：复核提交 `fd19509`（采用官方 `github.com/NVIDIA/go-nvml v0.13.5-1` 与单所有者有界停机模型）；离线验收已运行 `mise exec -- make check`、`CGO_ENABLED=0 mise exec -- go build ./... && CGO_ENABLED=0 mise exec -- go test -count=1 ./internal/gpuguard/...` 及 `internal/gpuguard`(30x)、`cmd/worker`(20x)、`internal/worker`(20x)、`internal/grpcserver`(10x) `-race` 与 `tests/integration`(5x, `-run 'D1|GPU'`) 全部通过；证据见 [docs/verification/D1.md](verification/D1.md) 与 [docs/ISSUES.md](ISSUES.md)（`D1-01`–`D1-03`）。**待验项**：当前主机无物理 NVIDIA GPU，真实 NVIDIA 设备下同一 UUID 的 NVML 与 `nvidia-smi` 读数/耗时对照、真实 Ollama GPU 推理及高水位暂停/低水位恢复待在 NVIDIA 硬件环境补测。
 - [x] D2 静态多 Worker。复用 Scheduler 选出的 Lease.InstanceID，按实例复用 ClientConn，普通与流式请求都发给实际预留节点。双 Mock 验证最少在途、平局轮转、单节点故障隔离、连续两次探测成功恢复、全部不可用快速 503、全忙排队、请求不重放。远程池独立。
   - **验收记录**：最终复核提交 `59ba402`，已通过 GPT 最终审查与 `mise exec -- make check`、`go test -race -count=5 ./internal/workerclient/... -run 'TestProber'`、`go test -race -count=5 ./internal/scheduler/... -run 'D2|Availability|Stale|Expiry|P1_'`、`go test -count=1 ./tests/integration/... -run 'D2|MultiWorker'` 全量验收；证据见 [docs/verification/D2.md](verification/D2.md) 与 [docs/ISSUES.md](ISSUES.md)（`D2-01`–`D2-04` 已关闭，`D2-05` 留待 C2/C4 维护）。
-- [ ] C2 / C4 合并回归。复用 B3、C1 及停机测试，执行 make check 和 go test -race ./...，重复验证取消与派发竞争、排队超时、排空和强停。核对终态唯一、两端各释放一次、等待和在途归零。仅修复有证据的缺口。
+- [x] C2 / C4 合并回归。复用 B3、C1 及停机测试，执行 make check 和 go test -race ./...，重复验证取消与派发竞争、排队超时、排空和强停。核对终态唯一、两端各释放一次、等待和在途归零。仅修复有证据的缺口。
+  - **验收记录**：最终复核提交 `d7e4c0d`，已完成 `C2-01`–`C2-10` 与 `C4-01`–`C4-10` 合并可靠性回归、清理 `D2-05` 及仅测试使用的生产导出方法、有限合并兼容取消双进程用例、新增可选 `make race-fast`（保持默认 `make check` 与 CI 不变），并通过 GPT 审查与 `mise exec -- make check` 全量验收；证据见 [docs/verification/C2-C4.md](verification/C2-C4.md) 与 [docs/ISSUES.md](ISSUES.md)（Sprint 1 软件部分已完成，D1 真实 NVIDIA 硬件实验仍待验故 D1 保持未勾选）。
 
 ## Sprint 2 · 观测与诊断（预计 2 天）
 

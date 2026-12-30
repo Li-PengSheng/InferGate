@@ -43,6 +43,22 @@ func (f *fakeProbeTarget) GetStatus(ctx context.Context) (*inferencev1.StatusRes
 	}, nil
 }
 
+func probeOnce(ctx context.Context, p *Prober, instanceID string) {
+	if st, ok := p.instances[instanceID]; ok {
+		p.probeInstance(ctx, st)
+	}
+}
+
+func isAvailable(p *Prober, instanceID string) bool {
+	st, ok := p.instances[instanceID]
+	if !ok {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.available
+}
+
 func healthyStatus(workerID string, now time.Time) *inferencev1.StatusResponse {
 	return &inferencev1.StatusResponse{
 		WorkerId:              workerID,
@@ -104,14 +120,14 @@ func TestProberTwoConsecutiveSuccessesFailureResetAndRestartIdentity(t *testing.
 	)
 
 	// 第 1 次成功 -> 仍不可用（consecutive=1）。
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a should not be available after only 1 success")
 	}
 
 	// 第 2 次成功 -> 可用（consecutive=2）。
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if !prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if !isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a should be available after 2 consecutive successes")
 	}
 
@@ -121,8 +137,8 @@ func TestProberTwoConsecutiveSuccessesFailureResetAndRestartIdentity(t *testing.
 		return healthpb.HealthCheckResponse_NOT_SERVING, nil
 	}
 	target.mu.Unlock()
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a should be unavailable after NOT_SERVING")
 	}
 
@@ -132,8 +148,8 @@ func TestProberTwoConsecutiveSuccessesFailureResetAndRestartIdentity(t *testing.
 		return healthpb.HealthCheckResponse_SERVING, nil
 	}
 	target.mu.Unlock()
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a must still be unavailable after 1 recovery probe")
 	}
 	target.mu.Lock()
@@ -141,19 +157,19 @@ func TestProberTwoConsecutiveSuccessesFailureResetAndRestartIdentity(t *testing.
 		return nil, errors.New("status rpc failed")
 	}
 	target.mu.Unlock()
-	prober.ProbeOnce(context.Background(), "worker-a")
+	probeOnce(context.Background(), prober, "worker-a")
 
 	target.mu.Lock()
 	target.statusFn = func(ctx context.Context) (*inferencev1.StatusResponse, error) {
 		return healthyStatus("proc-v1", curNow()), nil
 	}
 	target.mu.Unlock()
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if isAvailable(prober, "worker-a") {
 		t.Fatal("failure must have interrupted consecutive count")
 	}
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if !prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if !isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a should recover after 2 consecutive successes")
 	}
 
@@ -163,12 +179,12 @@ func TestProberTwoConsecutiveSuccessesFailureResetAndRestartIdentity(t *testing.
 		return healthyStatus("proc-v2", curNow()), nil
 	}
 	target.mu.Unlock()
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a must require re-confirmation when runtime worker_id changes")
 	}
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if !prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if !isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a should become available on 2nd consecutive probe of new worker_id")
 	}
 	if len(events) == 0 {
@@ -206,7 +222,7 @@ func TestProberStaleProbeDoesNotOverrideFreshInferenceFailure(t *testing.T) {
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
-		prober.ProbeOnce(context.Background(), "worker-a")
+		probeOnce(context.Background(), prober, "worker-a")
 	}()
 	select {
 	case <-probeEntered:
@@ -216,7 +232,7 @@ func TestProberStaleProbeDoesNotOverrideFreshInferenceFailure(t *testing.T) {
 
 	// 探测在途期间推理 RPC 发生故障，触发 ReportFailure 递增 epoch 并隔离。
 	prober.ReportFailure("worker-a", ReasonUnavailable)
-	if prober.IsAvailable("worker-a") || lastAvail.Load() {
+	if isAvailable(prober, "worker-a") || lastAvail.Load() {
 		t.Fatal("worker-a must be unavailable immediately after ReportFailure")
 	}
 
@@ -227,17 +243,17 @@ func TestProberStaleProbeDoesNotOverrideFreshInferenceFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("probe did not finish")
 	}
-	if prober.IsAvailable("worker-a") || lastAvail.Load() {
+	if isAvailable(prober, "worker-a") || lastAvail.Load() {
 		t.Fatal("stale probe result overrode fresh inference failure")
 	}
 
 	// 紧接着 1 次新探测成功仍不足 2 次（证明旧探测未累加计数），第 2 次新探测才恢复。
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if isAvailable(prober, "worker-a") {
 		t.Fatal("stale probe must not contribute to consecutive success count")
 	}
-	prober.ProbeOnce(context.Background(), "worker-a")
-	if !prober.IsAvailable("worker-a") {
+	probeOnce(context.Background(), prober, "worker-a")
+	if !isAvailable(prober, "worker-a") {
 		t.Fatal("worker-a should recover after 2 fresh consecutive successes")
 	}
 }
@@ -371,10 +387,10 @@ func TestProberGPUGuardStalenessAndIndependentTimestamps(t *testing.T) {
 				},
 				WithProberClock(func() time.Time { return base }),
 			)
-			prober.ProbeOnce(context.Background(), "w1")
-			prober.ProbeOnce(context.Background(), "w1")
-			if prober.IsAvailable("w1") != tc.wantAvail {
-				t.Fatalf("available = %v, want %v (reason=%q)", prober.IsAvailable("w1"), tc.wantAvail, gotReason)
+			probeOnce(context.Background(), prober, "w1")
+			probeOnce(context.Background(), prober, "w1")
+			if isAvailable(prober, "w1") != tc.wantAvail {
+				t.Fatalf("available = %v, want %v (reason=%q)", isAvailable(prober, "w1"), tc.wantAvail, gotReason)
 			}
 			if gotReason != tc.wantReason {
 				t.Fatalf("reason = %q, want %q", gotReason, tc.wantReason)
@@ -494,13 +510,13 @@ func TestProberP1_01PublishRaceAfterEpochCheckDoesNotReopenFailedInstance(t *tes
 	)
 
 	// 第 1 次探测：consecutive=1，仍为 false。
-	prober.ProbeOnce(context.Background(), "worker-a")
+	probeOnce(context.Background(), prober, "worker-a")
 
 	// 第 2 次探测在协程中执行，会在 st.mu 解锁后、写入下游前卡在 probe2NotifyEntered。
 	probe2Done := make(chan struct{})
 	go func() {
 		defer close(probe2Done)
-		prober.ProbeOnce(context.Background(), "worker-a")
+		probeOnce(context.Background(), prober, "worker-a")
 	}()
 	select {
 	case <-probe2NotifyEntered:

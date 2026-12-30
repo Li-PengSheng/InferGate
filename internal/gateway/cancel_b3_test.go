@@ -159,8 +159,7 @@ func startObservedRealTCPDualPoolGateway(
 		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
 		Limiter:            entryLim,
 		Scheduler:          sched,
-		WorkerClient:       workerStub,
-		StreamClient:       workerStub,
+		WorkerResolver:     fixedWorkerResolver(workerStub, workerStub),
 		RemotePool: &StaticPoolConfig{
 			ModelAlias:       "remote-chat",
 			UpstreamModel:    "remote-model",

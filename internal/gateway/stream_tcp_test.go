@@ -63,8 +63,7 @@ func startRealTCPStreamGateway(
 		StreamWriteTimeout: writeTimeout,
 		MaxSSEEventBytes:   maxEventBytes,
 		Limiter:            limiter,
-		WorkerClient:       client,
-		StreamClient:       client,
+		WorkerResolver:     fixedWorkerResolver(client, client),
 		Scheduler:          newTestLocalScheduler(t, maxHandlers),
 		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})

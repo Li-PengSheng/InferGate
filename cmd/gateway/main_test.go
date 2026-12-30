@@ -107,7 +107,7 @@ func (c *orderTrackingWorkerClient) CheckHealth(context.Context) (healthpb.Healt
 }
 
 func (c *orderTrackingWorkerClient) GetStatus(context.Context) (*inferencev1.StatusResponse, error) {
-	// 第 3 次探测开始时，前两次探测已返回并同步完成了调度器的 SetInstanceAvailable(true)。
+	// 第 3 次探测开始时，前两次探测已返回并同步完成了调度器的 UpdateInstanceHealth(Available: true)。
 	if c.statusCount.Add(1) == 3 && c.probedCh != nil {
 		close(c.probedCh)
 	}

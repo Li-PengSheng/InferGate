@@ -150,7 +150,7 @@ func newTestRouter(t *testing.T, maxHandlers int, timeout time.Duration, client 
 		Pool:           testPoolConfig(),
 		RequestTimeout: timeout,
 		Limiter:        limiter,
-		WorkerClient:   client,
+		WorkerResolver: fixedWorkerResolver(client, nil),
 		Scheduler:      sched,
 		Logger:         logger,
 	})
@@ -806,4 +806,22 @@ func TestRouterDuplicateAndAmbiguousAuthorizationHeaders(t *testing.T) {
 	if strings.Contains(logBuf.String(), testRouterAPIKey) {
 		t.Fatalf("logs leaked API key: %s", logBuf.String())
 	}
+}
+
+type testSingleWorkerResolver struct {
+	unary  UnaryWorkerClient
+	stream StreamWorkerClient
+}
+
+func (r testSingleWorkerResolver) Resolve(_ string) (UnaryWorkerClient, StreamWorkerClient, bool) {
+	return r.unary, r.stream, r.unary != nil
+}
+
+func fixedWorkerResolver(unary UnaryWorkerClient, stream StreamWorkerClient) WorkerClientResolver {
+	if stream == nil {
+		if sc, ok := unary.(StreamWorkerClient); ok {
+			stream = sc
+		}
+	}
+	return testSingleWorkerResolver{unary: unary, stream: stream}
 }
