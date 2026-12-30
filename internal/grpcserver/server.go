@@ -38,6 +38,8 @@ const (
 	ErrorReasonGPUGuard = "GPU_GUARD"
 	// ErrorReasonGPUStale 表示 Worker 显存保护尚无首样本或有效样本超过 5 秒过期。
 	ErrorReasonGPUStale = "GPU_STALE"
+	// ErrorReasonDraining 表示 Worker 已进入停机排空、不再接受新请求；用于区分普通 Unavailable 执行/传输失败。
+	ErrorReasonDraining = "DRAINING"
 )
 
 // Option 配置 InferenceServer 的可选运行参数（仅用于可控时钟与强停取消注入）。
@@ -444,22 +446,23 @@ func validateGenerateRequest(req *inferencev1.GenerateRequest) error {
 func mapAdmissionError(err error) error {
 	switch {
 	case errors.Is(err, worker.ErrCapacityFull):
-		return resourceExhaustedStatusError("worker capacity full", ErrorReasonCapacityFull)
+		return admissionStatusError(codes.ResourceExhausted, "worker capacity full", ErrorReasonCapacityFull)
 	case errors.Is(err, worker.ErrGPUGuard):
-		return resourceExhaustedStatusError("worker paused by gpu memory protection", ErrorReasonGPUGuard)
+		return admissionStatusError(codes.ResourceExhausted, "worker paused by gpu memory protection", ErrorReasonGPUGuard)
 	case errors.Is(err, worker.ErrGPUStale):
-		return resourceExhaustedStatusError("worker gpu telemetry stale", ErrorReasonGPUStale)
+		return admissionStatusError(codes.ResourceExhausted, "worker gpu telemetry stale", ErrorReasonGPUStale)
 	case errors.Is(err, worker.ErrDraining):
-		return status.Error(codes.Unavailable, "worker is not accepting requests")
+		return admissionStatusError(codes.Unavailable, "worker is not accepting requests", ErrorReasonDraining)
 	default:
 		return status.Error(codes.Internal, "worker admission failed")
 	}
 }
 
-// resourceExhaustedStatusError 构造携带 google.rpc.ErrorInfo 的 ResourceExhausted 错误。
-// 若附加错误详情失败，仍返回标准 ResourceExhausted 状态而非忽略错误。
-func resourceExhaustedStatusError(msg, reason string) error {
-	st := status.New(codes.ResourceExhausted, msg)
+// admissionStatusError 构造携带 google.rpc.ErrorInfo 的 Worker 准入拒绝状态。
+// ErrorInfo 的 reason 是 Gateway 区分准入拒绝与普通执行/传输失败的可靠结构化依据；
+// 若附加错误详情失败，仍返回基础 gRPC 状态而非忽略错误。
+func admissionStatusError(code codes.Code, msg, reason string) error {
+	st := status.New(code, msg)
 	detailed, err := st.WithDetails(&errdetails.ErrorInfo{
 		Reason: reason,
 		Domain: ErrorDomainWorker,

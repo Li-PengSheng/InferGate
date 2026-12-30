@@ -284,6 +284,36 @@ func mapResourceExhausted(st *status.Status) APIError {
 	}
 }
 
+// workerRejectionReason 判断本地 Worker 错误是否计入 rejected_total 并返回稳定原因标签。
+// InvalidArgument/NotFound 属于确定性的请求参数/模型拒绝；准入拒绝则必须携带与状态码匹配的
+// google.rpc.ErrorInfo.reason（ResourceExhausted 的 CAPACITY_FULL/GPU_GUARD/GPU_STALE，
+// 或 Unavailable 的 DRAINING）。普通 Unavailable（传输失败、ErrUpstreamUnavailable、执行期间强停等）、
+// 上游执行失败、无已知原因的 ResourceExhausted 绝不按错误码推断为准入拒绝。
+func workerRejectionReason(mapped APIError, err error) (string, bool) {
+	switch mapped.Code {
+	case "invalid_request", "model_not_found":
+		return mapped.Code, true
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		return "", false
+	}
+	for _, detail := range st.Details() {
+		info, ok := detail.(*errdetails.ErrorInfo)
+		if !ok {
+			continue
+		}
+		switch {
+		case st.Code() == codes.ResourceExhausted && info.GetReason() == "CAPACITY_FULL",
+			st.Code() == codes.ResourceExhausted && info.GetReason() == "GPU_GUARD",
+			st.Code() == codes.ResourceExhausted && info.GetReason() == "GPU_STALE",
+			st.Code() == codes.Unavailable && info.GetReason() == "DRAINING":
+			return mapped.Code, true
+		}
+	}
+	return "", false
+}
+
 // MapUpstreamError 将远程 OpenAI 兼容 HTTP 上游返回的结构化 *backend.UpstreamError 或上下文错误
 // 映射为符合 docs/SPEC.md 的受控对外 HTTP 错误，绝不泄露上游原始响应正文或上游密钥。
 func MapUpstreamError(reqCtx, rpcCtx context.Context, err error) (apiErr APIError, clientCanceled bool) {

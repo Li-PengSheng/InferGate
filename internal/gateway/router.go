@@ -637,8 +637,8 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				"grpc_code", status.Code(err).String(),
 			)
 			writeAPIError(c, mappedErr)
-			if isWorkerAdmissionRejection(mappedErr.Code) {
-				observeGatewayRejection(c, mappedErr.Code)
+			if reason, ok := workerRejectionReason(mappedErr, err); ok {
+				observeGatewayRejection(c, reason)
 			}
 			return
 		}
@@ -703,18 +703,6 @@ func isSchedulerRejection(err error) bool {
 		errors.Is(err, scheduler.ErrCapacityFull),
 		errors.Is(err, scheduler.ErrNoAvailableBackend),
 		errors.Is(err, scheduler.ErrClosed):
-		return true
-	default:
-		return false
-	}
-}
-
-// isWorkerAdmissionRejection 判断本地 Worker 错误映射是否属于准入或请求校验拒绝。
-// Worker 参数校验、模型不存在、容量满、显存保护与排空/不可用表示请求未被准入执行；
-// Worker 内部错误、协议数据损坏、取消与超时属于执行失败，不记入 rejected_total。
-func isWorkerAdmissionRejection(code string) bool {
-	switch code {
-	case "invalid_request", "model_not_found", "capacity_full", "gpu_guard", "gpu_stale", "resource_exhausted", "worker_unavailable":
 		return true
 	default:
 		return false

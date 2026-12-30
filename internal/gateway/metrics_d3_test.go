@@ -586,4 +586,166 @@ func TestGatewayMetricsRejectedTotalBoundary(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("普通Unavailable执行失败不计拒绝而结构化准入与调度无实例仍计数", func(t *testing.T) {
+		// P1-01 回归：普通 Unavailable（传输失败、ErrUpstreamUnavailable、执行期间强停等）
+		// 不得仅凭错误码计为 Worker 准入拒绝；只有携带明确 ErrorInfo 原因的准入拒绝才计数。
+		const streamBody = `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`
+		unavailable := status.Error(codes.Unavailable, "backend execution unavailable")
+		noopUnary := func() *fnUnaryWorker {
+			return &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				t.Fatal("unary worker must not be called for stream request")
+				return nil, nil
+			}}
+		}
+		failureCases := []struct {
+			name      string
+			unary     UnaryWorkerClient
+			stream    StreamWorkerClient
+			body      string
+			operation string
+		}{
+			{
+				name: "Unary传输或执行失败",
+				unary: &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+					return nil, unavailable
+				}},
+				body:      validChatBody(),
+				operation: "unary",
+			},
+			{
+				name:  "Stream建流失败",
+				unary: noopUnary(),
+				stream: &fnStreamWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+					return nil, unavailable
+				}},
+				body:      streamBody,
+				operation: "stream",
+			},
+			{
+				name:  "Stream首帧前Recv失败",
+				unary: noopUnary(),
+				stream: &fnStreamWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+					return &seqChunkStream{err: unavailable}, nil
+				}},
+				body:      streamBody,
+				operation: "stream",
+			},
+		}
+		for _, tc := range failureCases {
+			t.Run(tc.name, func(t *testing.T) {
+				sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+				router := newMetricsTestRouter(t, sched, gm, tc.unary, tc.stream, 4, 2*time.Second)
+				rec := doMetricsChat(router, metricsTestAPIKey, tc.body)
+				if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"worker_unavailable"`) {
+					t.Fatalf("status = %d body=%s, want 503 worker_unavailable", rec.Code, rec.Body.String())
+				}
+				byName := gatherMetricFamilies(t, gm)
+				if got := rejectedTotal(byName["rejected_total"]); got != 0 {
+					t.Fatalf("plain Unavailable must not count as rejection, rejected_total = %v", got)
+				}
+				if got := counterValue(byName["requests_total"], map[string]string{"pool": "mock-chat", "operation": tc.operation, "status_class": "5xx"}); got != 1 {
+					t.Fatalf("requests_total{%s,5xx} = %v, want 1", tc.operation, got)
+				}
+			})
+		}
+
+		t.Run("结构化DRAINING准入拒绝计一次", func(t *testing.T) {
+			drainStatus, err := status.New(codes.Unavailable, "worker is not accepting requests").WithDetails(&errdetails.ErrorInfo{
+				Reason: "DRAINING",
+				Domain: "infergate.worker",
+			})
+			if err != nil {
+				t.Fatalf("WithDetails: %v", err)
+			}
+			drainErr := drainStatus.Err()
+			drainCases := []struct {
+				name      string
+				unary     UnaryWorkerClient
+				stream    StreamWorkerClient
+				body      string
+				operation string
+			}{
+				{
+					name: "Unary",
+					unary: &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+						return nil, drainErr
+					}},
+					body:      validChatBody(),
+					operation: "unary",
+				},
+				{
+					name:  "Stream建流",
+					unary: noopUnary(),
+					stream: &fnStreamWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+						return nil, drainErr
+					}},
+					body:      streamBody,
+					operation: "stream",
+				},
+				{
+					name:  "Stream首帧前Recv",
+					unary: noopUnary(),
+					stream: &fnStreamWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (GenerateChunkStream, error) {
+						return &seqChunkStream{err: drainErr}, nil
+					}},
+					body:      streamBody,
+					operation: "stream",
+				},
+			}
+			for _, tc := range drainCases {
+				t.Run(tc.name, func(t *testing.T) {
+					sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
+					router := newMetricsTestRouter(t, sched, gm, tc.unary, tc.stream, 4, 2*time.Second)
+					rec := doMetricsChat(router, metricsTestAPIKey, tc.body)
+					if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"worker_unavailable"`) {
+						t.Fatalf("draining status = %d body=%s, want 503 worker_unavailable", rec.Code, rec.Body.String())
+					}
+					byName := gatherMetricFamilies(t, gm)
+					if got := counterValue(byName["rejected_total"], map[string]string{"pool": "mock-chat", "reason": "worker_unavailable"}); got != 1 {
+						t.Fatalf("rejected_total{worker_unavailable} = %v, want 1", got)
+					}
+					if got := rejectedTotal(byName["rejected_total"]); got != 1 {
+						t.Fatalf("rejected_total total = %v, want 1", got)
+					}
+					if got := counterValue(byName["requests_total"], map[string]string{"pool": "mock-chat", "operation": tc.operation, "status_class": "5xx"}); got != 1 {
+						t.Fatalf("requests_total{%s,5xx} = %v, want 1", tc.operation, got)
+					}
+				})
+			}
+		})
+
+		t.Run("调度器无可用实例仍计为拒绝", func(t *testing.T) {
+			downSched, err := scheduler.New(scheduler.Config{
+				Instances: []scheduler.InstanceConfig{{ID: "w1", Capacity: 1, Unavailable: true}},
+				Pools: []scheduler.PoolConfig{{
+					Name:          "mock-chat",
+					Capacity:      1,
+					QueueCapacity: 1,
+					MaxQueueWait:  time.Second,
+					InstanceIDs:   []string{"w1"},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("scheduler.New() error = %v", err)
+			}
+			t.Cleanup(func() { _ = downSched.Close() })
+			downGM, err := observability.NewGatewayMetrics(downSched)
+			if err != nil {
+				t.Fatalf("NewGatewayMetrics() error = %v", err)
+			}
+			router := newMetricsTestRouter(t, downSched, downGM, &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				t.Fatal("worker must not be called when no instance is available")
+				return nil, nil
+			}}, nil, 4, 2*time.Second)
+			rec := doMetricsChat(router, metricsTestAPIKey, validChatBody())
+			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"worker_unavailable"`) {
+				t.Fatalf("no backend status = %d body=%s, want 503 worker_unavailable", rec.Code, rec.Body.String())
+			}
+			byName := gatherMetricFamilies(t, downGM)
+			if got := counterValue(byName["rejected_total"], map[string]string{"pool": "mock-chat", "reason": "worker_unavailable"}); got != 1 {
+				t.Fatalf("rejected_total{worker_unavailable} = %v, want 1", got)
+			}
+		})
+	})
 }
