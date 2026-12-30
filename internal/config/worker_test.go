@@ -166,6 +166,9 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 			if tc.want.OllamaBaseURL == "" {
 				tc.want.OllamaBaseURL = DefaultWorkerOllamaBaseURL
 			}
+			if tc.want.GPUReader == "" {
+				tc.want.GPUReader = DefaultWorkerGPUReader
+			}
 			if got != tc.want {
 				t.Fatalf("LoadWorker() = %+v, want %+v", got, tc.want)
 			}
@@ -542,4 +545,124 @@ func TestLoadWorkerIgnoresGatewayEnvAndAvoidsConfigDump(t *testing.T) {
 	if strings.Contains(err.Error(), "41991") {
 		t.Fatalf("error %q should not dump unrelated config values", err.Error())
 	}
+}
+
+func TestLoadWorkerGPUGuardConfig(t *testing.T) {
+	t.Run("默认关闭显存保护且 Mock 与 CPU Ollama 无需 GPU UUID", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		got, err := LoadWorker()
+		if err != nil {
+			t.Fatalf("LoadWorker() unexpected error: %v", err)
+		}
+		if got.GPUGuardEnabled || got.GPUUUID != "" || got.GPUReader != WorkerGPUReaderAuto {
+			t.Fatalf("got gpu config = (%v, %q, %q), want (false, \"\", %q)",
+				got.GPUGuardEnabled, got.GPUUUID, got.GPUReader, WorkerGPUReaderAuto)
+		}
+
+		t.Setenv(EnvWorkerBackend, WorkerBackendOllama)
+		gotOllama, err := LoadWorker()
+		if err != nil {
+			t.Fatalf("LoadWorker(ollama cpu) unexpected error: %v", err)
+		}
+		if gotOllama.GPUGuardEnabled {
+			t.Fatal("ollama without GPU guard env should keep GPUGuardEnabled=false")
+		}
+	})
+
+	t.Run("Ollama 启用显存保护并绑定 UUID 与 Reader", func(t *testing.T) {
+		for _, reader := range []string{WorkerGPUReaderAuto, WorkerGPUReaderNVML, WorkerGPUReaderNvidiaSMI} {
+			t.Run("reader="+reader, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				t.Setenv(EnvWorkerBackend, WorkerBackendOllama)
+				t.Setenv(EnvWorkerGPUGuardEnabled, "true")
+				t.Setenv(EnvWorkerGPUUUID, "GPU-11111111-2222-3333-4444-555555555555")
+				t.Setenv(EnvWorkerGPUReader, reader)
+
+				got, err := LoadWorker()
+				if err != nil {
+					t.Fatalf("LoadWorker() unexpected error: %v", err)
+				}
+				if !got.GPUGuardEnabled || got.GPUUUID != "GPU-11111111-2222-3333-4444-555555555555" || got.GPUReader != reader {
+					t.Fatalf("got gpu config = (%v, %q, %q)", got.GPUGuardEnabled, got.GPUUUID, got.GPUReader)
+				}
+			})
+		}
+	})
+
+	t.Run("非法 GPU 保护配置与 Mock 冲突拒绝启动", func(t *testing.T) {
+		badCases := []struct {
+			name      string
+			env       map[string]string
+			wantField string
+		}{
+			{
+				name:      "开关显式空值",
+				env:       map[string]string{EnvWorkerGPUGuardEnabled: ""},
+				wantField: EnvWorkerGPUGuardEnabled,
+			},
+			{
+				name:      "开关非法布尔值",
+				env:       map[string]string{EnvWorkerGPUGuardEnabled: "yes"},
+				wantField: EnvWorkerGPUGuardEnabled,
+			},
+			{
+				name: "Mock 后端禁止启用 GPU 保护",
+				env: map[string]string{
+					EnvWorkerBackend:         WorkerBackendMock,
+					EnvWorkerGPUGuardEnabled: "true",
+					EnvWorkerGPUUUID:         "GPU-1234",
+				},
+				wantField: EnvWorkerGPUGuardEnabled,
+			},
+			{
+				name: "启用 GPU 保护但缺失 UUID",
+				env: map[string]string{
+					EnvWorkerBackend:         WorkerBackendOllama,
+					EnvWorkerGPUGuardEnabled: "true",
+				},
+				wantField: EnvWorkerGPUUUID,
+			},
+			{
+				name: "UUID 显式空值",
+				env: map[string]string{
+					EnvWorkerBackend:         WorkerBackendOllama,
+					EnvWorkerGPUGuardEnabled: "true",
+					EnvWorkerGPUUUID:         "",
+				},
+				wantField: EnvWorkerGPUUUID,
+			},
+			{
+				name: "UUID 含空白字符",
+				env: map[string]string{
+					EnvWorkerBackend:         WorkerBackendOllama,
+					EnvWorkerGPUGuardEnabled: "true",
+					EnvWorkerGPUUUID:         "GPU 1234",
+				},
+				wantField: EnvWorkerGPUUUID,
+			},
+			{
+				name: "未知 GPU Reader 模式",
+				env: map[string]string{
+					EnvWorkerBackend:         WorkerBackendOllama,
+					EnvWorkerGPUGuardEnabled: "true",
+					EnvWorkerGPUUUID:         "GPU-1234",
+					EnvWorkerGPUReader:       "rocm-smi",
+				},
+				wantField: EnvWorkerGPUReader,
+			},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				_, err := LoadWorker()
+				if err == nil || !strings.Contains(err.Error(), tc.wantField) {
+					t.Fatalf("LoadWorker() err = %v, want error mentioning %s", err, tc.wantField)
+				}
+			})
+		}
+	})
 }

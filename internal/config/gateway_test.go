@@ -58,6 +58,9 @@ var allConfigEnvKeys = []string{
 	EnvWorkerBackend,
 	EnvWorkerOllamaBaseURL,
 	EnvWorkerOllamaNumThread,
+	EnvWorkerGPUGuardEnabled,
+	EnvWorkerGPUUUID,
+	EnvWorkerGPUReader,
 }
 
 func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
