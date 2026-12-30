@@ -55,15 +55,6 @@ type InstanceHealthReporter interface {
 	ReportFailure(instanceID string, reason scheduler.UnavailableReason)
 }
 
-type legacySingleWorkerResolver struct {
-	unary  UnaryWorkerClient
-	stream StreamWorkerClient
-}
-
-func (r legacySingleWorkerResolver) Resolve(_ string) (UnaryWorkerClient, StreamWorkerClient, bool) {
-	return r.unary, r.stream, r.unary != nil
-}
-
 // RemotePoolClient 抽象 Gateway 直连远程 OpenAI 兼容 HTTP 模型池的客户端能力，
 // 不依赖 Worker 健康状态或 Worker Admission，由远程池独立限流保护。
 type RemotePoolClient interface {
@@ -80,11 +71,7 @@ type RouterConfig struct {
 	StreamWriteTimeout time.Duration
 	MaxSSEEventBytes   int
 	Limiter            *HandlerLimiter
-	WorkerClient       UnaryWorkerClient
-	// StreamClient 可选；未单独注入时若 WorkerClient 同时实现了 StreamWorkerClient 则自动复用。
-	StreamClient StreamWorkerClient
-	// WorkerResolver 按 Lease.InstanceID 解析目标静态 Worker 的复用客户端（D2 生产路径必填）；
-	// 仅在旧单节点单测未注入 WorkerResolver 时回退包装 WorkerClient/StreamClient。
+	// WorkerResolver 按 Lease.InstanceID 解析目标静态 Worker 的复用客户端（必填，禁止静默回退默认节点）。
 	WorkerResolver WorkerClientResolver
 	// HealthReporter 可选；在本地 Worker RPC 返回真实可用性故障时先于 Lease.Release 同步隔离实例。
 	HealthReporter InstanceHealthReporter
@@ -134,19 +121,7 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		return nil, errors.New("gateway: handler limiter is required")
 	}
 	if cfg.WorkerResolver == nil {
-		if cfg.WorkerClient == nil {
-			return nil, errors.New("gateway: worker client or worker resolver is required")
-		}
-		sc := cfg.StreamClient
-		if sc == nil {
-			if streamCapable, ok := cfg.WorkerClient.(StreamWorkerClient); ok {
-				sc = streamCapable
-			}
-		}
-		cfg.WorkerResolver = legacySingleWorkerResolver{
-			unary:  cfg.WorkerClient,
-			stream: sc,
-		}
+		return nil, errors.New("gateway: worker resolver is required")
 	}
 	if cfg.Scheduler == nil {
 		return nil, errors.New("gateway: scheduler is required")

@@ -59,8 +59,7 @@ func newDualPoolRouterForTest(
 		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
 		Limiter:            limiter,
 		Scheduler:          sched,
-		WorkerClient:       workerClient,
-		StreamClient:       streamClient,
+		WorkerResolver:     fixedWorkerResolver(workerClient, streamClient),
 		RemotePool: &StaticPoolConfig{
 			ModelAlias:       "remote-chat",
 			UpstreamModel:    "upstream-chat-v1",
@@ -591,8 +590,7 @@ func TestGatewayMultiPoolDifferentTimeoutsSlowBodyBudgets(t *testing.T) {
 		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
 		Limiter:            lim,
 		Scheduler:          sched,
-		WorkerClient:       workerStub,
-		StreamClient:       workerStub,
+		WorkerResolver:     fixedWorkerResolver(workerStub, workerStub),
 		RemotePool: &StaticPoolConfig{
 			ModelAlias:       "remote-chat",
 			UpstreamModel:    "upstream-chat-v1",

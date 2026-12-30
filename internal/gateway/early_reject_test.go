@@ -104,7 +104,7 @@ func startTrackedHTTPGateway(t *testing.T, maxHandlers int, timeout time.Duratio
 		Pool:           testPoolConfig(),
 		RequestTimeout: timeout,
 		Limiter:        limiter,
-		WorkerClient:   client,
+		WorkerResolver: fixedWorkerResolver(client, nil),
 		Scheduler:      newTestLocalScheduler(t, maxHandlers),
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})

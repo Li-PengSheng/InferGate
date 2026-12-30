@@ -43,8 +43,7 @@ func newC1TestRouter(
 		MaxSSEEventBytes:   DefaultMaxSSEEventBytes,
 		Limiter:            lim,
 		Scheduler:          sched,
-		WorkerClient:       worker,
-		StreamClient:       worker,
+		WorkerResolver:     fixedWorkerResolver(worker, worker),
 		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	if remote != nil {
