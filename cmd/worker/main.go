@@ -26,6 +26,7 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/backend"
 	"github.com/Li-PengSheng/InferGate/internal/config"
+	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
 	"github.com/Li-PengSheng/InferGate/internal/grpcserver"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
@@ -69,9 +70,45 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("load worker config: %w", err)
 	}
 
-	adm, err := worker.NewAdmission(cfg.MaxConcurrency)
+	var (
+		admOpts    []worker.AdmissionOption
+		gpuSampler *gpuguard.Sampler
+		gpuLog     []any
+	)
+	if cfg.GPUGuardEnabled {
+		guard := gpuguard.NewGuard()
+		reader, err := gpuguard.NewReader(cfg.GPUReader, cfg.GPUUUID, logger)
+		if err != nil {
+			return fmt.Errorf("init worker gpu reader: %w", err)
+		}
+		sampler, err := gpuguard.NewSampler(guard, reader, gpuguard.WithSamplerLogger(logger))
+		if err != nil {
+			_ = reader.Close()
+			return fmt.Errorf("init worker gpu sampler: %w", err)
+		}
+		gpuSampler = sampler
+		admOpts = append(admOpts, worker.WithGPUGuard(guard))
+		gpuLog = []any{
+			"gpu_guard_enabled", true,
+			"gpu_uuid", cfg.GPUUUID,
+			"gpu_reader", cfg.GPUReader,
+		}
+	}
+
+	adm, err := worker.NewAdmission(cfg.MaxConcurrency, admOpts...)
 	if err != nil {
+		if gpuSampler != nil {
+			_ = gpuSampler.Close()
+		}
 		return fmt.Errorf("init worker admission: %w", err)
+	}
+	if gpuSampler != nil {
+		// 兜底保证后端初始化或端口绑定提前失败时释放底层 Reader（如 NVML 句柄）。
+		defer func() {
+			if closeErr := gpuSampler.Close(); closeErr != nil {
+				logger.Warn("close worker gpu sampler failed", "err", closeErr)
+			}
+		}()
 	}
 
 	var (
@@ -134,10 +171,34 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		"max_concurrency", cfg.MaxConcurrency,
 		"shutdown_timeout", cfg.ShutdownTimeout.String(),
 	}, backendLog...)
+	logArgs = append(logArgs, gpuLog...)
 	logger.Info("worker listening", logArgs...)
 
-	// 阶段 3：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
-	return serveDual(ctx, adminLn, grpcLn, cfg, adm, exec, logger)
+	// 阶段 3：在端口监听就绪后再启动后台 GPU 采样器。
+	var cancelSampler context.CancelFunc
+	if gpuSampler != nil {
+		var samplerCtx context.Context
+		samplerCtx, cancelSampler = context.WithCancel(context.Background())
+		defer cancelSampler()
+		gpuSampler.Start(samplerCtx)
+	}
+
+	// 阶段 4：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
+	serveErr := serveDual(ctx, adminLn, grpcLn, cfg, adm, exec, logger)
+
+	// 阶段 5：双服务退出后再取消并有界等待后台采样协程结束，随后由上方 defer 关闭底层 Reader。
+	var samplerStopErr error
+	if gpuSampler != nil {
+		cancelSampler()
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), defaultForceReclaimTimeout)
+		defer cancelWait()
+		if err := gpuSampler.Wait(waitCtx); err != nil {
+			logger.Warn("worker gpu sampler did not exit within shutdown budget", "err", err)
+			samplerStopErr = fmt.Errorf("wait worker gpu sampler exit: %w", err)
+		}
+	}
+
+	return errors.Join(serveErr, samplerStopErr)
 }
 
 func serveDual(

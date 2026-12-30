@@ -15,6 +15,7 @@ import (
 	"time"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
@@ -30,6 +31,10 @@ const (
 	ErrorDomainWorker = "infergate.worker"
 	// ErrorReasonCapacityFull 表示 Worker 瞬时在途数达到硬并发上限。
 	ErrorReasonCapacityFull = "CAPACITY_FULL"
+	// ErrorReasonGPUGuard 表示 Worker 显存占比触发高水位保护（>=90% 且尚未回落至 <=85%）。
+	ErrorReasonGPUGuard = "GPU_GUARD"
+	// ErrorReasonGPUStale 表示 Worker 显存保护尚无首样本或有效样本超过 5 秒过期。
+	ErrorReasonGPUStale = "GPU_STALE"
 )
 
 // Option 配置 InferenceServer 的可选运行参数（仅用于可控时钟与强停取消注入）。
@@ -323,23 +328,47 @@ func (s *InferenceServer) mapStreamError(rpcCtx context.Context, sendErr, err er
 }
 
 // GetStatus 返回 Worker 当前的一致性容量快照与 GPU 保护状态。
-// GetStatus 不占用推理名额，瞬时满载时 accepting_requests 仍为 true。
+// GetStatus 不占用推理名额，也不在 RPC 路径同步调用 GPU 硬件；
+// status_sampled_at_unix_ms 与 gpu_sampled_at_unix_ms 严格独立，瞬时满载时 accepting_requests 仍为 true。
 func (s *InferenceServer) GetStatus(ctx context.Context, _ *inferencev1.StatusRequest) (*inferencev1.StatusResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, mapContextError(err)
 	}
 
 	snap := s.admission.Snapshot()
-	return &inferencev1.StatusResponse{
+	resp := &inferencev1.StatusResponse{
 		WorkerId:              s.workerID,
 		MaxConcurrency:        snap.MaxConcurrency,
 		ActiveRequests:        snap.ActiveRequests,
 		AcceptingRequests:     snap.AcceptingRequests,
 		StatusSampledAtUnixMs: s.now().UTC().UnixMilli(),
-		GpuGuardEnabled:       false,
-		GpuGuardState:         inferencev1.GpuGuardState_GPU_GUARD_STATE_DISABLED,
-		// Mock 模式不读取宿主 GPU，显存用量、总量与 GPU 采样时间均保持 nil（缺失语义）。
-	}, nil
+		GpuGuardEnabled:       snap.GPU.Enabled,
+		GpuGuardState:         mapGPUGuardState(snap.GPU.State),
+	}
+	if snap.GPU.Enabled && snap.GPU.HasSample {
+		used := snap.GPU.UsedBytes
+		total := snap.GPU.TotalBytes
+		sampledAtMs := snap.GPU.SampledAt.UTC().UnixMilli()
+		resp.GpuMemoryUsedBytes = &used
+		resp.GpuMemoryTotalBytes = &total
+		resp.GpuSampledAtUnixMs = &sampledAtMs
+	}
+	return resp, nil
+}
+
+func mapGPUGuardState(state gpuguard.State) inferencev1.GpuGuardState {
+	switch state {
+	case gpuguard.StateDisabled:
+		return inferencev1.GpuGuardState_GPU_GUARD_STATE_DISABLED
+	case gpuguard.StateOK:
+		return inferencev1.GpuGuardState_GPU_GUARD_STATE_OK
+	case gpuguard.StatePaused:
+		return inferencev1.GpuGuardState_GPU_GUARD_STATE_PAUSED
+	case gpuguard.StateStale:
+		return inferencev1.GpuGuardState_GPU_GUARD_STATE_STALE
+	default:
+		return inferencev1.GpuGuardState_GPU_GUARD_STATE_UNSPECIFIED
+	}
 }
 
 // validateGenerateRequest 执行 Worker 侧最小必需参数防御性校验。
@@ -369,7 +398,11 @@ func validateGenerateRequest(req *inferencev1.GenerateRequest) error {
 func mapAdmissionError(err error) error {
 	switch {
 	case errors.Is(err, worker.ErrCapacityFull):
-		return capacityFullStatusError()
+		return resourceExhaustedStatusError("worker capacity full", ErrorReasonCapacityFull)
+	case errors.Is(err, worker.ErrGPUGuard):
+		return resourceExhaustedStatusError("worker paused by gpu memory protection", ErrorReasonGPUGuard)
+	case errors.Is(err, worker.ErrGPUStale):
+		return resourceExhaustedStatusError("worker gpu telemetry stale", ErrorReasonGPUStale)
 	case errors.Is(err, worker.ErrDraining):
 		return status.Error(codes.Unavailable, "worker is not accepting requests")
 	default:
@@ -377,12 +410,12 @@ func mapAdmissionError(err error) error {
 	}
 }
 
-// capacityFullStatusError 构造携带 google.rpc.ErrorInfo(reason=CAPACITY_FULL) 的 ResourceExhausted 错误。
+// resourceExhaustedStatusError 构造携带 google.rpc.ErrorInfo 的 ResourceExhausted 错误。
 // 若附加错误详情失败，仍返回标准 ResourceExhausted 状态而非忽略错误。
-func capacityFullStatusError() error {
-	st := status.New(codes.ResourceExhausted, "worker capacity full")
+func resourceExhaustedStatusError(msg, reason string) error {
+	st := status.New(codes.ResourceExhausted, msg)
 	detailed, err := st.WithDetails(&errdetails.ErrorInfo{
-		Reason: ErrorReasonCapacityFull,
+		Reason: reason,
 		Domain: ErrorDomainWorker,
 	})
 	if err != nil {
