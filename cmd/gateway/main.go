@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -33,7 +34,12 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/workerregistry"
 )
 
-const serviceName = "gateway"
+const (
+	serviceName = "gateway"
+	// workerRegistryCloseTimeout 是 HTTP 排空/强停返回后，Registry 等待最后 Lease 与关闭连接的最终有限预算。
+	// 与 httpserver.Serve 使用的 shutdownTimeout 分开；完整停机最坏时长约为二者之和（默认 5s + 2s）。
+	workerRegistryCloseTimeout = 2 * time.Second
+)
 
 // closableWorkerClient 保留既有装配测试使用的接口别名；连接与健康探测生命周期由 workerregistry 唯一持有。
 type closableWorkerClient = workerregistry.Client
@@ -109,12 +115,16 @@ func effectiveWorkers(cfg config.GatewayConfig) []config.WorkerInstanceConfig {
 
 // runWithDeps 是共享 Worker 连接、健康探测与调度器的唯一生命周期所有者。
 //
-// 所有权与关闭顺序保证（defer LIFO）：
-//  1. 创建调度器（本地池初始零实例）与 workerregistry；Registry 统一创建每实例唯一 ClientConn 与探测循环；
-//  2. 通过 Registry.Reconcile 同步静态期望集合；任一客户端创建失败时 Registry 关闭本批已建连接且不注册新实例；
-//  3. 收到停机信号时立即关闭调度器新准入（唤醒未派发队列），并让 Registry 停止协调和健康探测；
-//  4. httpserver.Serve 停止监听并排空在途 HTTP/RPC 请求；
-//  5. 排空后 Registry 等待最后一个 Lease 释放并关闭全部 Worker ClientConn，随后回收调度器与远程客户端。
+// 三条路径的连接所有权与关闭顺序：
+//   - 启动失败：Registry.Reconcile 失败时先关闭本批已建连接；未移交的监听器由调用方关闭，随后按 defer 逆序回收
+//     远程客户端、Registry 与调度器，均不触碰未创建资源。
+//   - 正常退出：停机信号先关闭调度器新准入并令 Registry.Stop 停止协调/探测；httpserver.Serve 在 shutdownTimeout
+//     内排空请求；返回后先释放远程客户端，再在 workerRegistryCloseTimeout 内调用 Registry.Close 等待最后 Lease
+//     并关闭全部 Worker ClientConn，最后关闭调度器。
+//   - 强停：httpserver.Serve 排空超时后取消请求上下文并强关连接；Registry.Close 仍使用独立有限预算，
+//     等到最后 Lease 才正常关闭；预算耗尽则强制断开并返回 ErrCloseTimeout。
+//
+// Registry.Close 的错误会合并进 runWithDeps 的返回值，不因仅记录日志而被吞掉。
 func runWithDeps(
 	ctx context.Context,
 	cfg config.GatewayConfig,
@@ -123,7 +133,7 @@ func runWithDeps(
 	logger *slog.Logger,
 	shutdownTimeout time.Duration,
 	proberOpts ...workerclient.ProberOption,
-) error {
+) (returnErr error) {
 	// 阶段 1b：初始化可选 OpenTelemetry Trace（默认关闭，不依赖 Jaeger；停机时在 HTTP 排空后以独立有界超时关闭）。
 	shutdownTracing, err := observability.InitTracing(ctx, observability.TracingConfig{
 		Enabled:      cfg.OTel.Enabled,
@@ -186,8 +196,11 @@ func runWithDeps(
 		return fmt.Errorf("init worker registry: %w", err)
 	}
 	defer func() {
-		if closeErr := registry.Close(); closeErr != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), workerRegistryCloseTimeout)
+		defer cancel()
+		if closeErr := registry.Close(closeCtx); closeErr != nil {
 			logger.Warn("close worker registry failed", "err", closeErr)
+			returnErr = errors.Join(returnErr, closeErr)
 		}
 	}()
 
@@ -253,7 +266,7 @@ func runWithDeps(
 		return fmt.Errorf("start worker registry: %w", err)
 	}
 	// 收到停机信号时立即停止调度器新准入（唤醒未派发等待者返回 503），并停止协调与健康探测；
-	// 已派发在途请求仍持有 Lease，待 httpserver.Serve 排空后由 registry.Close 回收连接。
+	// 已派发在途请求仍持有 Lease，待 httpserver.Serve 排空/强停返回后由 registry.Close 在有限预算内回收连接。
 	stopOnShutdown := context.AfterFunc(ctx, func() {
 		_ = sched.Close()
 		registry.Stop()

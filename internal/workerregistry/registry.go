@@ -27,6 +27,9 @@ import (
 // ErrStopped 表示协调器已停止，不再接受协调或启动。
 var ErrStopped = errors.New("workerregistry: stopped")
 
+// ErrCloseTimeout 表示 Close 在给定预算内仍未等到旧 Lease 释放，已执行强制连接回收。
+var ErrCloseTimeout = errors.New("workerregistry: close timed out")
+
 // Instance 描述一个期望存在的 Worker 实例；ID 为稳定标识，动态发现场景使用 Pod UID。
 type Instance struct {
 	ID       string
@@ -111,6 +114,10 @@ type Registry struct {
 	ctx     context.Context
 
 	cleanupWG sync.WaitGroup
+	// forceCh 仅在 Close 预算耗尽时关闭，用于解除退休协程对旧探测/Lease drain 的阻塞；
+	// 正常动态摘除不会关闭它，仍严格等待最后 Lease。
+	forceCh   chan struct{}
+	forceOnce sync.Once
 	// closeErrs 收集退休时已关闭连接的错误，由 Close 汇总返回。
 	closeErrs []error
 	closeOnce sync.Once
@@ -122,7 +129,7 @@ var (
 	_ gateway.InstanceHealthReporter = (*Registry)(nil)
 )
 
-// New 创建动态实例协调器；调用方负责在停机时先 Stop、排空在途 HTTP 后再 Close。
+// New 创建动态实例协调器；调用方负责在停机时先 Stop、排空或强停 HTTP 后，以有限预算调用 Close(ctx)。
 func New(cfg Config) (*Registry, error) {
 	if cfg.Scheduler == nil {
 		return nil, errors.New("workerregistry: scheduler must not be nil")
@@ -137,6 +144,7 @@ func New(cfg Config) (*Registry, error) {
 		pending:   make(map[string]*managedInstance),
 		retiring:  make(map[string]*managedInstance),
 		resolver:  make(map[string]*managedInstance),
+		forceCh:   make(chan struct{}),
 	}
 	// Prober 由本包唯一持有：传入空初始集合，后续实例全部经 AddInstance 动态注册。
 	r.prober = workerclient.NewProber(nil, r.onHealth, cfg.ProberOptions...)
@@ -378,11 +386,15 @@ func (r *Registry) Stop() {
 	r.prober.Stop()
 }
 
-// Close 停止并回收全部连接。它必须在 HTTP 在途请求开始排空、调度器已关闭新准入之后调用；
-// 对仍 active 的实例复用退休路径，等待旧探测停止与最后一个 Lease 释放后再关闭连接。
-func (r *Registry) Close() error {
+// Close 在 ctx 预算内停止并回收全部连接。它必须在 HTTP 在途请求开始排空、调度器已关闭新准入之后调用；
+// 对仍 active 的实例复用退休路径：正常路径等待旧探测停止与最后一个 Lease 释放；ctx 耗尽时关闭 forceCh
+// 强制解除退休协程等待并安全回收连接，返回可识别的 ErrCloseTimeout。
+func (r *Registry) Close(ctx context.Context) error {
 	if r == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	r.closeOnce.Do(func() {
 		r.Stop()
@@ -397,8 +409,26 @@ func (r *Registry) Close() error {
 			}
 		}
 		r.mu.Unlock()
-		// 退休清理会等待旧探测停止与最后 Lease 释放；调用方已完成 HTTP 排空，因此这里应可完成。
-		r.cleanupWG.Wait()
+
+		// 退休清理会等待旧探测停止与最后 Lease 释放。正常路径在此严格等待；预算耗尽时通过 forceCh
+		// 解除等待，再等待清理协程完成最终关闭，避免遗留永久阻塞的清理协程。
+		cleanupDone := make(chan struct{})
+		go func() {
+			r.cleanupWG.Wait()
+			close(cleanupDone)
+		}()
+		timedOut := false
+		select {
+		case <-cleanupDone:
+		default:
+			select {
+			case <-cleanupDone:
+			case <-ctx.Done():
+				timedOut = true
+				r.forceOnce.Do(func() { close(r.forceCh) })
+				<-cleanupDone
+			}
+		}
 
 		r.mu.Lock()
 		toClose := make([]*managedInstance, 0, len(r.active)+len(r.pending)+len(r.retiring))
@@ -428,6 +458,9 @@ func (r *Registry) Close() error {
 			if closeErr := inst.close(); closeErr != nil {
 				errs = append(errs, fmt.Errorf("workerregistry: close instance %q: %w", inst.id, closeErr))
 			}
+		}
+		if timedOut {
+			errs = append(errs, fmt.Errorf("%w: %v", ErrCloseTimeout, ctx.Err()))
 		}
 		r.closeErr = errors.Join(errs...)
 	})
@@ -524,11 +557,21 @@ func (r *Registry) retireActiveLocked(inst *managedInstance) error {
 	r.cleanupWG.Add(1)
 	go func() {
 		defer r.cleanupWG.Done()
-		<-probeDone
-		<-drain
+		r.waitForRetirement(probeDone, drain)
 		r.finishRetirement(inst)
 	}()
 	return nil
+}
+
+// waitForRetirement 正常等待旧探测退出与最后 Lease 释放；仅在 Close 预算耗尽后由 forceCh 提前解除。
+func (r *Registry) waitForRetirement(probeDone, drain <-chan struct{}) {
+	for _, ch := range []<-chan struct{}{probeDone, drain} {
+		select {
+		case <-ch:
+		case <-r.forceCh:
+			return
+		}
+	}
 }
 
 // finishRetirement 在旧探测退出且最后 Lease 释放后回收连接并处理同 ID 的 pending 化身。

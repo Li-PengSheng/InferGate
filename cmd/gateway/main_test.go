@@ -620,6 +620,116 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 	}
 }
 
+func TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce(t *testing.T) {
+	// P1-02 Gateway 路径：Handler 忽略请求取消并继续持有 Lease 时，HTTP 强停返回后 Registry.Close
+	// 仍须在有限预算内强制回收连接，并通过 runWithDeps 返回可识别的 ErrCloseTimeout。
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce atomic.Bool
+	var releaseClosed atomic.Bool
+	closeRelease := func() {
+		if releaseClosed.CompareAndSwap(false, true) {
+			close(release)
+		}
+	}
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
+	client.generateFn = func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+		if enteredOnce.CompareAndSwap(false, true) {
+			close(entered)
+		}
+		<-release // 故意忽略请求上下文，模拟强停后仍持有 Lease 的执行中 Handler。
+		out := "late-ok"
+		return &inferencev1.GenerateResponse{
+			Model:        "mock-chat",
+			Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+			FinishReason: "stop",
+		}, nil
+	}
+
+	cfg := testGatewayConfig(rawLn.Addr().String())
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		serveErrCh <- runWithDeps(
+			srvCtx,
+			cfg,
+			func(string) (closableWorkerClient, error) { return client, nil },
+			func(string, string) (net.Listener, error) { return rawLn, nil },
+			discardLogger(),
+			80*time.Millisecond,
+			workerclient.WithProbeInterval(5*time.Millisecond),
+		)
+	}()
+	requestFinished := make(chan struct{})
+	t.Cleanup(func() {
+		cancelSrv()
+		closeRelease()
+		_ = rawLn.Close()
+		select {
+		case <-serveDone:
+		case <-time.After(5 * time.Second):
+		}
+		select {
+		case <-requestFinished:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	client.waitReady(t)
+
+	go func() {
+		defer close(requestFinished)
+		httpClient := &http.Client{Timeout: 10 * time.Second}
+		defer httpClient.CloseIdleConnections()
+		req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+			strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"force-close"}]}`))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		resp, err := httpClient.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-entered:
+	case <-serveDone:
+		t.Fatalf("runWithDeps exited before request entered Generate: %v", <-serveErrCh)
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not enter Generate")
+	}
+	cancelSrv()
+
+	var serveErr error
+	select {
+	case serveErr = <-serveErrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runWithDeps did not return within bounded shutdown window")
+	}
+	if !errors.Is(serveErr, workerregistry.ErrCloseTimeout) {
+		t.Fatalf("runWithDeps() err = %v, want ErrCloseTimeout", serveErr)
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("workerClient.Close() count = %d, want 1 after forced reclaim", got)
+	}
+
+	// 放行仍持有 Lease 的 Handler，验证清理后无阻塞退出。
+	closeRelease()
+	select {
+	case <-requestFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTP handler did not finish after release")
+	}
+}
+
 func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testing.T) {
 	// P1-03 / D2-T03：直接在生产装配路径 runWithDeps 与 staticWorkerResolver 上验证：
 	//   1. 第一条连接创建成功、第二条创建失败时，第一条必须关闭恰好一次；
@@ -680,7 +790,11 @@ func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testin
 		if err != nil {
 			t.Fatalf("workerregistry.New() error = %v", err)
 		}
-		t.Cleanup(func() { _ = resolver.Close() })
+		t.Cleanup(func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = resolver.Close(closeCtx)
+		})
 		if err := resolver.Reconcile([]workerregistry.Instance{{ID: "worker-a", Addr: "127.0.0.1:50051", Capacity: 1}}); err != nil {
 			t.Fatalf("Reconcile error = %v", err)
 		}

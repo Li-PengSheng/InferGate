@@ -189,7 +189,11 @@ func newRegistryTest(t *testing.T, sched *scheduler.Scheduler, factory ClientFac
 	if err != nil {
 		t.Fatalf("workerregistry.New() error = %v", err)
 	}
-	t.Cleanup(func() { _ = reg.Close() })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = reg.Close(ctx)
+	})
 	return reg
 }
 
@@ -837,8 +841,11 @@ func TestRegistryCanceledContextBlocksPendingActivation(t *testing.T) {
 	if pendingClient.closeCountValue() != 0 {
 		t.Fatal("pending client closed before explicit Close")
 	}
-	if err := reg.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	closeErr := reg.Close(closeCtx)
+	closeCancel()
+	if closeErr != nil {
+		t.Fatalf("Close() error = %v", closeErr)
 	}
 	if got := pendingClient.closeCountValue(); got != 1 {
 		t.Fatalf("pending client close count = %d, want 1", got)
@@ -1094,8 +1101,11 @@ func TestRegistryConcurrentReconcileAcquireReleaseAndStop(t *testing.T) {
 	stopRequested.Store(true)
 	reg.Stop()
 	wg.Wait()
-	if err := reg.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	closeErr := reg.Close(closeCtx)
+	closeCancel()
+	if closeErr != nil {
+		t.Fatalf("Close() error = %v", closeErr)
 	}
 	for _, client := range rec.all() {
 		if got := client.closeCountValue(); got != 1 {

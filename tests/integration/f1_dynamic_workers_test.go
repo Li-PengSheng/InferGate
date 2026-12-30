@@ -94,7 +94,11 @@ func TestF1DynamicWorkerLifecycleRealGRPCTCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("workerregistry.New() error = %v", err)
 	}
-	t.Cleanup(func() { _ = registry.Close() })
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = registry.Close(closeCtx)
+	})
 	ctx := context.Background()
 	if err := registry.Start(ctx); err != nil {
 		t.Fatalf("registry.Start() error = %v", err)
@@ -218,7 +222,10 @@ func TestF1DynamicWorkerLifecycleRealGRPCTCP(t *testing.T) {
 
 	// 清理时显式关闭 HTTP 服务与 Registry，确保探测、连接与 goroutine 有界退出。
 	srv.Close()
-	if err := registry.Close(); err != nil {
-		t.Fatalf("registry.Close() error = %v", err)
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+	closeErr := registry.Close(closeCtx)
+	cancelClose()
+	if closeErr != nil {
+		t.Fatalf("registry.Close() error = %v", closeErr)
 	}
 }
