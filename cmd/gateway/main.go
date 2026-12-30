@@ -134,24 +134,6 @@ func runWithDeps(
 	shutdownTimeout time.Duration,
 	proberOpts ...workerclient.ProberOption,
 ) (returnErr error) {
-	// 阶段 1b：初始化可选 OpenTelemetry Trace（默认关闭，不依赖 Jaeger；停机时在 HTTP 排空后以独立有界超时关闭）。
-	shutdownTracing, err := observability.InitTracing(ctx, observability.TracingConfig{
-		Enabled:      cfg.OTel.Enabled,
-		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
-		ServiceName:  cfg.OTel.ServiceName,
-		SampleRatio:  cfg.OTel.SampleRatio,
-	})
-	if err != nil {
-		return fmt.Errorf("init gateway tracing: %w", err)
-	}
-	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), observability.DefaultTracingShutdownTimeout)
-		defer cancel()
-		if shutErr := shutdownTracing(shutCtx); shutErr != nil {
-			logger.Warn("shutdown gateway tracing failed", "err", shutErr)
-		}
-	}()
-
 	workers := effectiveWorkers(cfg)
 
 	// 阶段 2：创建 Gateway 模型池单层有界 FIFO 调度器。本地池接受动态实例且初始零实例；
