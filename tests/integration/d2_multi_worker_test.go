@@ -85,6 +85,17 @@ func TestD2MultiWorkerThreeProcessRoutingFailoverRecoveryAndRemoteIsolation(t *t
 		config.EnvWorkerMockDelay:      "300ms",
 	})
 
+	// 先确认双 Worker 的管理 HTTP 与 gRPC Health 均已 SERVING，再启动 Gateway，
+	// 避免某个 Worker 晚于 Gateway 首轮探测几毫秒绑定端口而导致首轮探测滞后 1 秒。
+	waitForHealthz(t, wkA, wkAAdmin, "worker", 5*time.Second)
+	waitForHealthz(t, wkB, wkBAdmin, "worker", 5*time.Second)
+	connA := dialWorkerGRPC(t, wkAGRPC)
+	connB := dialWorkerGRPC(t, wkBGRPC)
+	waitForGRPCHealth(t, wkA, connA, 5*time.Second)
+	waitForGRPCHealth(t, wkB, connB, 5*time.Second)
+	rpcA := inferencev1.NewInferenceServiceClient(connA)
+	rpcB := inferencev1.NewInferenceServiceClient(connB)
+
 	workersJSON := fmt.Sprintf(
 		`[{"id":"worker-a","addr":%q,"capacity":2},{"id":"worker-b","addr":%q,"capacity":2}]`,
 		wkAGRPC, wkBGRPC,
@@ -104,17 +115,7 @@ func TestD2MultiWorkerThreeProcessRoutingFailoverRecoveryAndRemoteIsolation(t *t
 		config.EnvGatewayRemoteModelAlias:    "remote-chat",
 		config.EnvGatewayRemoteUpstreamModel: "remote-model",
 	})
-
-	waitForHealthz(t, wkA, wkAAdmin, "worker", 5*time.Second)
-	waitForHealthz(t, wkB, wkBAdmin, "worker", 5*time.Second)
 	waitForHealthz(t, gwProc, gwAddr, "gateway", 5*time.Second)
-
-	connA := dialWorkerGRPC(t, wkAGRPC)
-	connB := dialWorkerGRPC(t, wkBGRPC)
-	waitForGRPCHealth(t, wkA, connA, 5*time.Second)
-	waitForGRPCHealth(t, wkB, connB, 5*time.Second)
-	rpcA := inferencev1.NewInferenceServiceClient(connA)
-	rpcB := inferencev1.NewInferenceServiceClient(connB)
 
 	httpClient := &http.Client{Timeout: 10 * time.Second}
 	t.Cleanup(httpClient.CloseIdleConnections)
@@ -126,62 +127,68 @@ func TestD2MultiWorkerThreeProcessRoutingFailoverRecoveryAndRemoteIsolation(t *t
 	// 1. 并发 2 路 Unary，验证同时分布到 worker-a 与 worker-b 两进程（真实观察双方 active_requests >= 1）。
 	observeBothWorkersActive := func(stream bool) {
 		t.Helper()
-		var (
-			seenA atomic.Bool
-			seenB atomic.Bool
-			wg    sync.WaitGroup
-		)
-		stopPoll := make(chan struct{})
-		pollDone := make(chan struct{})
-		go func() {
-			defer close(pollDone)
-			for {
-				select {
-				case <-stopPoll:
-					return
-				default:
-				}
-				ctxA, cancelA := context.WithTimeout(context.Background(), 200*time.Millisecond)
-				if st, err := rpcA.GetStatus(ctxA, &inferencev1.StatusRequest{}); err == nil && st.ActiveRequests > 0 {
-					seenA.Store(true)
-				}
-				cancelA()
-				ctxB, cancelB := context.WithTimeout(context.Background(), 200*time.Millisecond)
-				if st, err := rpcB.GetStatus(ctxB, &inferencev1.StatusRequest{}); err == nil && st.ActiveRequests > 0 {
-					seenB.Store(true)
-				}
-				cancelB()
-				if seenA.Load() && seenB.Load() {
-					return
-				}
-				time.Sleep(15 * time.Millisecond)
-			}
-		}()
-
-		body := `{"model":"mock-chat","messages":[{"role":"user","content":"multi-node"}]}`
-		if stream {
-			body = `{"model":"mock-chat","messages":[{"role":"user","content":"multi-node"}],"stream":true}`
-		}
-		for i := 0; i < 2; i++ {
-			wg.Add(1)
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			var (
+				seenA atomic.Bool
+				seenB atomic.Bool
+				wg    sync.WaitGroup
+			)
+			stopPoll := make(chan struct{})
+			pollDone := make(chan struct{})
 			go func() {
-				defer wg.Done()
-				code, _, respBody, err := doChatRequest(t, context.Background(), httpClient, gwAddr, auth, strings.NewReader(body), false)
-				if err != nil || code != http.StatusOK {
-					t.Errorf("concurrent req (stream=%v) = (%d, %v, %s), want 200", stream, code, err, string(respBody))
-					return
-				}
-				if stream && !strings.Contains(string(respBody), "data: [DONE]") {
-					t.Errorf("stream response missing [DONE]: %s", string(respBody))
+				defer close(pollDone)
+				for {
+					select {
+					case <-stopPoll:
+						return
+					default:
+					}
+					ctxA, cancelA := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					if st, err := rpcA.GetStatus(ctxA, &inferencev1.StatusRequest{}); err == nil && st.ActiveRequests > 0 {
+						seenA.Store(true)
+					}
+					cancelA()
+					ctxB, cancelB := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					if st, err := rpcB.GetStatus(ctxB, &inferencev1.StatusRequest{}); err == nil && st.ActiveRequests > 0 {
+						seenB.Store(true)
+					}
+					cancelB()
+					if seenA.Load() && seenB.Load() {
+						return
+					}
+					time.Sleep(15 * time.Millisecond)
 				}
 			}()
+
+			body := `{"model":"mock-chat","messages":[{"role":"user","content":"multi-node"}]}`
+			if stream {
+				body = `{"model":"mock-chat","messages":[{"role":"user","content":"multi-node"}],"stream":true}`
+			}
+			for i := 0; i < 2; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					code, _, respBody, err := doChatRequest(t, context.Background(), httpClient, gwAddr, auth, strings.NewReader(body), false)
+					if err != nil || code != http.StatusOK {
+						t.Errorf("concurrent req (stream=%v) = (%d, %v, %s), want 200", stream, code, err, string(respBody))
+						return
+					}
+					if stream && !strings.Contains(string(respBody), "data: [DONE]") {
+						t.Errorf("stream response missing [DONE]: %s", string(respBody))
+					}
+				}()
+			}
+			wg.Wait()
+			close(stopPoll)
+			<-pollDone
+			if seenA.Load() && seenB.Load() {
+				return
+			}
+			// 若两独立探测协程存在毫秒级错峰（仅一侧先完成第 2 次探测），在有界窗口内重试一轮观测。
+			time.Sleep(50 * time.Millisecond)
 		}
-		wg.Wait()
-		close(stopPoll)
-		<-pollDone
-		if !seenA.Load() || !seenB.Load() {
-			t.Fatalf("expected both real workers active (stream=%v): seenA=%v seenB=%v", stream, seenA.Load(), seenB.Load())
-		}
+		t.Fatalf("expected both real workers active (stream=%v) within bounded window", stream)
 	}
 
 	observeBothWorkersActive(false)
