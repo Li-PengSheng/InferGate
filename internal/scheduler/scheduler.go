@@ -2,7 +2,7 @@
 //
 // 边界说明：
 //   - 本包仅依赖 Go 标准库，严禁引入 Gin、net/http、gRPC、WorkerClient 或具体模型后端；
-//   - C1 仅按并发容量做严格 FIFO 调度，不提前实现 C3 工作量预算/优先级老化或 D 阶段动态服务发现与健康轮询；
+//   - 本包只维护静态或动态注册实例的本地容量账目，不实现服务发现或健康探测；动态实例由协调层通过 AddInstance/RemoveInstance 更新，探测由 workerclient 负责；
 //   - Gateway 只根据本地 local_reserved 计量每个实例的已预留容量，绝不依赖 Worker 远端 active_requests 快照；
 //   - 每个模型池由单个调度循环 goroutine 串行维护等待队列、超时淘汰与队首派发，不为每个等待请求新建 goroutine，
 //     也不通过带缓冲的提交通道隐式扩大队列容量；
@@ -38,6 +38,10 @@ var (
 	ErrNoAvailableBackend = errors.New("scheduler: no available backend instance")
 	// ErrClosed 表示调度器已进入关闭状态，拒绝新提交并立即唤醒未派发的等待任务。
 	ErrClosed = errors.New("scheduler: closed")
+	// ErrInstanceExists 表示动态注册的实例 ID 已存在（包括等待最后 Lease 释放的 retired 账目）。
+	ErrInstanceExists = errors.New("scheduler: instance already exists")
+	// ErrInstanceNotFound 表示动态查询或删除的实例不在当前账目中。
+	ErrInstanceNotFound = errors.New("scheduler: instance not found")
 )
 
 // UnavailableReason 描述推理实例不可派发的结构化原因，
@@ -85,10 +89,10 @@ type InstanceHealthUpdate struct {
 	GPUValidUntil    time.Time
 }
 
-// InstanceConfig 描述一个物理/逻辑推理实例在 Gateway 侧登记的静态容量账目。
+// InstanceConfig 描述一个物理/逻辑推理实例在 Gateway 侧登记的容量账目。
 // 多个逻辑模型池可通过引用同一 ID 共享该实例的唯一 local_reserved 计数。
 type InstanceConfig struct {
-	// ID 为实例稳定唯一标识（C1 为静态配置 ID，后续 F1 为 Pod UID）。
+	// ID 为实例稳定唯一标识（D2 为静态配置 ID，F1 动态模式为 Pod UID）。
 	ID string
 	// Capacity 为该实例在 Gateway 侧允许预留的最大并发请求数（范围 [1, math.MaxInt32]）。
 	Capacity int
@@ -109,10 +113,13 @@ type PoolConfig struct {
 	// MaxQueueWait 为单次请求在队列中的最长等待时间（QueueCapacity > 0 时必须 > 0；QueueCapacity == 0 时可为 0）。
 	MaxQueueWait time.Duration
 	// Direct 为 true 表示远程直连池（仅受池运行上限约束，不绑定本地 Worker 实例）；
-	// 为 false 表示本地/模拟池，需从 InstanceIDs 绑定的实例中原子预留 local_reserved。
+	// 为 false 表示本地/模拟池，需从静态 InstanceIDs 或动态注册实例中原子预留 local_reserved。
 	Direct bool
 	// InstanceIDs 为本地池绑定的实例 ID 列表（均须在 Config.Instances 中注册，允许与其他池共享）。
 	InstanceIDs []string
+	// DynamicInstances 为 true 时该池不接受静态 InstanceIDs，而是接受 AddInstance 注册的动态实例；
+	// 每个动态实例绑定全部动态池。未设置时保持 C1/D2 的静态绑定语义。
+	DynamicInstances bool
 }
 
 // Config 装配整个 Gateway 调度器的全部实例与模型池定义。
@@ -182,7 +189,11 @@ type instanceAccount struct {
 	healthVersion     uint64
 	statusValidUntil  time.Time
 	gpuValidUntil     time.Time
-	// pools 保存绑定该实例的全部模型池（Scheduler.New 完成后只读），释放时直接遍历唤醒，无需每次分配切片。
+	// retired 为 true 后实例不再接受健康更新或新派发，保留到最后一个 Lease 释放；由 capMu 保护。
+	retired bool
+	// drainCh 在 RemoveInstance 时创建，最后 Lease 释放时关闭；nil 表示尚未 retired。
+	drainCh chan struct{}
+	// pools 在实例发布前确定（New 或 AddInstance 内一次性构建），此后只读；释放时直接遍历唤醒，无需每次分配切片。
 	pools      []*poolState
 	wakeCursor int
 }
@@ -192,7 +203,7 @@ type instanceAccount struct {
 //   - 状态采样时间已超过 5 秒有效截止时间（now.After(statusValidUntil)）-> 不可派发（worker_unavailable）；
 //   - GPU 样本时间已超过 5 秒有效截止时间（now.After(gpuValidUntil)）-> 不可派发（gpu_stale）。
 func (inst *instanceAccount) effectiveAvailabilityLocked(now time.Time) (bool, UnavailableReason) {
-	if !inst.available || inst.capacity <= 0 {
+	if inst.retired || !inst.available || inst.capacity <= 0 {
 		if inst.unavailableReason == UnavailableReasonNone {
 			return false, UnavailableReasonUnavailable
 		}
@@ -314,10 +325,11 @@ type poolState struct {
 	running int
 	queued  int
 	closed  bool
+	// rrCursor 也由 capMu 保护：动态 AddInstance/RemoveInstance 会在 runLoop 之外调整实例切片。
+	rrCursor int
 
 	// 以下字段仅由本池唯一的 runLoop goroutine 串行拥有，不加锁访问。
-	waiters  []*waiter
-	rrCursor int
+	waiters []*waiter
 
 	// submitCh 为无缓冲通道，禁止通过缓冲通道隐式扩大队列容量；由 Submit 发送，runLoop 接收。
 	submitCh chan *waiter
@@ -335,10 +347,30 @@ type Scheduler struct {
 	closed    bool
 	instances map[string]*instanceAccount
 	pools     map[string]*poolState
-	now       func() time.Time
+	// dynamicPools 在 New 完成后只读，列出接受 AddInstance 的池；动态实例绑定其中全部池。
+	dynamicPools []*poolState
+	now          func() time.Time
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
+}
+
+// validateInstanceConfig 集中校验实例 ID、容量与初始不可用原因，供静态 New 与动态 AddInstance 复用。
+func validateInstanceConfig(ic InstanceConfig) (UnavailableReason, error) {
+	if ic.ID == "" {
+		return UnavailableReasonNone, errors.New("scheduler: instance id must not be empty")
+	}
+	if ic.Capacity <= 0 || ic.Capacity > math.MaxInt32 {
+		return UnavailableReasonNone, fmt.Errorf("scheduler: instance %q capacity must be in [1, %d]", ic.ID, math.MaxInt32)
+	}
+	reason := UnavailableReasonNone
+	if ic.Unavailable {
+		reason = ic.UnavailableReason
+		if reason == UnavailableReasonNone {
+			reason = UnavailableReasonUnavailable
+		}
+	}
+	return reason, nil
 }
 
 // New 根据静态配置创建并启动 Scheduler。每个已注册模型池启动一个独立的串行调度循环 goroutine，
@@ -359,21 +391,12 @@ func New(cfg Config) (*Scheduler, error) {
 	}
 
 	for _, ic := range cfg.Instances {
-		if ic.ID == "" {
-			return nil, errors.New("scheduler: instance id must not be empty")
-		}
-		if ic.Capacity <= 0 || ic.Capacity > math.MaxInt32 {
-			return nil, fmt.Errorf("scheduler: instance %q capacity must be in [1, %d]", ic.ID, math.MaxInt32)
+		reason, err := validateInstanceConfig(ic)
+		if err != nil {
+			return nil, err
 		}
 		if _, dup := s.instances[ic.ID]; dup {
 			return nil, fmt.Errorf("scheduler: duplicate instance id %q", ic.ID)
-		}
-		reason := UnavailableReasonNone
-		if ic.Unavailable {
-			reason = ic.UnavailableReason
-			if reason == UnavailableReasonNone {
-				reason = UnavailableReasonUnavailable
-			}
 		}
 		s.instances[ic.ID] = &instanceAccount{
 			id:                ic.ID,
@@ -401,6 +424,12 @@ func New(cfg Config) (*Scheduler, error) {
 		}
 		if pc.Direct && len(pc.InstanceIDs) > 0 {
 			return nil, fmt.Errorf("scheduler: direct pool %q must not bind worker instances", pc.Name)
+		}
+		if pc.Direct && pc.DynamicInstances {
+			return nil, fmt.Errorf("scheduler: direct pool %q must not accept dynamic worker instances", pc.Name)
+		}
+		if pc.DynamicInstances && len(pc.InstanceIDs) > 0 {
+			return nil, fmt.Errorf("scheduler: dynamic pool %q must not bind static instance ids", pc.Name)
 		}
 
 		p := &poolState{
@@ -432,6 +461,9 @@ func New(cfg Config) (*Scheduler, error) {
 		}
 
 		s.pools[pc.Name] = p
+		if pc.DynamicInstances {
+			s.dynamicPools = append(s.dynamicPools, p)
+		}
 	}
 
 	// 所有池与共享实例关联关系冻结后，再启动每个池唯一的调度循环 goroutine：
@@ -445,6 +477,143 @@ func New(cfg Config) (*Scheduler, error) {
 	}
 
 	return s, nil
+}
+
+// AddInstance 将一个新实例原子注册到全部动态模型池。
+// 调用方必须在实例通过连续健康确认前保持 Unavailable=true；本方法只登记账目，不发起探测或拨号。
+// 实例 ID 必须唯一（等待最后 Lease 释放的 retired 账目仍占用 ID）；已关闭的调度器拒绝新增。
+func (s *Scheduler) AddInstance(ic InstanceConfig) error {
+	if s == nil {
+		return ErrClosed
+	}
+	reason, err := validateInstanceConfig(ic)
+	if err != nil {
+		return err
+	}
+	s.capMu.Lock()
+	if s.closed {
+		s.capMu.Unlock()
+		return ErrClosed
+	}
+	if len(s.dynamicPools) == 0 {
+		s.capMu.Unlock()
+		return errors.New("scheduler: no dynamic instance pool registered")
+	}
+	if _, dup := s.instances[ic.ID]; dup {
+		s.capMu.Unlock()
+		return ErrInstanceExists
+	}
+	inst := &instanceAccount{
+		id:                ic.ID,
+		capacity:          ic.Capacity,
+		available:         !ic.Unavailable,
+		unavailableReason: reason,
+		pools:             make([]*poolState, 0, len(s.dynamicPools)),
+	}
+	for _, p := range s.dynamicPools {
+		p.instances = append(p.instances, inst)
+		inst.pools = append(inst.pools, p)
+	}
+	s.instances[ic.ID] = inst
+	pools := inst.pools
+	s.capMu.Unlock()
+	// 初始不可用实例不会改变可用性，但仍唤醒各池，保证调用方传入可用配置时等待者立即被评估。
+	for _, p := range pools {
+		p.signalWake()
+	}
+	return nil
+}
+
+// RemoveInstance 在单一 capMu 临界区内把实例从所有绑定池和可派发集合移除，并返回一个在最后一个 Lease
+// 释放时关闭的 drain channel。删除后实例保留原 Lease 的容量账目、解析能力与连接，直到 drain 完成；
+// 本方法不关闭连接，也不清除任何尚未释放的 local_reserved。重复删除 retired 实例返回同一个 channel。
+func (s *Scheduler) RemoveInstance(id string) (<-chan struct{}, error) {
+	if s == nil {
+		return nil, ErrInstanceNotFound
+	}
+	s.capMu.Lock()
+	inst, ok := s.instances[id]
+	if !ok {
+		s.capMu.Unlock()
+		return nil, ErrInstanceNotFound
+	}
+	if inst.retired {
+		ch := inst.drainCh
+		s.capMu.Unlock()
+		return ch, nil
+	}
+	inst.retired = true
+	inst.available = false
+	inst.unavailableReason = UnavailableReasonUnavailable
+	inst.statusValidUntil = time.Time{}
+	inst.gpuValidUntil = time.Time{}
+	for _, p := range inst.pools {
+		p.removeInstanceLocked(inst)
+	}
+	ch := make(chan struct{})
+	inst.drainCh = ch
+	if inst.localReserved == 0 {
+		delete(s.instances, id)
+		close(ch)
+	}
+	pools := inst.pools
+	s.capMu.Unlock()
+	for _, p := range pools {
+		p.signalWake()
+	}
+	return ch, nil
+}
+
+// UpdateInstanceCapacity 在 capMu 内更新活跃实例容量，保留健康状态、排队顺序与既有 local_reserved。
+// 降容不会抢占在途请求；只有 local_reserved 低于新容量时才允许继续派发。
+func (s *Scheduler) UpdateInstanceCapacity(id string, capacity int) error {
+	if s == nil {
+		return ErrInstanceNotFound
+	}
+	if capacity <= 0 || capacity > math.MaxInt32 {
+		return fmt.Errorf("scheduler: instance %q capacity must be in [1, %d]", id, math.MaxInt32)
+	}
+	s.capMu.Lock()
+	if s.closed {
+		s.capMu.Unlock()
+		return ErrClosed
+	}
+	inst, ok := s.instances[id]
+	if !ok || inst.retired {
+		s.capMu.Unlock()
+		return ErrInstanceNotFound
+	}
+	inst.capacity = capacity
+	pools := inst.pools
+	s.capMu.Unlock()
+	for _, p := range pools {
+		p.signalWake()
+	}
+	return nil
+}
+
+// removeInstanceLocked 在已持有 capMu 时从池实例切片移除实例并调整轮转游标，保持其余实例顺序不变。
+func (p *poolState) removeInstanceLocked(inst *instanceAccount) {
+	for i, candidate := range p.instances {
+		if candidate != inst {
+			continue
+		}
+		n := len(p.instances)
+		copy(p.instances[i:], p.instances[i+1:])
+		p.instances[n-1] = nil
+		p.instances = p.instances[:n-1]
+		if len(p.instances) == 0 {
+			p.rrCursor = 0
+			return
+		}
+		if i < p.rrCursor {
+			p.rrCursor--
+		}
+		if p.rrCursor >= len(p.instances) {
+			p.rrCursor = 0
+		}
+		return
+	}
 }
 
 // Submit 向指定模型池提交一次推理执行申请，阻塞等待直至原子取得 Lease、被拒绝、排队超时、总超时、取消或调度器关闭。
@@ -599,12 +768,13 @@ func (s *Scheduler) UpdateInstanceHealth(instanceID string, update InstanceHealt
 	if s == nil {
 		return false
 	}
-	inst, ok := s.instances[instanceID]
-	if !ok {
-		return false
-	}
 
 	s.capMu.Lock()
+	inst, ok := s.instances[instanceID]
+	if !ok || inst.retired {
+		s.capMu.Unlock()
+		return false
+	}
 	if update.Version > 0 && update.Version <= inst.healthVersion {
 		s.capMu.Unlock()
 		return false
@@ -644,11 +814,12 @@ func (s *Scheduler) InstanceSnapshot(instanceID string) (InstanceSnapshot, bool)
 	if s == nil {
 		return InstanceSnapshot{}, false
 	}
+	s.capMu.Lock()
 	inst, ok := s.instances[instanceID]
 	if !ok {
+		s.capMu.Unlock()
 		return InstanceSnapshot{}, false
 	}
-	s.capMu.Lock()
 	avail, _ := inst.effectiveAvailabilityLocked(s.now())
 	snap := InstanceSnapshot{
 		ID:            inst.id,
@@ -678,6 +849,15 @@ func (p *poolState) releaseLease(inst *instanceAccount) {
 		if inst.localReserved > 0 {
 			inst.localReserved--
 		}
+		// 删除实例只在最后一个 Lease 释放后回收账目；关闭 drain 前先删除 map 项，
+		// 保证等待者被唤醒后重新注册同 ID 时不会与旧账目竞争。
+		if inst.retired && inst.localReserved == 0 && inst.drainCh != nil {
+			if cur, ok := p.sched.instances[inst.id]; ok && cur == inst {
+				delete(p.sched.instances, inst.id)
+			}
+			close(inst.drainCh)
+			inst.drainCh = nil
+		}
 		if n := len(inst.pools); n > 0 {
 			start = inst.wakeCursor % n
 			inst.wakeCursor = (start + 1) % n
@@ -689,7 +869,7 @@ func (p *poolState) releaseLease(inst *instanceAccount) {
 		p.signalWake()
 		return
 	}
-	// inst.pools 在 Scheduler.New 完成后不可变，锁外直接按轮转起点非阻塞发送唤醒，避免每次释放分配切片；
+	// inst.pools 在实例发布（New 或 AddInstance）后不可变，锁外直接按轮转起点非阻塞发送唤醒，避免每次释放分配切片；
 	// 轮转仅用于避免固定偏向同一池，不宣称构成严格的跨池公平或绝对无饥饿保证。
 	for i := range inst.pools {
 		inst.pools[(start+i)%len(inst.pools)].signalWake()
