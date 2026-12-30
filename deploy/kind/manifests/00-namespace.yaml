@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: infergate
+  labels:
+    app.kubernetes.io/name: infergate
+    app.kubernetes.io/part-of: infergate-f1
