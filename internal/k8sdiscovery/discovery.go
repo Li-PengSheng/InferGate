@@ -208,15 +208,23 @@ func (d *Discoverer) Start(ctx context.Context) error {
 	defer cancelSync()
 	synced := cache.WaitForCacheSync(syncCtx.Done(), d.informer.HasSynced)
 	if !synced || runCtx.Err() != nil {
+		// 必须在清理前保存原始原因：后续 cancel() 会把 runCtx.Err() 改写为 context.Canceled，
+		// 若清理后再读取，同步超时会被误归因为父 Context 取消。syncCtx 由 runCtx 派生，
+		// 父 Context 的取消/截止时间优先级高于本地同步超时。
+		parentErr := runCtx.Err()
+		syncErr := syncCtx.Err()
 		// 协调循环尚未启动，归还其预留计数；取消 runCtx 并停止 informer 后等待监听协程退出。
 		d.wg.Done()
 		cancel()
 		d.stopInformer()
 		d.wg.Wait()
-		if err := runCtx.Err(); err != nil {
-			return fmt.Errorf("k8sdiscovery: wait for EndpointSlice cache sync: %w", err)
+		if parentErr != nil {
+			return fmt.Errorf("k8sdiscovery: wait for EndpointSlice cache sync: parent context ended: %w", parentErr)
 		}
-		return fmt.Errorf("k8sdiscovery: wait for EndpointSlice cache sync: timed out after %s", d.syncTimeout)
+		if syncErr != nil {
+			return fmt.Errorf("k8sdiscovery: wait for EndpointSlice cache sync timed out after %s: %w", d.syncTimeout, syncErr)
+		}
+		return fmt.Errorf("k8sdiscovery: wait for EndpointSlice cache sync aborted after %s", d.syncTimeout)
 	}
 
 	go func() {

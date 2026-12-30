@@ -262,6 +262,12 @@ func TestDiscovererStartSyncFailuresAreBoundedAndCleaned(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "cache sync") {
 			t.Fatalf("Start() error = %v, want cache sync error", err)
 		}
+		if !strings.Contains(err.Error(), "timed out") || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Start() error = %v, want explicit sync timeout attribution (deadline exceeded)", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("Start() error = %v, sync timeout must not be attributed to a canceled parent context", err)
+		}
 		if elapsed := time.Since(started); elapsed > 2*time.Second {
 			t.Fatalf("Start() took %s, want bounded sync timeout", elapsed)
 		}
@@ -283,6 +289,9 @@ func TestDiscovererStartSyncFailuresAreBoundedAndCleaned(t *testing.T) {
 		err := d.Start(ctx)
 		if err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("Start() error = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "canceled") {
+			t.Fatalf("Start() error = %v, want canceled parent context attribution", err)
 		}
 		d.Stop()
 		if sets := rec.recorded(); len(sets) != 0 {
