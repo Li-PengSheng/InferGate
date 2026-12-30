@@ -259,6 +259,9 @@ Prometheus 按配置中的池、操作、有限状态和原因分类。禁用请
  
 Gateway 与 Worker 使用 otelgrpc 和一致的 TraceContext 传播配置。分别统计 RPC 建流、首个有效内容和整个 Recv 生命周期，成功必须读到合法终帧和正常 EOF。Worker 暴露活跃执行数、过载拒绝、显存保护和执行耗时。验收时同一条 Trace 能串联入口、排队、gRPC Client、Server 与执行器。
 
+- Gateway 通过独立内部管理端口 `INFERGATE_GATEWAY_ADMIN_ADDR`（默认 `127.0.0.1:9092`，禁止与 `INFERGATE_GATEWAY_HTTP_ADDR` 相同）提供 `GET /metrics`，公开业务端口严禁暴露 `/metrics`。Worker 复用已有管理端口 `INFERGATE_WORKER_ADMIN_ADDR`（默认 `:9091`）提供 `GET /metrics`。
+- OpenTelemetry 通过 `INFERGATE_OTEL_ENABLED`（默认 `false`）、`INFERGATE_OTEL_EXPORTER_OTLP_ENDPOINT`（启用时默认 `127.0.0.1:4317`，明文 OTLP gRPC）、`INFERGATE_OTEL_SERVICE_NAME`（默认 `infergate-gateway` / `infergate-worker`）与 `INFERGATE_OTEL_SAMPLE_RATIO`（默认 `1.0`，范围 `[0, 1]`）配置；未启用时不连接外部收集器。`otelgrpc` 仅传播 W3C `TraceContext`，过滤 `/grpc.health.v1.Health/` 与 `GetStatus` 探测噪声；流式增量通过首内容/首工具 Span Event 记录，不为每个 token 创建独立 Span。
+
 ### 本地 pprof 诊断（D3.1，待实现）
 
 Gateway 与 Worker 独立开关，默认关闭。显式启用时只允许独立的回环地址监听器和专用 ServeMux，分别指定端口。业务 API、管理端口、Ingress 和 Service 不暴露 /debug/pprof/。进程停机时关闭诊断服务。验收需同时检查关闭状态、启用后的端口隔离和退出后端口释放。
