@@ -64,6 +64,10 @@ var allConfigEnvKeys = []string{
 	EnvWorkerGPUGuardEnabled,
 	EnvWorkerGPUUUID,
 	EnvWorkerGPUReader,
+	EnvGatewayPProfEnabled,
+	EnvGatewayPProfAddr,
+	EnvWorkerPProfEnabled,
+	EnvWorkerPProfAddr,
 	EnvOTelEnabled,
 	EnvOTelExporterOTLPEndpoint,
 	EnvOTelServiceName,
@@ -327,6 +331,10 @@ func defaultGatewayConfigForTest() GatewayConfig {
 			ServiceName:  "infergate-gateway",
 			SampleRatio:  DefaultOTelSampleRatio,
 		},
+		PProf: PProfConfig{
+			Enabled: DefaultGatewayPProfEnabled,
+			Addr:    DefaultGatewayPProfAddr,
+		},
 	}
 }
 
@@ -391,6 +399,10 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 					OTLPEndpoint: DefaultOTelOTLPEndpoint,
 					ServiceName:  "infergate-gateway",
 					SampleRatio:  DefaultOTelSampleRatio,
+				},
+				PProf: PProfConfig{
+					Enabled: DefaultGatewayPProfEnabled,
+					Addr:    DefaultGatewayPProfAddr,
 				},
 			},
 		},

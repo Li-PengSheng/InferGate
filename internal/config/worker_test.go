@@ -177,6 +177,12 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 					SampleRatio:  DefaultOTelSampleRatio,
 				}
 			}
+			if tc.want.PProf == (PProfConfig{}) {
+				tc.want.PProf = PProfConfig{
+					Enabled: DefaultWorkerPProfEnabled,
+					Addr:    DefaultWorkerPProfAddr,
+				}
+			}
 			if got != tc.want {
 				t.Fatalf("LoadWorker() = %+v, want %+v", got, tc.want)
 			}

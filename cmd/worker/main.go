@@ -202,6 +202,17 @@ func runWithConfig(
 		return fmt.Errorf("listen worker grpc on %s: %w", cfg.GRPCAddr, err)
 	}
 
+	var pprofLn net.Listener
+	if cfg.PProf.Enabled {
+		pprofLn, err = net.Listen("tcp", cfg.PProf.Addr)
+		if err != nil {
+			_ = adminLn.Close()
+			_ = grpcLn.Close()
+			return fmt.Errorf("listen worker pprof http on %s: %w", cfg.PProf.Addr, err)
+		}
+		defer func() { _ = pprofLn.Close() }()
+	}
+
 	logArgs := append([]any{
 		"service", serviceName,
 		"worker_id", cfg.WorkerID,
@@ -211,6 +222,9 @@ func runWithConfig(
 		"shutdown_timeout", cfg.ShutdownTimeout.String(),
 	}, backendLog...)
 	logArgs = append(logArgs, gpuLog...)
+	if pprofLn != nil {
+		logArgs = append(logArgs, "pprof_addr", pprofLn.Addr().String())
+	}
 	logger.Info("worker listening", logArgs...)
 
 	// 阶段 3：在端口监听就绪后再启动后台 GPU 采样器。
@@ -229,9 +243,30 @@ func runWithConfig(
 	adminMux := httpserver.NewHealthMux(serviceName)
 	adminMux.Handle("GET /metrics", workerMetrics.Handler())
 
+	// 可选的独立 pprof 诊断服务：仅在配置开启时启动；停机时立即关闭，
+	// 不等待长时间 CPU profile 等诊断请求完成，避免拖延 Worker 业务排空与进程退出。
+	serveCtx := ctx
+	var (
+		pprofErrCh  chan error
+		cancelPProf context.CancelFunc
+	)
+	if pprofLn != nil {
+		var cancel context.CancelFunc
+		serveCtx, cancel = context.WithCancel(ctx)
+		cancelPProf = cancel
+		pprofErrCh = make(chan error, 1)
+		go func() {
+			err := httpserver.ServeDiagnostics(serveCtx, pprofLn, observability.NewPProfMux(), logger)
+			if err != nil {
+				cancel()
+			}
+			pprofErrCh <- err
+		}()
+	}
+
 	// 阶段 4：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
 	serveErr := serveDualWithConfig(
-		ctx,
+		serveCtx,
 		adminLn,
 		grpcLn,
 		adminMux,
@@ -242,6 +277,12 @@ func runWithConfig(
 		forceReclaimTimeout,
 		grpcserver.WithMetrics(workerMetrics),
 	)
+	if cancelPProf != nil {
+		cancelPProf()
+		if pprofErr := <-pprofErrCh; pprofErr != nil {
+			serveErr = errors.Join(serveErr, pprofErr)
+		}
+	}
 
 	// 阶段 5：双服务退出后取消采样协程并在有界预算内等待其退出及完成 Reader 关闭；
 	// 若超时则直接返回错误退出，不再同步调用 Reader.Close()，保证停机总时长严格有界。

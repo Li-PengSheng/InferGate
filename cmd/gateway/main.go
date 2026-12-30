@@ -318,6 +318,18 @@ func runWithDeps(
 		}
 	}
 
+	var pprofLn net.Listener
+	if cfg.PProf.Enabled {
+		pprofLn, err = listen("tcp", cfg.PProf.Addr)
+		if err != nil {
+			_ = ln.Close()
+			if adminLn != nil {
+				_ = adminLn.Close()
+			}
+			return fmt.Errorf("listen gateway pprof http on %s: %w", cfg.PProf.Addr, err)
+		}
+	}
+
 	// 收到停机信号时立即停止调度器新准入（唤醒未派发等待者返回 503）并停止健康探测，
 	// 已派发在途请求仍持有 Lease 并在 httpserver.Serve 排空窗口内完成退出。
 	stopOnShutdown := context.AfterFunc(ctx, func() {
@@ -339,6 +351,7 @@ func runWithDeps(
 		gwMetrics,
 		ln,
 		adminLn,
+		pprofLn,
 		logger,
 		shutdownTimeout,
 	)
@@ -356,6 +369,7 @@ func serveGateway(
 	gwMetrics *observability.GatewayMetrics,
 	ln net.Listener,
 	adminLn net.Listener,
+	pprofLn net.Listener,
 	logger *slog.Logger,
 	shutdownTimeout time.Duration,
 ) error {
@@ -364,6 +378,9 @@ func serveGateway(
 		_ = ln.Close()
 		if adminLn != nil {
 			_ = adminLn.Close()
+		}
+		if pprofLn != nil {
+			_ = pprofLn.Close()
 		}
 		return fmt.Errorf("init handler limiter: %w", err)
 	}
@@ -451,41 +468,75 @@ func serveGateway(
 		if adminLn != nil {
 			_ = adminLn.Close()
 		}
+		if pprofLn != nil {
+			_ = pprofLn.Close()
+		}
 		return fmt.Errorf("init gateway router: %w", err)
 	}
 
 	if adminLn != nil {
 		logFields = append(logFields, "admin_addr", adminLn.Addr().String())
 	}
+	if pprofLn != nil {
+		logFields = append(logFields, "pprof_addr", pprofLn.Addr().String())
+	}
 	// 启动日志仅记录脱敏后的运行参数，严禁打印 cfg.APIKey、cfg.Remote.APIKey 或整个 cfg 结构体。
 	logger.Info("gateway listening", logFields...)
-
-	if adminLn == nil {
-		return httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
-	}
-
-	// 复用已有 httpserver.Serve 并发运行公开推理 HTTP 与内部管理 HTTP（仅暴露 /metrics 与 /healthz，绝不挂 pprof）：
-	// 任一服务异常退出时通过 serveCtx 立即触发另一端优雅停机，返回前必定等待两端协程均已退出。
-	adminMux := httpserver.NewHealthMux(serviceName)
-	adminMux.Handle("GET /metrics", gwMetrics.Handler())
 
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 
-	adminErrCh := make(chan error, 1)
-	go func() {
-		err := httpserver.Serve(serveCtx, adminLn, adminMux, logger, shutdownTimeout)
-		if err != nil {
-			cancelServe()
-		}
-		adminErrCh <- err
-	}()
-
-	pubErr := httpserver.Serve(serveCtx, ln, router, logger, shutdownTimeout)
-	cancelServe()
-	adminErr := <-adminErrCh
-	if pubErr != nil {
-		return pubErr
+	// 可选的独立 pprof 诊断服务：仅在配置开启时启动，收到停机信号或任一 HTTP 服务异常时
+	// 立即关闭，不等待长时间 CPU profile 等诊断请求完成，避免拖延业务停机。
+	var (
+		pprofErrCh  chan error
+		cancelPProf context.CancelFunc
+	)
+	if pprofLn != nil {
+		pprofCtx, cancel := context.WithCancel(serveCtx)
+		cancelPProf = cancel
+		pprofErrCh = make(chan error, 1)
+		go func() {
+			err := httpserver.ServeDiagnostics(pprofCtx, pprofLn, observability.NewPProfMux(), logger)
+			if err != nil {
+				cancelServe()
+			}
+			pprofErrCh <- err
+		}()
 	}
-	return adminErr
+
+	// 公开推理 HTTP 与可选内部管理 HTTP 仍复用现有 Serve：任一服务异常退出时通过 serveCtx
+	// 立即触发其他服务优雅停机，返回前必定等待全部服务协程均已退出。
+	var firstErr error
+	if adminLn != nil {
+		adminMux := httpserver.NewHealthMux(serviceName)
+		adminMux.Handle("GET /metrics", gwMetrics.Handler())
+		adminErrCh := make(chan error, 1)
+		go func() {
+			err := httpserver.Serve(serveCtx, adminLn, adminMux, logger, shutdownTimeout)
+			if err != nil {
+				cancelServe()
+			}
+			adminErrCh <- err
+		}()
+		if err := httpserver.Serve(serveCtx, ln, router, logger, shutdownTimeout); err != nil {
+			firstErr = err
+		}
+		cancelServe()
+		if err := <-adminErrCh; err != nil && firstErr == nil {
+			firstErr = err
+		}
+	} else {
+		if err := httpserver.Serve(serveCtx, ln, router, logger, shutdownTimeout); err != nil {
+			firstErr = err
+		}
+		cancelServe()
+	}
+	if pprofErrCh != nil {
+		cancelPProf()
+		if err := <-pprofErrCh; err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
