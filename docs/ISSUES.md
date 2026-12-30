@@ -36,7 +36,7 @@
 
 ### D2-05 · P2 · RouterConfig 旧单节点字段仅由历史测试使用
 
-**状态**　已在 C2/C4 阶段清理收敛（`83d65c4`），待复核关闭。
+**状态**　已在 C2/C4 阶段清理收敛并通过 GPT 复核关闭（`83d65c4`、`3f35f24`）。
 
 **说明**　`RouterConfig.WorkerClient`、`StreamClient` 与 `legacySingleWorkerResolver` 已从生产 [router.go](../internal/gateway/router.go) 移除，8 个历史测试文件统一迁移至 `internal/gateway/router_test.go` 的测试辅助函数 `fixedWorkerResolver`；同时 `3f35f24` 移除了无生产调用的 `Scheduler.SetInstanceAvailable`、`Prober.ProbeOnce` 与 `Prober.IsAvailable`。
 
