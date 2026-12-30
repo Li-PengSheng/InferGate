@@ -2,6 +2,7 @@ package workerclient
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -17,6 +18,13 @@ const (
 	DefaultGPUStaleAfter         = 5 * time.Second
 	DefaultMaxFutureSkew         = 5 * time.Second
 	RequiredConsecutiveSuccesses = 2
+)
+
+var (
+	// ErrProberStopped 表示 Prober 已 Stop 或其父上下文已取消，拒绝新增实例。
+	ErrProberStopped = errors.New("workerclient: prober stopped")
+	// ErrProbeInstanceExists 表示同 ID 实例仍在探测或在删除清理中，暂不能重新加入。
+	ErrProbeInstanceExists = errors.New("workerclient: probe instance already exists")
 )
 
 // HealthReason 描述实例不可派发的结构化原因，供装配层一对一映射到 Scheduler.UnavailableReason。
@@ -90,14 +98,19 @@ type instanceProbeState struct {
 	available          bool
 	reason             HealthReason
 	lastWorkerID       string
+	// 以下生命周期字段由 Prober.lifeMu 保护。
+	started bool
+	removed bool
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
-// Prober 为每个静态 Worker 实例运行独立、可取消的串行健康探测循环。
+// Prober 为每个已注册 Worker 实例运行独立、可取消的串行健康探测循环，并支持 Start 后 AddInstance/RemoveInstance。
 //
 // 并发与竞态边界：
 //   - 每实例一个独立 goroutine，慢节点绝不串行拖住其他健康节点，同一实例的探测绝不重叠；
-//   - 探测发出前在锁内读取 startEpoch；推理 RPC 遭遇真实可用性故障时调用 ReportFailure 递增 epoch
-//     并立即通知调度器隔离；若旧探测在故障之后才返回成功，因 epoch != startEpoch 直接丢弃，杜绝覆盖新故障；
+//   - 探测发出前在锁内读取 version；推理 RPC 遭遇真实可用性故障时调用 ReportFailure 递增 version
+//     并立即通知调度器隔离；若旧探测在故障之后才返回成功，因 version 已变化直接丢弃，杜绝覆盖新故障；
 //   - 停机时调用 Stop()：先置 stopped=true 禁止任何晚到探测重新开放实例，再取消探测上下文并 wg.Wait() 有界退出。
 type Prober struct {
 	instances map[string]*instanceProbeState
@@ -113,11 +126,13 @@ type Prober struct {
 	lifeMu  sync.Mutex
 	started bool
 	stopped bool
+	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 }
 
-// NewProber 创建静态实例集合的健康探测器。所有实例初始均为未就绪（available=false），
+// NewProber 创建初始实例集合的健康探测器；后续可通过 AddInstance/RemoveInstance 动态调整。
+// 所有实例初始均为未就绪（available=false），
 // 必须连续通过 RequiredConsecutiveSuccesses（2 次）完整探测（Health SERVING + 有效 GetStatus）后才开放接流。
 func NewProber(targets map[string]ProbeTarget, onChange AvailabilityCallback, opts ...ProberOption) *Prober {
 	p := &Prober{
@@ -145,25 +160,128 @@ func NewProber(targets map[string]ProbeTarget, onChange AvailabilityCallback, op
 	return p
 }
 
-// Start 为每个静态实例启动一个独立的后台探测 goroutine。
-// 退出条件：父 ctx 取消或调用 Stop()；所有协程退出由 Stop() 内的 wg.Wait() 等待回收。
+// Start 为当前已注册实例启动独立的后台探测 goroutine。
+// 退出条件：父 ctx 取消、单实例 RemoveInstance 或 Stop()；所有协程退出由 Stop() 内的 wg.Wait() 等待回收。
 func (p *Prober) Start(ctx context.Context) {
 	p.lifeMu.Lock()
 	if p.started || p.stopped {
 		p.lifeMu.Unlock()
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	p.started = true
 	probeCtx, cancel := context.WithCancel(ctx)
+	p.ctx = probeCtx
 	p.cancel = cancel
 	for _, inst := range p.instances {
-		p.wg.Add(1)
-		go func(st *instanceProbeState) {
-			defer p.wg.Done()
-			p.runInstanceLoop(probeCtx, st)
-		}(inst)
+		if inst.removed {
+			continue
+		}
+		p.startInstanceLocked(probeCtx, inst)
 	}
 	p.lifeMu.Unlock()
+}
+
+// AddInstance 在运行期间注册一个新实例。若 Start 已调用则立即启动该实例的独立探测循环；
+// Start 之前可登记目标，Stop 之后拒绝新增；同 ID 的旧实例尚未完成删除清理时拒绝复用，避免旧探测回调污染新实例。
+// 返回 nil 只表示探测循环已登记/启动，不代表实例健康。
+func (p *Prober) AddInstance(instanceID string, target ProbeTarget) error {
+	if p == nil {
+		return ErrProberStopped
+	}
+	if instanceID == "" {
+		return errors.New("workerclient: probe instance id must not be empty")
+	}
+	if target == nil {
+		return errors.New("workerclient: probe target must not be nil")
+	}
+	p.lifeMu.Lock()
+	defer p.lifeMu.Unlock()
+	if p.stopped || (p.started && p.ctx != nil && p.ctx.Err() != nil) {
+		return ErrProberStopped
+	}
+	if _, dup := p.instances[instanceID]; dup {
+		return ErrProbeInstanceExists
+	}
+	st := &instanceProbeState{id: instanceID, target: target, reason: ReasonUnavailable}
+	p.instances[instanceID] = st
+	if p.started {
+		p.startInstanceLocked(p.ctx, st)
+	}
+	return nil
+}
+
+// RemoveInstance 取消指定实例的探测循环并返回一个在该循环完全退出后关闭的 channel。
+// 第二个返回值表示调用方看到的实例是否存在。已启动实例在旧循环退出前仍保留 map 项，
+// 因此同 ID 不能立即重新加入；未启动实例可直接移除并返回已关闭 channel。
+// 本方法只停止探测，不关闭任何 Worker 连接或清除调度器账目。
+func (p *Prober) RemoveInstance(instanceID string) (<-chan struct{}, bool) {
+	if p == nil {
+		return nil, false
+	}
+	p.lifeMu.Lock()
+	st, ok := p.instances[instanceID]
+	if !ok {
+		p.lifeMu.Unlock()
+		return nil, false
+	}
+	if !st.started {
+		delete(p.instances, instanceID)
+		ch := make(chan struct{})
+		close(ch)
+		p.lifeMu.Unlock()
+		return ch, true
+	}
+	if st.removed {
+		ch := st.done
+		p.lifeMu.Unlock()
+		return ch, true
+	}
+	st.removed = true
+	if st.cancel != nil {
+		st.cancel()
+	}
+	if st.done == nil {
+		delete(p.instances, instanceID)
+		ch := make(chan struct{})
+		close(ch)
+		p.lifeMu.Unlock()
+		return ch, true
+	}
+	ch := st.done
+	select {
+	case <-st.done:
+		// 循环可能在 Remove 之前已经退出；此时由其清理逻辑查询到 removed 的时机已过，需在此删除。
+		delete(p.instances, instanceID)
+	default:
+	}
+	p.lifeMu.Unlock()
+	return ch, true
+}
+
+// startInstanceLocked 在已持有 lifeMu 时创建实例独立上下文并启动探测循环。
+// 循环退出时先删除 removed 实例的 map 项再关闭 done；wg.Add 与 Stop 的 wg.Wait 由 lifeMu 串行化。
+func (p *Prober) startInstanceLocked(parent context.Context, st *instanceProbeState) {
+	instanceCtx, cancel := context.WithCancel(parent)
+	st.cancel = cancel
+	st.done = make(chan struct{})
+	st.started = true
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		defer func() {
+			p.lifeMu.Lock()
+			if cur, ok := p.instances[st.id]; ok && cur == st && st.removed {
+				delete(p.instances, st.id)
+			}
+			// done 与 map 项在同一 lifeMu 临界区完成发布，RemoveInstance 不会观察到「已判断 done 未关闭但 map 项永久残留」的中间态。
+			close(st.done)
+			p.lifeMu.Unlock()
+		}()
+		p.runInstanceLoop(instanceCtx, st)
+	}()
 }
 
 // Stop 立即阻止后续任何探测结果重新开放实例，取消全部探测循环并等待所有探测协程退出。
@@ -186,7 +304,9 @@ func (p *Prober) Stop() {
 //   - 清零 consecutiveSuccess 并标记 available=false；
 //   - 同步调用 onChange 通知调度器停派，调用方应在归还 Lease 之前调用本方法，避免故障节点被队首立即重选。
 func (p *Prober) ReportFailure(instanceID string, reason HealthReason) {
+	p.lifeMu.Lock()
 	st, ok := p.instances[instanceID]
+	p.lifeMu.Unlock()
 	if !ok {
 		return
 	}
@@ -202,7 +322,7 @@ func (p *Prober) ReportFailure(instanceID string, reason HealthReason) {
 	st.reason = reason
 	st.mu.Unlock()
 
-	p.notify(instanceID, HealthUpdate{
+	p.notify(st, HealthUpdate{
 		Version:   ver,
 		Available: false,
 		Reason:    reason,
@@ -323,7 +443,7 @@ func (p *Prober) probeInstance(ctx context.Context, st *instanceProbeState) {
 	st.mu.Unlock()
 
 	if shouldNotify {
-		p.notify(st.id, update)
+		p.notify(st, update)
 	}
 }
 
@@ -397,13 +517,17 @@ func (p *Prober) isStopped() bool {
 	return p.stopped
 }
 
-func (p *Prober) notify(instanceID string, update HealthUpdate) {
+func (p *Prober) notify(st *instanceProbeState, update HealthUpdate) {
 	if p.onChange == nil {
 		return
 	}
-	// 停机后再也不允许将实例重新开放给调度器。
-	if update.Available && p.isStopped() {
+	// 停机后再也不允许将实例重新开放给调度器；已 Remove 或已被新实例替换的旧状态也禁止发布。
+	p.lifeMu.Lock()
+	current := p.instances[st.id] == st && !st.removed
+	stopped := p.stopped
+	p.lifeMu.Unlock()
+	if !current || (update.Available && stopped) {
 		return
 	}
-	p.onChange(instanceID, update)
+	p.onChange(st.id, update)
 }
