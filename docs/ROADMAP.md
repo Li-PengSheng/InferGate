@@ -15,7 +15,8 @@
 
 ## Sprint 2 · 观测与诊断（预计 2 天）
 
-- [ ] D3 Compose 启动 Gateway、Mock Worker、Prometheus、Grafana 和 Jaeger。按 SPEC 第 5 节核对八项核心指标、显存状态和跨进程 Trace。注入一次首帧后断流，确认 HTTP 状态与流终态可区分。
+- [x] D3 Compose 启动 Gateway、Mock Worker、Prometheus、Grafana 和 Jaeger。按 SPEC 第 5 节核对八项核心指标、显存状态和跨进程 Trace。注入一次首帧后断流，确认 HTTP 状态与流终态可区分。
+  - **验收记录**：最终源码提交 `12021ab`，已通过 GPT 最终源码复审、`mise exec -- make check` 与 `docker compose config --quiet`，并本地 `--no-ff` 合并至 `main`；证据见 [docs/verification/D3.md](verification/D3.md) 与 [docs/ISSUES.md](ISSUES.md)（D3-01–D3-06 已关闭）。保留 D1 真机待验状态，D3.1 未勾选。
 - [ ] D3.1 为两个 Go 进程加入按需开启的本地 pprof。验证默认关闭、隔离监听、采集和停机。用相同 Mock 负载记录一次 CPU 热点、堆和 goroutine 的基线与恢复情况，E1 复用该流程。
 
 ## Sprint 3 · 背压实验与 Kubernetes 弹性（预计 3–4 天）

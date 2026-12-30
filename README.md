@@ -25,7 +25,7 @@
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
-- Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已完成开发与本地实测，待审查验收（详见 [docs/verification/D3.md](docs/verification/D3.md)）；后续推进 D3.1（按需开启的本地 pprof）。
+- Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；后续推进 D3.1（按需开启的本地 pprof）。
 - Sprint 3：验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
 
 ## 目标架构
