@@ -29,4 +29,4 @@ COPY --from=builder /out/gateway /usr/local/bin/gateway
 COPY --from=builder /out/worker /usr/local/bin/worker
 
 USER infergate
-ENTRYPOINT ["/usr/local/bin/gateway"]
+CMD ["/usr/local/bin/gateway"]
