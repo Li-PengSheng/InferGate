@@ -40,6 +40,38 @@ var (
 	ErrClosed = errors.New("scheduler: closed")
 )
 
+// UnavailableReason 描述推理实例不可派发的结构化原因，
+// 用于在 Gateway 预筛阶段尽可能保留 D1 既有 GPU_GUARD / GPU_STALE 语义（混合故障归类为 worker_unavailable）。
+type UnavailableReason string
+
+const (
+	// UnavailableReasonNone 表示实例可用。
+	UnavailableReasonNone UnavailableReason = ""
+	// UnavailableReasonUnavailable 表示实例未就绪、离线、排空或出现传输不可用故障。
+	UnavailableReasonUnavailable UnavailableReason = "worker_unavailable"
+	// UnavailableReasonGPUGuard 表示实例因 GPU 显存高水位保护暂停接流。
+	UnavailableReasonGPUGuard UnavailableReason = "gpu_guard"
+	// UnavailableReasonGPUStale 表示实例启用 GPU 保护但缺少有效或新鲜显存样本。
+	UnavailableReasonGPUStale UnavailableReason = "gpu_stale"
+)
+
+// BackendUnavailableError 包装 ErrNoAvailableBackend 并携带全池不可派发的归类原因。
+// errors.Is(err, ErrNoAvailableBackend) 始终为 true，保证与既有调度错误契约完全兼容。
+type BackendUnavailableError struct {
+	Reason UnavailableReason
+}
+
+func (e *BackendUnavailableError) Error() string {
+	if e == nil || e.Reason == UnavailableReasonNone {
+		return ErrNoAvailableBackend.Error()
+	}
+	return fmt.Sprintf("%s (%s)", ErrNoAvailableBackend.Error(), e.Reason)
+}
+
+func (e *BackendUnavailableError) Unwrap() error {
+	return ErrNoAvailableBackend
+}
+
 // InstanceConfig 描述一个物理/逻辑推理实例在 Gateway 侧登记的静态容量账目。
 // 多个逻辑模型池可通过引用同一 ID 共享该实例的唯一 local_reserved 计数。
 type InstanceConfig struct {
@@ -49,6 +81,8 @@ type InstanceConfig struct {
 	Capacity int
 	// Unavailable 为 true 表示该实例当前已知不可派发（默认 false 表示可用）。
 	Unavailable bool
+	// UnavailableReason 为实例初始不可用时的结构化原因（Unavailable 为 true 且为空时默认 UnavailableReasonUnavailable）。
+	UnavailableReason UnavailableReason
 }
 
 // PoolConfig 描述单个模型池的容量与有界 FIFO 等待队列配置。
@@ -127,10 +161,11 @@ func (l *Lease) Release() {
 }
 
 type instanceAccount struct {
-	id            string
-	capacity      int
-	localReserved int
-	available     bool
+	id                string
+	capacity          int
+	localReserved     int
+	available         bool
+	unavailableReason UnavailableReason
 	// pools 保存绑定该实例的全部模型池（Scheduler.New 完成后只读），释放时直接遍历唤醒，无需每次分配切片。
 	pools      []*poolState
 	wakeCursor int
@@ -224,6 +259,7 @@ type Scheduler struct {
 	// capMu 仅保护内存中的运行计数（pool.running）、实例预留（inst.localReserved）与队列深度快照；
 	// 严禁在持有 capMu 期间执行网络 I/O、阻塞 channel 发送或调用外部回调。
 	capMu     sync.Mutex
+	closed    bool
 	instances map[string]*instanceAccount
 	pools     map[string]*poolState
 	now       func() time.Time
@@ -259,10 +295,18 @@ func New(cfg Config) (*Scheduler, error) {
 		if _, dup := s.instances[ic.ID]; dup {
 			return nil, fmt.Errorf("scheduler: duplicate instance id %q", ic.ID)
 		}
+		reason := UnavailableReasonNone
+		if ic.Unavailable {
+			reason = ic.UnavailableReason
+			if reason == UnavailableReasonNone {
+				reason = UnavailableReasonUnavailable
+			}
+		}
 		s.instances[ic.ID] = &instanceAccount{
-			id:        ic.ID,
-			capacity:  ic.Capacity,
-			available: !ic.Unavailable,
+			id:                ic.ID,
+			capacity:          ic.Capacity,
+			available:         !ic.Unavailable,
+			unavailableReason: reason,
 		}
 	}
 
@@ -413,6 +457,7 @@ func (s *Scheduler) Close() error {
 	}
 	s.closeOnce.Do(func() {
 		s.capMu.Lock()
+		s.closed = true
 		for _, p := range s.pools {
 			p.closed = true
 		}
@@ -446,6 +491,45 @@ func (s *Scheduler) PoolSnapshot(poolName string) (PoolSnapshot, bool) {
 	}
 	s.capMu.Unlock()
 	return snap, true
+}
+
+// SetInstanceAvailable 在运行时更新指定静态实例的可派发状态，并立即唤醒关联模型池调度循环。
+//
+// 关键不变量：
+//   - 仅更新 available 与 unavailableReason，绝不销毁在途 Lease 或清零 local_reserved；
+//   - 调度器已 Close 后拒绝将任何实例重新置为可用（防止停机期间的晚到探测结果重新开放准入）；
+//   - 锁外发送非阻塞 wakeCh 信号：恢复可用时立即派发 FIFO 队首；全部实例不可用时立即唤醒
+//     调度循环使已排队请求快速返回 BackendUnavailableError，避免干等到 queue_timeout。
+func (s *Scheduler) SetInstanceAvailable(instanceID string, available bool, reason UnavailableReason) bool {
+	if s == nil {
+		return false
+	}
+	inst, ok := s.instances[instanceID]
+	if !ok {
+		return false
+	}
+
+	s.capMu.Lock()
+	if s.closed && available {
+		s.capMu.Unlock()
+		return false
+	}
+	if available {
+		inst.available = true
+		inst.unavailableReason = UnavailableReasonNone
+	} else {
+		inst.available = false
+		if reason == UnavailableReasonNone {
+			reason = UnavailableReasonUnavailable
+		}
+		inst.unavailableReason = reason
+	}
+	s.capMu.Unlock()
+
+	for _, p := range inst.pools {
+		p.signalWake()
+	}
+	return true
 }
 
 // InstanceSnapshot 返回指定推理实例的 Gateway 本地预留账目快照。
@@ -563,7 +647,7 @@ func (p *poolState) tryReserveFor(w *waiter, queued bool) (*Lease, error) {
 		}
 	}
 	if !hasAvailable {
-		return nil, ErrNoAvailableBackend
+		return nil, p.backendUnavailableErrLocked()
 	}
 	if chosen == nil {
 		return nil, nil
@@ -575,18 +659,45 @@ func (p *poolState) tryReserveFor(w *waiter, queued bool) (*Lease, error) {
 	return &Lease{pool: p, inst: chosen}, nil
 }
 
-func (p *poolState) hasAvailableBackend() bool {
+// backendUnavailableErrLocked 在已持有 capMu 且确认池内无可用实例时计算归类错误：
+// 若所有实例均因同一 GPU 原因（gpu_guard 或 gpu_stale）不可用则保留该精确原因（兼容 D1 契约）；
+// 若存在混合故障或普通连接不可用则统一归类为 worker_unavailable。
+func (p *poolState) backendUnavailableErrLocked() error {
+	if len(p.instances) == 0 {
+		return &BackendUnavailableError{Reason: UnavailableReasonUnavailable}
+	}
+	var common UnavailableReason
+	for i, inst := range p.instances {
+		r := inst.unavailableReason
+		if r == UnavailableReasonNone {
+			r = UnavailableReasonUnavailable
+		}
+		if i == 0 {
+			common = r
+			continue
+		}
+		if r != common {
+			return &BackendUnavailableError{Reason: UnavailableReasonUnavailable}
+		}
+	}
+	if common == UnavailableReasonGPUGuard || common == UnavailableReasonGPUStale {
+		return &BackendUnavailableError{Reason: common}
+	}
+	return &BackendUnavailableError{Reason: UnavailableReasonUnavailable}
+}
+
+func (p *poolState) checkAvailableBackendErr() error {
 	if p.direct {
-		return true
+		return nil
 	}
 	p.sched.capMu.Lock()
 	defer p.sched.capMu.Unlock()
 	for _, inst := range p.instances {
 		if inst.available && inst.capacity > 0 {
-			return true
+			return nil
 		}
 	}
-	return false
+	return p.backendUnavailableErrLocked()
 }
 
 func (p *poolState) setQueued(n int) {
@@ -686,8 +797,8 @@ func (p *poolState) handleSubmit(cmd *waiter) {
 			cmd.resultCh <- acquireResult{err: err}
 			return
 		}
-		if !p.hasAvailableBackend() {
-			cmd.resultCh <- acquireResult{err: ErrNoAvailableBackend}
+		if err := p.checkAvailableBackendErr(); err != nil {
+			cmd.resultCh <- acquireResult{err: err}
 			return
 		}
 	}
