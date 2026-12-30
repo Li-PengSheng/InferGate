@@ -72,6 +72,16 @@
 
 **根因与修复**　旧 harness 将响应样本截断保存，文档仅据此写成 HTTP 200/全部请求成功，未区分流式终态。已在 [F1.md](verification/F1.md) 5.4/7 明确该证据边界；独立新目录 `F1-review-fixes` 的 4→2 缩容复测逐请求保存完整 SSE body，并由独立校验器确认 48/48 Stream 均有唯一末位 `[DONE]`、紧邻的 `finish_reason=stop`、0 SSE error、正常 EOF，旧记录保持未改且校验通过。
 
+### F1-09 · P1 · 动态移除实例与池定时器截止时间读取发生数据竞争
+
+**状态**　已由 GitHub Actions CI 实际捕获、修复并经定向竞态与完整 `make check` 验证，待 GPT 复审（`1a84d70`）。
+
+**触发与复现**　CI Run `52788939028`（`ff9d994`）在 `TestRegistryConcurrentReconcileAcquireReleaseAndStop` 报数据竞争：写位于 [scheduler.go](../internal/scheduler/scheduler.go) `poolState.removeInstanceLocked`（原约 604 行，`p.instances = p.instances[:n-1]`，持有 `capMu`），读位于 `poolState.nextAllUnavailableDeadline`（原约 1000 行，`if p.direct || len(p.instances) == 0`，在获取 `capMu` 之前）。本地修复前执行 `go test -race -count=10 ./internal/workerregistry -run '^TestRegistryConcurrentReconcileAcquireReleaseAndStop$'` 未复现，但 CI 栈与源码确认该锁外读取成立。
+
+**根因与修复**　`nextAllUnavailableDeadline` 在加锁前读取 `len(p.instances)`，与并发 `RemoveInstance` 在 `capMu` 内改写切片竞争。`1a84d70` 保留 `p.direct` 不可变字段的锁外快速返回，将 `len(p.instances) == 0` 判断移动到 `capMu.Lock()`/`defer Unlock()` 之后；空实例池返回值、健康截止时间、过期唤醒与定时器行为保持不变。只读审计同文件：其余 `p.instances` 读取/遍历/索引均在 `capMu` 内；`s.instances`、`rrCursor`、`localReserved` 均受 `capMu` 保护；`p.direct` 初始化后只读；`inst.pools` 在实例发布后不可变。未发现其他有明确证据的同类问题，未增加新锁或重构。
+
+**验证**　`mise exec -- go test -race -count=50 ./internal/workerregistry -run '^TestRegistryConcurrentReconcileAcquireReleaseAndStop$'` 通过；`mise exec -- go test -race -count=10 ./internal/scheduler/... ./internal/workerregistry/...` 通过；`mise exec -- make check` 通过；`git diff --check` 通过。
+
 ## D3 · 可观测性第二轮复审
 
 ## D3 · 可观测性第二轮复审
