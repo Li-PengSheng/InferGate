@@ -1,0 +1,561 @@
+// Package workerregistry 管理运行期 Worker 实例的期望集合、连接、健康探测与调度器注册。
+//
+// 职责与边界：
+//   - 只提供一个幂等全量协调入口 Reconcile，输入是稳定实例 ID、gRPC 地址与容量；后续 EndpointSlice
+//     缓存聚合出的期望集合可直接调用它，不在这里引入任何 Kubernetes 依赖。
+//   - 每个实例只创建一个长期复用 ClientConn；调度器仍只维护 local_reserved 与 FIFO，健康探测仍复用
+//     workerclient.Prober，本包不重建容量账目或复制健康判定逻辑。
+//   - 删除实例时先由调度器原子停止新派发；解析映射与连接保留到最后 Lease 释放、旧探测循环退出，
+//     之后才回收并允许同一 ID 的新实例接流。
+package workerregistry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"strings"
+	"sync"
+
+	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/gateway"
+	"github.com/Li-PengSheng/InferGate/internal/scheduler"
+	"github.com/Li-PengSheng/InferGate/internal/workerclient"
+)
+
+// ErrStopped 表示协调器已停止，不再接受协调或启动。
+var ErrStopped = errors.New("workerregistry: stopped")
+
+// Instance 描述一个期望存在的 Worker 实例；ID 为稳定标识，动态发现场景使用 Pod UID。
+type Instance struct {
+	ID       string
+	Addr     string
+	Capacity int
+}
+
+// Client 是本包拥有的单个 Worker 复用连接能力，生产由 workerclient.Client 经适配器实现。
+type Client interface {
+	Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
+	GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error)
+	workerclient.ProbeTarget
+	io.Closer
+}
+
+// ClientFactory 按目标地址创建一个可复用客户端；测试可注入可控假客户端。
+type ClientFactory func(target string) (Client, error)
+
+// Config 装配协调器。Scheduler 与 NewClient 必填，ProberOptions 仅用于复用现有探测参数。
+type Config struct {
+	Scheduler     *scheduler.Scheduler
+	NewClient     ClientFactory
+	ProberOptions []workerclient.ProberOption
+}
+
+// workerClientAdapter 将 workerclient.Client 的流返回类型适配为 gateway.GenerateChunkStream。
+type workerClientAdapter struct {
+	*workerclient.Client
+}
+
+func (a workerClientAdapter) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error) {
+	return a.Client.GenerateStream(ctx, req)
+}
+
+// NewWorkerClient 是生产环境的 ClientFactory：每个地址创建一个 workerclient.Client。
+func NewWorkerClient(target string) (Client, error) {
+	c, err := workerclient.New(target)
+	if err != nil {
+		return nil, err
+	}
+	return workerClientAdapter{Client: c}, nil
+}
+
+// managedInstance 是某次实例化身（incarnation）的唯一所有者；Client 只由 close 回收一次。
+type managedInstance struct {
+	id       string
+	addr     string
+	capacity int
+	client   Client
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// close 幂等关闭该实例连接，供退休清理与最终停机共同调用。
+func (m *managedInstance) close() error {
+	if m == nil || m.client == nil {
+		return nil
+	}
+	m.closeOnce.Do(func() { m.closeErr = m.client.Close() })
+	return m.closeErr
+}
+
+// Registry 拥有全部动态实例的连接、探测目标与解析映射，并串行执行全量协调。
+type Registry struct {
+	// reconcileMu 串行化 Reconcile，避免同一期望集合出现并发创建/退休竞争；不用于健康回调与请求解析。
+	reconcileMu sync.Mutex
+
+	// mu 保护以下内存映射和生命周期状态；拨号、等待探测退出、关闭连接与调度器调用均在锁外或仅做短内存操作。
+	mu        sync.RWMutex
+	scheduler *scheduler.Scheduler
+	newClient ClientFactory
+	prober    *workerclient.Prober
+
+	active   map[string]*managedInstance // 已注册调度器并可能接流
+	pending  map[string]*managedInstance // 同 ID 旧实例未排空时的下一化身，尚未注册
+	retiring map[string]*managedInstance // 已停止新派发但尚未完成 probe/drain 回收
+	resolver map[string]*managedInstance // active + retiring，供 Lease.InstanceID 精确解析
+
+	started bool
+	stopped bool
+	ctx     context.Context
+
+	cleanupWG sync.WaitGroup
+	// closeErrs 收集退休时已关闭连接的错误，由 Close 汇总返回。
+	closeErrs []error
+	closeOnce sync.Once
+	closeErr  error
+}
+
+var (
+	_ gateway.WorkerClientResolver   = (*Registry)(nil)
+	_ gateway.InstanceHealthReporter = (*Registry)(nil)
+)
+
+// New 创建动态实例协调器；调用方负责在停机时先 Stop、排空在途 HTTP 后再 Close。
+func New(cfg Config) (*Registry, error) {
+	if cfg.Scheduler == nil {
+		return nil, errors.New("workerregistry: scheduler must not be nil")
+	}
+	if cfg.NewClient == nil {
+		return nil, errors.New("workerregistry: client factory must not be nil")
+	}
+	r := &Registry{
+		scheduler: cfg.Scheduler,
+		newClient: cfg.NewClient,
+		active:    make(map[string]*managedInstance),
+		pending:   make(map[string]*managedInstance),
+		retiring:  make(map[string]*managedInstance),
+		resolver:  make(map[string]*managedInstance),
+	}
+	// Prober 由本包唯一持有：传入空初始集合，后续实例全部经 AddInstance 动态注册。
+	r.prober = workerclient.NewProber(nil, r.onHealth, cfg.ProberOptions...)
+	return r, nil
+}
+
+// validateDesired 校验期望集合：ID/地址非空、容量合法、ID 唯一；不同 ID 允许共享地址（同 IP 换 UID）。
+func validateDesired(desired []Instance) (map[string]Instance, error) {
+	out := make(map[string]Instance, len(desired))
+	for _, in := range desired {
+		if strings.TrimSpace(in.ID) == "" {
+			return nil, errors.New("workerregistry: instance id must not be empty")
+		}
+		if strings.TrimSpace(in.Addr) == "" {
+			return nil, fmt.Errorf("workerregistry: instance %q addr must not be empty", in.ID)
+		}
+		if in.Capacity <= 0 || in.Capacity > math.MaxInt32 {
+			return nil, fmt.Errorf("workerregistry: instance %q capacity must be in [1, %d]", in.ID, math.MaxInt32)
+		}
+		if _, dup := out[in.ID]; dup {
+			return nil, fmt.Errorf("workerregistry: duplicate instance id %q", in.ID)
+		}
+		out[in.ID] = in
+	}
+	return out, nil
+}
+
+// Reconcile 将当前期望实例集合同步到唯一连接/探测/调度账目。
+//
+// 幂等与顺序：
+//   - 相同 ID、地址与容量不重新拨号、不重启探测，也不修改健康、FIFO 队列或 local_reserved；
+//   - 容量变化只调用调度器 UpdateInstanceCapacity，不更换连接与健康状态；
+//   - 新增实例在同一集合中先全部创建客户端，任一工厂失败则关闭本批已建客户端且不注册任何新实例；
+//   - 删除实例在调度器临界区移出可派发集合，连接与解析映射保留到最后一个 Lease 释放和旧探测退出；
+//   - 同 ID 的换地址或快速移除再加入进入 pending，旧化身彻底回收前不得注册新化身；
+//   - 停机后拒绝任何协调，不重新激活实例。
+func (r *Registry) Reconcile(desired []Instance) error {
+	if r == nil {
+		return ErrStopped
+	}
+	desiredMap, err := validateDesired(desired)
+	if err != nil {
+		return err
+	}
+
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+
+	// 阶段 1：只读快照并决定哪些期望 ID 需要新连接；拨号严格在 Registry 锁外进行。
+	r.mu.RLock()
+	if r.stopped || (r.started && r.ctx != nil && r.ctx.Err() != nil) {
+		r.mu.RUnlock()
+		return ErrStopped
+	}
+	needClient := make([]Instance, 0, len(desired))
+	for _, want := range desired {
+		if active := r.active[want.ID]; active != nil && active.addr == want.Addr {
+			continue
+		}
+		if pending := r.pending[want.ID]; pending != nil && pending.addr == want.Addr && pending.capacity == want.Capacity {
+			continue
+		}
+		needClient = append(needClient, want)
+	}
+	r.mu.RUnlock()
+
+	created := make(map[string]*managedInstance, len(needClient))
+	for _, want := range needClient {
+		client, createErr := r.newClient(want.Addr)
+		if createErr != nil {
+			closeManagedInstances(created)
+			return fmt.Errorf("workerregistry: create client for instance %q at %s: %w", want.ID, want.Addr, createErr)
+		}
+		created[want.ID] = &managedInstance{id: want.ID, addr: want.Addr, capacity: want.Capacity, client: client}
+	}
+
+	// 阶段 2：在 mu 内一次性应用状态变更；关闭多余客户端在锁外完成。
+	r.mu.Lock()
+	if r.stopped || (r.started && r.ctx != nil && r.ctx.Err() != nil) {
+		r.mu.Unlock()
+		closeManagedInstances(created)
+		return ErrStopped
+	}
+	var (
+		closeAfter []*managedInstance
+		applyErr   error
+	)
+
+	// 已不再期望的 active 实例立即退休；期望但地址变化的实例在下方按 ID 处理。
+	for id, active := range r.active {
+		if _, keep := desiredMap[id]; keep {
+			continue
+		}
+		if retireErr := r.retireActiveLocked(active); retireErr != nil {
+			applyErr = retireErr
+			break
+		}
+	}
+
+	// 已不再期望的 pending 连接立即关闭（其旧化身的 retiring 清理仍会继续）。
+	if applyErr == nil {
+		for id, pending := range r.pending {
+			if _, keep := desiredMap[id]; keep {
+				continue
+			}
+			delete(r.pending, id)
+			closeAfter = append(closeAfter, pending)
+		}
+	}
+
+	if applyErr == nil {
+		for _, want := range desired {
+			active := r.active[want.ID]
+			if active != nil {
+				if active.addr != want.Addr {
+					if retireErr := r.retireActiveLocked(active); retireErr != nil {
+						applyErr = retireErr
+						break
+					}
+					active = nil
+				} else {
+					if active.capacity != want.Capacity {
+						if capErr := r.scheduler.UpdateInstanceCapacity(want.ID, want.Capacity); capErr != nil {
+							applyErr = fmt.Errorf("workerregistry: update capacity for %q: %w", want.ID, capErr)
+							break
+						}
+						active.capacity = want.Capacity
+					}
+					if redundant := created[want.ID]; redundant != nil {
+						delete(created, want.ID)
+						closeAfter = append(closeAfter, redundant)
+					}
+					if stalePending := r.pending[want.ID]; stalePending != nil {
+						delete(r.pending, want.ID)
+						closeAfter = append(closeAfter, stalePending)
+					}
+					continue
+				}
+			}
+
+			pending := r.pending[want.ID]
+			if pending != nil && pending.addr == want.Addr && pending.capacity == want.Capacity {
+				if redundant := created[want.ID]; redundant != nil {
+					delete(created, want.ID)
+					closeAfter = append(closeAfter, redundant)
+				}
+				continue
+			}
+			if pending != nil {
+				delete(r.pending, want.ID)
+				closeAfter = append(closeAfter, pending)
+			}
+
+			next := created[want.ID]
+			if next == nil {
+				// 由于 reconcileMu 串行和 pending 激活只发生在清理协程，正常路径不会到这里；防御性返回错误并回收本批资源。
+				applyErr = fmt.Errorf("workerregistry: no client available while reconciling instance %q", want.ID)
+				break
+			}
+			delete(created, want.ID)
+			if _, waitingOld := r.retiring[want.ID]; waitingOld {
+				r.pending[want.ID] = next
+				continue
+			}
+			if activateErr := r.activateLocked(next); activateErr != nil {
+				closeAfter = append(closeAfter, next)
+				applyErr = activateErr
+				break
+			}
+		}
+	}
+
+	for _, unused := range created {
+		closeAfter = append(closeAfter, unused)
+	}
+	r.mu.Unlock()
+	closeManagedInstancesList(closeAfter)
+	return applyErr
+}
+
+// Start 启动已注册实例的探测循环。Start 之前已协调的实例会一并启动；Stop 之后禁止启动。
+func (r *Registry) Start(ctx context.Context) error {
+	if r == nil {
+		return ErrStopped
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return ErrStopped
+	}
+	if r.started {
+		r.mu.Unlock()
+		return nil
+	}
+	r.started = true
+	r.ctx = ctx
+	r.mu.Unlock()
+	// Prober 自己以 lifeMu 串行化 Start/AddInstance/RemoveInstance/Stop；这里先发布 started 后启动，
+	// 期间新增的实例要么在 Start 的遍历中启动，要么看到 started=true 后由 AddInstance 立即启动。
+	r.prober.Start(ctx)
+	return nil
+}
+
+// Stop 阻止后续协调和探测结果发布，并取消/等待全部探测循环；不关闭连接，留给排空后的 Close。
+func (r *Registry) Stop() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.stopped = true
+	r.mu.Unlock()
+	r.prober.Stop()
+}
+
+// Close 停止并回收全部连接。它必须在 HTTP 在途请求开始排空、调度器已关闭新准入之后调用；
+// 对仍 active 的实例复用退休路径，等待旧探测停止与最后一个 Lease 释放后再关闭连接。
+func (r *Registry) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.closeOnce.Do(func() {
+		r.Stop()
+		// 等待可能在 Close 前开始的 Reconcile 完成，确保其临时创建的客户端已经回收或尚未发布。
+		r.reconcileMu.Lock()
+		r.reconcileMu.Unlock()
+		// 与动态删除同一路径：先从调度器停止全部 active 实例的新派发，再等待旧探测停止和最后 Lease 释放。
+		r.mu.Lock()
+		for _, inst := range r.active {
+			if err := r.retireActiveLocked(inst); err != nil {
+				r.closeErrs = append(r.closeErrs, err)
+			}
+		}
+		r.mu.Unlock()
+		// 退休清理会等待旧探测停止与最后 Lease 释放；调用方已完成 HTTP 排空，因此这里应可完成。
+		r.cleanupWG.Wait()
+
+		r.mu.Lock()
+		toClose := make([]*managedInstance, 0, len(r.active)+len(r.pending)+len(r.retiring))
+		for _, inst := range r.active {
+			toClose = append(toClose, inst)
+		}
+		for _, inst := range r.pending {
+			toClose = append(toClose, inst)
+		}
+		for _, inst := range r.retiring {
+			toClose = append(toClose, inst)
+		}
+		errs := append([]error(nil), r.closeErrs...)
+		r.closeErrs = nil
+		r.active = make(map[string]*managedInstance)
+		r.pending = make(map[string]*managedInstance)
+		r.retiring = make(map[string]*managedInstance)
+		r.resolver = make(map[string]*managedInstance)
+		r.mu.Unlock()
+
+		seen := make(map[*managedInstance]struct{}, len(toClose))
+		for _, inst := range toClose {
+			if _, ok := seen[inst]; ok {
+				continue
+			}
+			seen[inst] = struct{}{}
+			if closeErr := inst.close(); closeErr != nil {
+				errs = append(errs, fmt.Errorf("workerregistry: close instance %q: %w", inst.id, closeErr))
+			}
+		}
+		r.closeErr = errors.Join(errs...)
+	})
+	return r.closeErr
+}
+
+// Resolve 按 Lease.InstanceID 精确返回 active 或仍在排空的旧实例客户端；未知 ID 返回 false。
+func (r *Registry) Resolve(instanceID string) (gateway.UnaryWorkerClient, gateway.StreamWorkerClient, bool) {
+	if r == nil {
+		return nil, nil, false
+	}
+	r.mu.RLock()
+	inst := r.resolver[instanceID]
+	r.mu.RUnlock()
+	if inst == nil || inst.client == nil {
+		return nil, nil, false
+	}
+	return inst.client, inst.client, true
+}
+
+// ReportFailure 将推理 RPC 的真实可用性故障交给现有 Prober，由其递增版本并同步通知调度器。
+// 只对当前 active 实例生效；退休实例的在途故障不影响其已停止派发的账目。
+func (r *Registry) ReportFailure(instanceID string, reason scheduler.UnavailableReason) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	active := r.active[instanceID] != nil
+	stopped := r.stopped
+	r.mu.RUnlock()
+	if !active || stopped {
+		return
+	}
+	r.prober.ReportFailure(instanceID, workerclient.HealthReason(reason))
+}
+
+// onHealth 在 Registry 读锁内把当前 active 实例的健康结果转发至调度器。
+// 读锁与退休/停止/替换写锁串行，确保 Stop 返回后不再发布可用状态，且旧实例不会更新新账目。
+func (r *Registry) onHealth(instanceID string, update workerclient.HealthUpdate) {
+	r.mu.RLock()
+	if r.stopped || r.active[instanceID] == nil {
+		r.mu.RUnlock()
+		return
+	}
+	r.scheduler.UpdateInstanceHealth(instanceID, scheduler.InstanceHealthUpdate{
+		Version:          update.Version,
+		Available:        update.Available,
+		Reason:           scheduler.UnavailableReason(update.Reason),
+		StatusValidUntil: update.StatusValidUntil,
+		GPUValidUntil:    update.GPUValidUntil,
+	})
+	r.mu.RUnlock()
+}
+
+// activateLocked 在已持有 mu 时将客户端注册进调度器、解析表和探测目标。
+func (r *Registry) activateLocked(inst *managedInstance) error {
+	if err := r.scheduler.AddInstance(scheduler.InstanceConfig{
+		ID:                inst.id,
+		Capacity:          inst.capacity,
+		Unavailable:       true,
+		UnavailableReason: scheduler.UnavailableReasonUnavailable,
+	}); err != nil {
+		return fmt.Errorf("workerregistry: register instance %q: %w", inst.id, err)
+	}
+	// 先发布 active/resolver 再启动探测，避免首轮探测回调因找不到 active 而丢失；回调会等待 mu 释放。
+	r.active[inst.id] = inst
+	r.resolver[inst.id] = inst
+	if err := r.prober.AddInstance(inst.id, inst.client); err != nil {
+		delete(r.active, inst.id)
+		delete(r.resolver, inst.id)
+		if drain, removeErr := r.scheduler.RemoveInstance(inst.id); removeErr == nil {
+			<-drain
+		}
+		return fmt.Errorf("workerregistry: start probe for %q: %w", inst.id, err)
+	}
+	return nil
+}
+
+// retireActiveLocked 在已持有 mu 时原子停止新派发并启动后台回收；旧连接/解析继续服务在途 Lease。
+func (r *Registry) retireActiveLocked(inst *managedInstance) error {
+	drain, err := r.scheduler.RemoveInstance(inst.id)
+	if err != nil {
+		if !errors.Is(err, scheduler.ErrInstanceNotFound) {
+			return fmt.Errorf("workerregistry: unregister instance %q: %w", inst.id, err)
+		}
+		drain = closedSignal()
+	}
+	delete(r.active, inst.id)
+	probeDone, ok := r.prober.RemoveInstance(inst.id)
+	if !ok || probeDone == nil {
+		probeDone = closedSignal()
+	}
+	r.retiring[inst.id] = inst
+	r.cleanupWG.Add(1)
+	go func() {
+		defer r.cleanupWG.Done()
+		<-probeDone
+		<-drain
+		r.finishRetirement(inst)
+	}()
+	return nil
+}
+
+// finishRetirement 在旧探测退出且最后 Lease 释放后回收连接并处理同 ID 的 pending 化身。
+func (r *Registry) finishRetirement(inst *managedInstance) {
+	var closeErr error
+	if err := inst.close(); err != nil {
+		closeErr = fmt.Errorf("workerregistry: close retired instance %q: %w", inst.id, err)
+	}
+
+	var pendingToClose *managedInstance
+	r.mu.Lock()
+	if closeErr != nil {
+		r.closeErrs = append(r.closeErrs, closeErr)
+	}
+	if cur := r.resolver[inst.id]; cur == inst {
+		delete(r.resolver, inst.id)
+	}
+	if cur := r.retiring[inst.id]; cur == inst {
+		delete(r.retiring, inst.id)
+	}
+	if !r.stopped {
+		if pending := r.pending[inst.id]; pending != nil {
+			if activateErr := r.activateLocked(pending); activateErr != nil {
+				delete(r.pending, inst.id)
+				pendingToClose = pending
+				r.closeErrs = append(r.closeErrs, activateErr)
+			} else {
+				delete(r.pending, inst.id)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if pendingToClose != nil {
+		_ = pendingToClose.close()
+	}
+}
+
+func closedSignal() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+func closeManagedInstances(insts map[string]*managedInstance) {
+	for _, inst := range insts {
+		_ = inst.close()
+	}
+}
+
+func closeManagedInstancesList(insts []*managedInstance) {
+	for _, inst := range insts {
+		_ = inst.close()
+	}
+}
