@@ -27,6 +27,7 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
+	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"github.com/Li-PengSheng/InferGate/internal/workerclient"
 )
@@ -277,11 +278,26 @@ func runWithDeps(
 	)
 	defer prober.Stop()
 
-	// 阶段 3：同步绑定 TCP 监听端口。
-	// 先显式 listen 再启动探测循环并移交 httpserver.Serve，端口冲突时同步返回并触发上方 defer 清理连接资源。
+	// 阶段 2e：创建 Gateway 独立 Prometheus Registry（queue_depth / inflight 直读 sched 快照）。
+	gwMetrics, err := observability.NewGatewayMetrics(sched)
+	if err != nil {
+		return fmt.Errorf("init gateway metrics: %w", err)
+	}
+
+	// 阶段 3：同步绑定公开 HTTP 与内部管理 HTTP（仅暴露 /metrics 与 /healthz）端口。
+	// 若任一端口绑定失败，必须立即关闭另一已绑定 Listener 并触发上方 defer 清理全部连接资源。
 	ln, err := listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen gateway http on %s: %w", cfg.HTTPAddr, err)
+	}
+
+	var adminLn net.Listener
+	if cfg.AdminAddr != "" {
+		adminLn, err = listen("tcp", cfg.AdminAddr)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("listen gateway admin http on %s: %w", cfg.AdminAddr, err)
+		}
 	}
 
 	// 收到停机信号时立即停止调度器新准入（唤醒未派发等待者返回 503）并停止健康探测，
@@ -294,7 +310,7 @@ func runWithDeps(
 
 	prober.Start(ctx)
 
-	// 阶段 4：运行 HTTP 服务并等待排空退出；返回后由 defer 按序收尾探测、调度器、远程连接与全部 Worker ClientConn。
+	// 阶段 4：运行公开 HTTP 与内部管理 HTTP 服务并等待排空退出；返回后由 defer 按序收尾探测、调度器、远程连接与全部 Worker ClientConn。
 	return serveGateway(
 		ctx,
 		cfg,
@@ -302,7 +318,9 @@ func runWithDeps(
 		proberHealthReporter{prober: prober},
 		remoteClient,
 		sched,
+		gwMetrics,
 		ln,
+		adminLn,
 		logger,
 		shutdownTimeout,
 	)
@@ -317,13 +335,18 @@ func serveGateway(
 	healthReporter gateway.InstanceHealthReporter,
 	remoteClient gateway.RemotePoolClient,
 	sched *scheduler.Scheduler,
+	gwMetrics *observability.GatewayMetrics,
 	ln net.Listener,
+	adminLn net.Listener,
 	logger *slog.Logger,
 	shutdownTimeout time.Duration,
 ) error {
 	limiter, err := gateway.NewHandlerLimiter(cfg.MaxHandlers)
 	if err != nil {
 		_ = ln.Close()
+		if adminLn != nil {
+			_ = adminLn.Close()
+		}
 		return fmt.Errorf("init handler limiter: %w", err)
 	}
 
@@ -343,6 +366,7 @@ func serveGateway(
 		WorkerResolver:     workerResolver,
 		HealthReporter:     healthReporter,
 		Scheduler:          sched,
+		Metrics:            gwMetrics,
 		Logger:             logger,
 	}
 
@@ -388,11 +412,44 @@ func serveGateway(
 	router, err := gateway.NewRouter(routerCfg)
 	if err != nil {
 		_ = ln.Close()
+		if adminLn != nil {
+			_ = adminLn.Close()
+		}
 		return fmt.Errorf("init gateway router: %w", err)
 	}
 
+	if adminLn != nil {
+		logFields = append(logFields, "admin_addr", adminLn.Addr().String())
+	}
 	// 启动日志仅记录脱敏后的运行参数，严禁打印 cfg.APIKey、cfg.Remote.APIKey 或整个 cfg 结构体。
 	logger.Info("gateway listening", logFields...)
 
-	return httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
+	if adminLn == nil {
+		return httpserver.Serve(ctx, ln, router, logger, shutdownTimeout)
+	}
+
+	// 复用已有 httpserver.Serve 并发运行公开推理 HTTP 与内部管理 HTTP（仅暴露 /metrics 与 /healthz，绝不挂 pprof）：
+	// 任一服务异常退出时通过 serveCtx 立即触发另一端优雅停机，返回前必定等待两端协程均已退出。
+	adminMux := httpserver.NewHealthMux(serviceName)
+	adminMux.Handle("GET /metrics", gwMetrics.Handler())
+
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	adminErrCh := make(chan error, 1)
+	go func() {
+		err := httpserver.Serve(serveCtx, adminLn, adminMux, logger, shutdownTimeout)
+		if err != nil {
+			cancelServe()
+		}
+		adminErrCh <- err
+	}()
+
+	pubErr := httpserver.Serve(serveCtx, ln, router, logger, shutdownTimeout)
+	cancelServe()
+	adminErr := <-adminErrCh
+	if pubErr != nil {
+		return pubErr
+	}
+	return adminErr
 }

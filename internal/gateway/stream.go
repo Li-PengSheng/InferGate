@@ -12,6 +12,7 @@ import (
 	"time"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/gin-gonic/gin"
 	"google.golang.org/grpc/status"
 )
@@ -308,39 +309,64 @@ func serveStreamCompletion(
 	openStream func(ctx context.Context) (GenerateChunkStream, error),
 	mapErr func(reqCtx, rpcCtx context.Context, err error) (APIError, bool),
 	onUpstreamErr func(error),
+	isLocalGRPC bool,
 	reqID string,
+	entryTime time.Time,
 	reqCtx context.Context,
 	rpcCtx context.Context,
 	cancelRPC context.CancelFunc,
 	effectiveDeadline time.Time,
 	parsed ParsedRequest,
 ) {
+	modelAlias := parsed.Pool.ModelAlias
+	if modelAlias == "" {
+		modelAlias = cfg.Pool.ModelAlias
+	}
+	var outcomeSettled bool
+	settleOutcome := func(outcome string) {
+		if outcomeSettled {
+			return
+		}
+		outcomeSettled = true
+		cfg.Metrics.ObserveStreamOutcome(modelAlias, outcome)
+	}
 	if openStream == nil {
+		settleOutcome(observability.StreamOutcomeFailed)
 		writeAPIError(c, *newInternalError("streaming_not_configured", "streaming backend client is not configured"))
 		return
 	}
 	if mapErr == nil {
 		mapErr = MapGRPCError
 	}
-	modelAlias := parsed.Pool.ModelAlias
-	if modelAlias == "" {
-		modelAlias = cfg.Pool.ModelAlias
-	}
 
 	// 重要边界：建流返回 err == nil 仅表示客户端建流成功，绝不提前提交 HTTP 200，
 	// 也不计作推理成功；上游参数校验、满载、排空或流内协议错误往往在首次 Recv() 才到达。
+	openStart := cfg.Now()
 	stream, err := openStream(rpcCtx)
+	if isLocalGRPC {
+		openOutcome := "ok"
+		if err != nil {
+			openOutcome = "error"
+		}
+		cfg.Metrics.ObserveGRPCStreamOpen(modelAlias, openOutcome, cfg.Now().Sub(openStart))
+	}
 	if err != nil {
 		if onUpstreamErr != nil {
 			onUpstreamErr(err)
 		}
 		mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, err)
 		if clientCanceled {
+			settleOutcome(observability.StreamOutcomeCancelled)
 			cfg.Logger.Info("gateway stream cancelled during open",
 				"request_id", reqID,
 				"outcome", "cancelled",
 			)
 			return
+		}
+		if mappedErr.Code == "request_timeout" {
+			settleOutcome(observability.StreamOutcomeExpired)
+		} else {
+			settleOutcome(observability.StreamOutcomeFailed)
 		}
 		cfg.Logger.Warn("gateway upstream stream open failed",
 			"request_id", reqID,
@@ -362,10 +388,27 @@ func serveStreamCompletion(
 	writer := newSSEStreamWriter(c, reqCtx, reqID, cfg.StreamWriteTimeout, effectiveDeadline, cfg.Now, cfg.Logger)
 	defer writer.clearWriteDeadlineOnCleanExit()
 
-	state := streamStateInit
-	var pendingFinal *inferencev1.FinalChunk
+	recvStart := cfg.Now()
+	settleWithRecv := func(outcome string) {
+		if !outcomeSettled && isLocalGRPC {
+			cfg.Metrics.ObserveGRPCStreamRecv(modelAlias, outcome, cfg.Now().Sub(recvStart))
+		}
+		settleOutcome(outcome)
+	}
+
+	var (
+		state            = streamStateInit
+		pendingFinal     *inferencev1.FinalChunk
+		ttftTextRecorded bool
+		ttftToolRecorded bool
+	)
 
 	failStream := func(apiErr APIError, logReason string, grpcCode string) {
+		if apiErr.Code == "request_timeout" {
+			settleWithRecv(observability.StreamOutcomeExpired)
+		} else {
+			settleWithRecv(observability.StreamOutcomeFailed)
+		}
 		cancelRPC()
 		if !writer.committed {
 			// 首帧尚未提交 HTTP 200：按统一非流式 JSON 错误信封与准确 HTTP 状态码响应。
@@ -421,6 +464,7 @@ func serveStreamCompletion(
 		}
 		cancelRPC()
 		if errors.Is(wErr, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
+			settleWithRecv(observability.StreamOutcomeCancelled)
 			cfg.Logger.Info("gateway stream cancelled before/during write",
 				"request_id", reqID,
 				"stage", stage,
@@ -429,6 +473,7 @@ func serveStreamCompletion(
 			)
 			return
 		}
+		settleWithRecv(observability.StreamOutcomeFailed)
 		var wdErr *writeDeadlineError
 		if errors.As(wErr, &wdErr) {
 			cfg.Logger.Warn("gateway failed to set sse write deadline",
@@ -494,6 +539,8 @@ func serveStreamCompletion(
 					handleWriteError(wErr, "done")
 					return
 				}
+				// 仅在 FinalChunk + 正常 io.EOF + finish/usage/[DONE] 全部写入且 FlushError()==nil 后计 completed。
+				settleWithRecv(observability.StreamOutcomeCompleted)
 				return
 			}
 
@@ -505,6 +552,7 @@ func serveStreamCompletion(
 			cancelRPC()
 			mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, recvErr)
 			if clientCanceled {
+				settleWithRecv(observability.StreamOutcomeCancelled)
 				cfg.Logger.Info("gateway stream cancelled by client",
 					"request_id", reqID,
 					"committed", writer.committed,
@@ -543,6 +591,17 @@ func serveStreamCompletion(
 			if wErr := writer.writeFrame(frame); wErr != nil {
 				handleWriteError(wErr, "delta")
 				return
+			}
+			// TTFT 严格以首个成功向下游刷出（FlushError()==nil）的非空文本增量为终点；
+			// 排除单独 role 帧、缺失 content 与显式空串 ""，且保留合法空白文本（不 TrimSpace）。
+			// 纯工具调用流独立记录首个有效工具增量耗时（kind="tool"），绝不伪造文本 TTFT 为 0。
+			if !ttftTextRecorded && p.Delta.Content != nil && *p.Delta.Content != "" {
+				ttftTextRecorded = true
+				cfg.Metrics.ObserveTTFT(modelAlias, observability.TTFTKindText, cfg.Now().Sub(entryTime))
+			}
+			if !ttftToolRecorded && len(p.Delta.ToolCalls) > 0 {
+				ttftToolRecorded = true
+				cfg.Metrics.ObserveTTFT(modelAlias, observability.TTFTKindTool, cfg.Now().Sub(entryTime))
 			}
 			state = streamStateStreaming
 
