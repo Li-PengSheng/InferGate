@@ -36,6 +36,7 @@ kind version
 ## 创建与清理
 
 `up.sh` 只创建本项目独立集群 `infergate-f1`，使用独立 kubeconfig `~/.kube/infergate-f1.kubeconfig` 与固定 context `kind-infergate-f1`，不修改用户的默认 kubeconfig；若同名集群已存在会拒绝操作。脚本始终显式传入 `--context` 与 `--kubeconfig`。
+`down.sh` 仅删除带本项目专用 kubeconfig 与对应 context 的 `infergate-f1`；若发现同名集群但缺少这些标记，会拒绝删除，避免影响用户已有集群。
 
 ```bash
 ./deploy/kind/up.sh

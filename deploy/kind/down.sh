@@ -13,6 +13,16 @@ fi
 
 export KUBECONFIG="${KIND_KUBECONFIG}"
 if kind get clusters 2>/dev/null | grep -Fxq "${KIND_CLUSTER_NAME}"; then
+  # 只删除由 up.sh 创建的集群：必须存在专用 kubeconfig，且其中包含本项目 context。
+  # 若用户已有同名集群但没有这两个标记，拒绝删除，避免误删用户集群。
+  if [[ ! -f "${KIND_KUBECONFIG}" ]]; then
+    echo "dedicated kubeconfig ${KIND_KUBECONFIG} not found; refusing to delete cluster ${KIND_CLUSTER_NAME}" >&2
+    exit 1
+  fi
+  if ! kubectl --kubeconfig "${KIND_KUBECONFIG}" config get-contexts "${KIND_CONTEXT}" >/dev/null 2>&1; then
+    echo "context ${KIND_CONTEXT} not found in ${KIND_KUBECONFIG}; refusing to delete cluster ${KIND_CLUSTER_NAME}" >&2
+    exit 1
+  fi
   kind delete cluster --name "${KIND_CLUSTER_NAME}"
 else
   echo "kind cluster ${KIND_CLUSTER_NAME} not found; nothing to delete"
