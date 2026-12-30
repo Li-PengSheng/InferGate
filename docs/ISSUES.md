@@ -6,6 +6,24 @@
 
 暂无。
 
+## F1 · 动态 Worker 实例生命周期
+
+### F1-01 · P1 · 新增连接失败阻止已移除旧实例停派
+
+**状态**　已实际复现、修复并经定向测试验证，待 GPT 复审（`9c84373`）。
+
+**触发与复现**　原 [Reconcile](../internal/workerregistry/registry.go) 先批量创建新连接，再处理旧实例退休。定向测试 `TestRegistryClientCreationFailureStillRetiresRemovedInstance` 在健康 A、B 均已持有 Lease 时协调 B、C 且 C 的 ClientFactory 返回错误：修复前 A 仍为 `Available=true` 并继续可派发；`TestRegistrySameUIDAddressChangeFailureStillStopsOldInstance` 同样复现同 UID 换地址时旧实例未停派。
+
+**根因与修复**　`9c84373` 将 Reconcile 拆为两阶段：先在 Registry 临界区应用已确认的删除/换地址停派、失效 pending 清理与容量变更，再在锁外批量创建新连接；任一创建失败只关闭本批新建客户端，不回滚已确认的停派。未变化实例不触碰；旧 Lease 仍可 Resolve 并完成，最后释放后旧连接仅关闭一次；调度器/Prober 已停机错误统一归类为 `ErrStopped`。
+
+### F1-02 · P1 · Registry.Close 依赖退休协程无界等待
+
+**状态**　已实际复现、修复并经定向测试验证，待 GPT 复审（`c111fa1`）。
+
+**触发与复现**　原 `Close` 直接 `cleanupWG.Wait()`，退休协程又无界等待 `<-probeDone` 与 `<-drain`。修复前用 200ms 超时的探测测试复现：持有 Lease 调用 `Close()` 超过 200ms 仍不返回，释放 Lease 后才完成；最终回归 `TestRegistryCloseTimesOutWithHeldLeaseAndReclaimsSafely` 验证同场景在预算内返回 `ErrCloseTimeout`、执行强制回收且 pending 不激活。
+
+**根因与修复**　`c111fa1` 将 `Close` 改为 `Close(ctx)`，增加仅在 Close 预算耗尽时关闭的 `forceCh`，解除退休协程对 probe/drain 的等待；强制回收后仍等待清理协程完成最终关闭，不遗留永久阻塞协程。Gateway 增加 `workerRegistryCloseTimeout`（2s）并将 Close 错误通过 `runWithDeps` 返回；新增 `TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce` 覆盖 HTTP 强停后仍持有 Lease 的 Handler。正常动态摘除仍严格等待最后 Lease；强停后的延迟 Release 不下溢、不重复关闭、不激活 pending。
+
 ## D3 · 可观测性第二轮复审
 
 ## D3 · 可观测性第二轮复审
