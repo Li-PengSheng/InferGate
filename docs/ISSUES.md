@@ -22,7 +22,7 @@
 
 **触发与复现**　原 `Close` 直接 `cleanupWG.Wait()`，退休协程又无界等待 `<-probeDone` 与 `<-drain`。修复前用 200ms 超时的探测测试复现：持有 Lease 调用 `Close()` 超过 200ms 仍不返回，释放 Lease 后才完成；最终回归 `TestRegistryCloseTimesOutWithHeldLeaseAndReclaimsSafely` 验证同场景在预算内返回 `ErrCloseTimeout`、执行强制回收且 pending 不激活。
 
-**根因与修复**　`c111fa1` 将 `Close` 改为 `Close(ctx)`，增加仅在 Close 预算耗尽时关闭的 `forceCh`，解除退休协程对 probe/drain 的等待；强制回收后仍等待清理协程完成最终关闭，不遗留永久阻塞协程。Gateway 增加 `workerRegistryCloseTimeout`（2s）并将 Close 错误通过 `runWithDeps` 返回；新增 `TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce` 覆盖 HTTP 强停后仍持有 Lease 的 Handler。正常动态摘除仍严格等待最后 Lease；强停后的延迟 Release 不下溢、不重复关闭、不激活 pending。
+**根因与修复**　`c111fa1` 将 `Close` 改为 `Close(ctx)`，增加仅在 Close 预算耗尽时关闭的 `forceCh`，解除退休协程对 probe/drain 的等待；强制回收后仍等待清理协程完成最终关闭，不遗留永久阻塞协程。Gateway 增加 `workerRegistryCloseTimeout`（2s）并将 Close 错误通过 `runWithDeps` 返回；新增 `TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce` 覆盖 HTTP 强停后仍持有 Lease 的 Handler。正常动态摘除仍严格等待最后 Lease；强停后的延迟 Release 不下溢、不重复关闭、不激活 pending。预算边界：ctx/forceCh 只覆盖对 probeDone 与 Lease drain 的等待，不中断 `Prober.Stop` 与底层 `Client.Close`，二者仍须自身及时返回，因此不宣称所有底层操作都在 2 秒内完成。
 
 ## D3 · 可观测性第二轮复审
 

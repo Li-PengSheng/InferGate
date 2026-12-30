@@ -114,8 +114,8 @@ type Registry struct {
 	ctx     context.Context
 
 	cleanupWG sync.WaitGroup
-	// forceCh 仅在 Close 预算耗尽时关闭，用于解除退休协程对旧探测/Lease drain 的阻塞；
-	// 正常动态摘除不会关闭它，仍严格等待最后 Lease。
+	// forceCh 仅在 Close 预算耗尽时关闭，用于解除退休协程对 probeDone/Lease drain 的阻塞；
+	// 它不中断 Prober.Stop 或底层 Client.Close，二者仍须各自及时返回。正常动态摘除不会关闭它。
 	forceCh   chan struct{}
 	forceOnce sync.Once
 	// closeErrs 收集退休时已关闭连接的错误，由 Close 汇总返回。
@@ -386,9 +386,12 @@ func (r *Registry) Stop() {
 	r.prober.Stop()
 }
 
-// Close 在 ctx 预算内停止并回收全部连接。它必须在 HTTP 在途请求开始排空、调度器已关闭新准入之后调用；
-// 对仍 active 的实例复用退休路径：正常路径等待旧探测停止与最后一个 Lease 释放；ctx 耗尽时关闭 forceCh
-// 强制解除退休协程等待并安全回收连接，返回可识别的 ErrCloseTimeout。
+// Close 在 ctx 预算内等待旧探测退出与最后一个 Lease 释放，随后回收全部连接。它必须在 HTTP 在途请求
+// 开始排空、调度器已关闭新准入之后调用；对仍 active 的实例复用退休路径。正常路径严格等待最后 Lease；
+// ctx 耗尽时关闭 forceCh 解除退休协程等待并安全回收连接，返回可识别的 ErrCloseTimeout。
+//
+// 预算边界：ctx 只约束本层对 probeDone 与 Lease drain 的等待。Prober.Stop 与底层 Client.Close 是
+// 同步调用，仍依赖各自及时返回，因此不能把该预算理解为全部底层操作都在 ctx 内完成。
 func (r *Registry) Close(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -411,7 +414,8 @@ func (r *Registry) Close(ctx context.Context) error {
 		r.mu.Unlock()
 
 		// 退休清理会等待旧探测停止与最后 Lease 释放。正常路径在此严格等待；预算耗尽时通过 forceCh
-		// 解除等待，再等待清理协程完成最终关闭，避免遗留永久阻塞的清理协程。
+		// 解除等待，再等待清理协程完成最终关闭，避免遗留永久阻塞的清理协程。forceCh 不影响
+		// 后续同步调用的 Client.Close 耗时。
 		cleanupDone := make(chan struct{})
 		go func() {
 			r.cleanupWG.Wait()
@@ -564,6 +568,7 @@ func (r *Registry) retireActiveLocked(inst *managedInstance) error {
 }
 
 // waitForRetirement 正常等待旧探测退出与最后 Lease 释放；仅在 Close 预算耗尽后由 forceCh 提前解除。
+// 提前解除只结束本协程等待，不代表 Prober.Stop 或底层 Client.Close 已经返回。
 func (r *Registry) waitForRetirement(probeDone, drain <-chan struct{}) {
 	for _, ch := range []<-chan struct{}{probeDone, drain} {
 		select {

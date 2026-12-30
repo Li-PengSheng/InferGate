@@ -36,8 +36,9 @@ import (
 
 const (
 	serviceName = "gateway"
-	// workerRegistryCloseTimeout 是 HTTP 排空/强停返回后，Registry 等待最后 Lease 与关闭连接的最终有限预算。
-	// 与 httpserver.Serve 使用的 shutdownTimeout 分开；完整停机最坏时长约为二者之和（默认 5s + 2s）。
+	// workerRegistryCloseTimeout 是 HTTP 排空/强停返回后，Registry 等待旧探测/最后 Lease 的预算。
+	// 与 httpserver.Serve 使用的 shutdownTimeout 分开（默认 5s + 2s）；该预算不约束 Prober.Stop
+	// 或底层 Client.Close 的自身耗时。
 	workerRegistryCloseTimeout = 2 * time.Second
 )
 
