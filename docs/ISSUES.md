@@ -6,6 +6,40 @@
 
 暂无。
 
+## D2 · 静态多 Worker 路由与健康探测
+
+### D2-01 · P1 · 探测解锁后发布结果与推理故障隔离之间的乱序竞争
+
+**状态**　已实际运行期复现并修复（`42e871c`），待 GPT 第二轮复核。
+
+**触发与复现**　在 `55bec57` 上运行 `TestProberP1_01PublishRaceAfterEpochCheckDoesNotReopenFailedInstance`：第 2 次探测在 `st.mu` 内通过 `epoch` 校验并解锁后、进入 `onChange` 之前被同步屏障阻塞；期间推理故障调用 `ReportFailure` 先行写入 `available=false`，随后放行第 2 次探测的迟到通知，下游状态被错误重新开放为 `available=true`（`delayed probe 2 notify reopened failed instance in downstream sink after ReportFailure`）。
+
+**根因与修复**　原 `Prober` 仅在自身 `st.mu` 内检查 `epoch`，释放锁后再调用 `p.notify`，无法约束并发通知到达 `Scheduler` 的最终顺序。`42e871c` 将 `epoch` 统一为每实例严格单调递增的 `version uint64`（`Prober` 每次探测结果与 `ReportFailure` 均递增 `version` 并通过 `HealthUpdate` 传出），由 [Scheduler.UpdateInstanceHealth](../internal/scheduler/scheduler.go) 在 `capMu` 临界区内拒绝 `update.Version <= inst.healthVersion` 的乱序旧更新。回归见 `TestProberP1_01PublishRaceAfterEpochCheckDoesNotReopenFailedInstance` 与 `TestSchedulerP1_01RejectsOutOfOrderStaleHealthVersion`。
+
+### D2-02 · P1 · 仅在探测期校验 5 秒新鲜度导致两轮探测间出现过期派发窗口
+
+**状态**　静态审查确认并修复（`42e871c`），待 GPT 第二轮复核。
+
+**根因与修复**　原实现仅在 `validateProbeResponse` 探测时判断 5 秒新鲜度，`Scheduler.tryReserveFor` 只检查 `inst.available`，若快照仅剩 `100ms` 有效期且后续未及时探测，推进时钟越过 5 秒边界后仍可派发；同时 `runInstanceLoop` 使用 `timer.Reset` 导致单轮探测耗时叠加到 1 秒周期中。`42e871c` 在 `HealthUpdate` 中传递 `StatusValidUntil` 与独立的 `GPUValidUntil`，由 `Scheduler` 在 `capMu` 派发临界区按最新时钟复核（保留 `gpu_stale` 语义）并复用池级唯一定时器在快照到期时及时唤醒排空等待队列，同时将探测循环改为 `time.NewTicker`。回归见 `TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch`。
+
+### D2-03 · P1 · 重复连接管理导致生产未使用的 Pool 仅被测试覆盖
+
+**状态**　静态审查确认并清理（`7a89402`），待 GPT 第二轮复核。
+
+**根因与修复**　D2 初版新增的 `internal/workerclient/pool.go` 未被 [cmd/gateway/main.go](../cmd/gateway/main.go) 调用（`main.go` 自行维护 `clients` 映射与 `closeAllClients`），导致 `TestPoolReuseNoFallbackAndPartialInitCleanup` 仅验证了死代码路径。`7a89402` 删除 `pool.go` 与测试专用 `onCloseHook`，保留 `cmd/gateway/main.go` 作为唯一连接所有者，并将部分初始化失败回收、多实例复用关闭与 `staticWorkerResolver` 未知 ID 禁回退测试迁移至 [cmd/gateway/main_test.go](../cmd/gateway/main_test.go)（`TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback`）及 `TestClientSingleConnReusedAcrossRPCAndHealth`。
+
+### D2-04 · 测试陷阱 · 三进程集成测试中 Gateway 早于 Worker 绑定端口发起首轮探测
+
+**状态**　在 `-race -count=3` 中实测复现并修复（`55bec57`）。
+
+**触发与修复**　原三进程测试并发启动双 Worker 与 Gateway，`gateway-d2` 早于 `worker-a` 监听完成 `1.8ms` 即发起首轮探测导致 `worker-a` 首轮失败、`worker-b` 提前 1 秒就绪，并发双路请求全部落到 `worker-b`（`seenA=false seenB=true`）。`55bec57` 改为先确认双 Worker `Health SERVING` 再启动 Gateway，并在有界窗口内容错两独立探测协程的毫秒级错峰。
+
+### D2-05 · P2 · RouterConfig 旧单节点字段仅由历史测试使用
+
+**状态**　低影响 P2，记录为后续小型维护任务（本轮不批量改动 8 个历史测试文件）。
+
+**说明**　`RouterConfig.WorkerClient`、`StreamClient` 与 `legacySingleWorkerResolver` 在生产路径已全部由 `WorkerResolver` 取代，目前仅被 A4–C1 的 8 个历史测试文件（11 处）引用；后续维护可将这些兼容包装收敛至 `internal/gateway/*_test.go`。
+
 ## D1 · Worker GPU 显存保护
 
 ### D1-01 · P1 · 采样器有界等待后同步关闭 Reader 导致停机重新进入无界阻塞
