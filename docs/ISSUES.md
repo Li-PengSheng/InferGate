@@ -24,6 +24,22 @@
 
 **根因与修复**　`c111fa1` 将 `Close` 改为 `Close(ctx)`，增加仅在 Close 预算耗尽时关闭的 `forceCh`，解除退休协程对 probe/drain 的等待；强制回收后仍等待清理协程完成最终关闭，不遗留永久阻塞协程。Gateway 增加 `workerRegistryCloseTimeout`（2s）并将 Close 错误通过 `runWithDeps` 返回；新增 `TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce` 覆盖 HTTP 强停后仍持有 Lease 的 Handler。正常动态摘除仍严格等待最后 Lease；强停后的延迟 Release 不下溢、不重复关闭、不激活 pending。预算边界：ctx/forceCh 只覆盖对 probeDone 与 Lease drain 的等待，不中断 `Prober.Stop` 与底层 `Client.Close`，二者仍须自身及时返回，因此不宣称所有底层操作都在 2 秒内完成。
 
+### F1-03 · P2 · Gateway 重复初始化 OpenTelemetry TracerProvider
+
+**状态**　已静态确认、修复并经定向测试验证，待审查（`807ee27`）。
+
+**触发与复现**　源码检查 [cmd/gateway/main.go](../cmd/gateway/main.go) 可见 `runWithDeps` 与 `serveGateway` 各调用一次 `observability.InitTracing`，启动过程中会创建第二个 TracerProvider 并覆盖全局 provider，前一个的 Shutdown/Exporter 失去所有者。未构造 provider 计数测试；静态确认启动路径中两处均存在且无测试直接调用 `serveGateway`。修复后 `grep -n InitTracing cmd/gateway/main.go` 仅剩进程级一处。
+
+**根因与修复**　`807ee27` 删除 `serveGateway` 内的重复初始化与 defer shutdown，只保留 `runWithDeps` 中位于 scheduler、workerregistry 与 Worker gRPC ClientConn 创建之前的唯一初始化，并在 HTTP 排空后使用原有独立有界超时关闭。定向测试 `go test ./cmd/gateway ./internal/workerregistry` 通过。
+
+### F1-04 · P2 · Docker 构建器 Go 版本与 go.mod 不一致
+
+**状态**　已静态确认、修复并实际完成镜像构建与 kind 部署（`3a594d8`）。
+
+**触发与复现**　[Dockerfile](../Dockerfile) builder 原为 `golang:1.26-bookworm`，而 `go.mod`/`mise.toml` 要求 Go `1.27.5`；构建依赖 `ENV GOTOOLCHAIN=auto` 额外下载工具链，增加网络与可重复性风险。F1 kind 验收构建镜像前静态确认。
+
+**根因与修复**　`3a594d8` 将 builder 固定为 `golang:1.27.5-bookworm`，与本地/CI 工具链一致；随后 `./deploy/kind/up.sh` 实际构建 `infergate:kind-f1-v1`、部署并完成全部 kind 实验。
+
 ## D3 · 可观测性第二轮复审
 
 ## D3 · 可观测性第二轮复审
