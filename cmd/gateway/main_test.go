@@ -16,6 +16,8 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
+	"github.com/Li-PengSheng/InferGate/internal/workerclient"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func discardLogger() *slog.Logger {
@@ -96,6 +98,34 @@ type orderTrackingWorkerClient struct {
 	closeCount       atomic.Int32
 	closedEarly      atomic.Bool
 	closeCh          chan struct{}
+	statusCount      atomic.Int32
+	probedCh         chan struct{}
+}
+
+func (c *orderTrackingWorkerClient) CheckHealth(context.Context) (healthpb.HealthCheckResponse_ServingStatus, error) {
+	return healthpb.HealthCheckResponse_SERVING, nil
+}
+
+func (c *orderTrackingWorkerClient) GetStatus(context.Context) (*inferencev1.StatusResponse, error) {
+	// 第 3 次探测开始时，前两次探测已返回并同步完成了调度器的 SetInstanceAvailable(true)。
+	if c.statusCount.Add(1) == 3 && c.probedCh != nil {
+		close(c.probedCh)
+	}
+	return &inferencev1.StatusResponse{
+		WorkerId:              "fake-worker-1",
+		MaxConcurrency:        4,
+		AcceptingRequests:     true,
+		StatusSampledAtUnixMs: time.Now().UnixMilli(),
+	}, nil
+}
+
+func (c *orderTrackingWorkerClient) waitReady(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.probedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker client did not complete initial health probes")
+	}
 }
 
 func (c *orderTrackingWorkerClient) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error) {
@@ -157,7 +187,8 @@ func TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce(t *testing.T
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	client := &orderTrackingWorkerClient{
-		closeCh: make(chan struct{}),
+		closeCh:  make(chan struct{}),
+		probedCh: make(chan struct{}),
 	}
 	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 		close(entered)
@@ -188,8 +219,10 @@ func TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce(t *testing.T
 			func(string, string) (net.Listener, error) { return ln, nil },
 			discardLogger(),
 			3*time.Second,
+			workerclient.WithProbeInterval(5*time.Millisecond),
 		)
 	}()
+	client.waitReady(t)
 
 	type respResult struct {
 		status int
@@ -300,7 +333,7 @@ func TestRunWithDepsSingleRequestCancelDoesNotCloseSharedClient(t *testing.T) {
 	enteredFirst := make(chan struct{})
 	firstExited := make(chan struct{})
 	var callNum atomic.Int32
-	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
 	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 		if callNum.Add(1) == 1 {
 			close(enteredFirst)
@@ -327,8 +360,10 @@ func TestRunWithDepsSingleRequestCancelDoesNotCloseSharedClient(t *testing.T) {
 			func(string, string) (net.Listener, error) { return rawLn, nil },
 			discardLogger(),
 			2*time.Second,
+			workerclient.WithProbeInterval(5*time.Millisecond),
 		)
 	}()
+	client.waitReady(t)
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	defer httpClient.CloseIdleConnections()
@@ -456,7 +491,7 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 		t.Fatalf("listen tcp: %v", err)
 	}
 	enteredA, releaseA := make(chan struct{}), make(chan struct{})
-	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
 	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 		close(enteredA)
 		select {
@@ -488,8 +523,10 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 			func(string, string) (net.Listener, error) { return rawLn, nil },
 			discardLogger(),
 			3*time.Second,
+			workerclient.WithProbeInterval(5*time.Millisecond),
 		)
 	}()
+	client.waitReady(t)
 
 	type chatRespRes struct {
 		status int

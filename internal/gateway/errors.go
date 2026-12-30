@@ -347,6 +347,25 @@ func MapSchedulerError(poolKind PoolKind, reqCtx, rpcCtx context.Context, err er
 	case errors.Is(err, scheduler.ErrRequestTimeout), errors.Is(err, context.DeadlineExceeded):
 		return *newRequestTimeoutError("inference request timed out"), false
 	case errors.Is(err, scheduler.ErrNoAvailableBackend):
+		var unavailErr *scheduler.BackendUnavailableError
+		if errors.As(err, &unavailErr) {
+			switch unavailErr.Reason {
+			case scheduler.UnavailableReasonGPUGuard:
+				return APIError{
+					Status:  http.StatusServiceUnavailable,
+					Message: "worker paused by gpu memory protection",
+					Type:    "service_unavailable",
+					Code:    "gpu_guard",
+				}, false
+			case scheduler.UnavailableReasonGPUStale:
+				return APIError{
+					Status:  http.StatusServiceUnavailable,
+					Message: "worker gpu telemetry stale",
+					Type:    "service_unavailable",
+					Code:    "gpu_stale",
+				}, false
+			}
+		}
 		return APIError{
 			Status:  http.StatusServiceUnavailable,
 			Message: "worker unavailable",
@@ -359,6 +378,52 @@ func MapSchedulerError(poolKind PoolKind, reqCtx, rpcCtx context.Context, err er
 		return classifyCanceled(reqCtx, rpcCtx)
 	default:
 		return *newInternalError("scheduler_error", "internal server error"), false
+	}
+}
+
+// ClassifyWorkerAvailabilityFault 判断 Worker gRPC 错误是否属于需要立即隔离节点的真实实例可用性故障。
+//
+// 严格区分规则：
+//   - codes.Unavailable -> 隔离（UnavailableReasonUnavailable）；
+//   - codes.ResourceExhausted + ErrorInfo.reason == GPU_GUARD -> 隔离并保留 GPU_GUARD；
+//   - codes.ResourceExhausted + ErrorInfo.reason == GPU_STALE -> 隔离并保留 GPU_STALE；
+//   - CAPACITY_FULL、InvalidArgument、NotFound、Internal、DataLoss、DeadlineExceeded、
+//     Canceled 以及客户端断开/网关超时均绝不误判为节点故障。
+func ClassifyWorkerAvailabilityFault(reqCtx, rpcCtx context.Context, err error) (scheduler.UnavailableReason, bool) {
+	if err == nil {
+		return scheduler.UnavailableReasonNone, false
+	}
+	if reqCtx != nil && reqCtx.Err() != nil {
+		return scheduler.UnavailableReasonNone, false
+	}
+	if rpcCtx != nil && rpcCtx.Err() != nil {
+		return scheduler.UnavailableReasonNone, false
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		return scheduler.UnavailableReasonNone, false
+	}
+	switch st.Code() {
+	case codes.Unavailable:
+		return scheduler.UnavailableReasonUnavailable, true
+	case codes.ResourceExhausted:
+		for _, detail := range st.Details() {
+			info, ok := detail.(*errdetails.ErrorInfo)
+			if !ok {
+				continue
+			}
+			switch info.GetReason() {
+			case "GPU_GUARD":
+				return scheduler.UnavailableReasonGPUGuard, true
+			case "GPU_STALE":
+				return scheduler.UnavailableReasonGPUStale, true
+			case "CAPACITY_FULL":
+				return scheduler.UnavailableReasonNone, false
+			}
+		}
+		return scheduler.UnavailableReasonNone, false
+	default:
+		return scheduler.UnavailableReasonNone, false
 	}
 }
 
