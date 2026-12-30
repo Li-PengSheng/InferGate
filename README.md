@@ -249,7 +249,7 @@ curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
 
 ### 4. 五服务本地观测栈（Docker Compose）
 
-仓库提供 [compose.yaml](compose.yaml) 一键启动 `gateway`、`worker`（Mock）、`prometheus`、`grafana` 与 `jaeger` 五个服务（内部 `/metrics` 端口仅在容器网络内抓取，不发布到宿主机）：
+仓库提供 [compose.yaml](compose.yaml) 一键启动 `gateway`、`worker`（Mock）、`prometheus`、`grafana` 与 `jaeger` 五个服务（内部 `/metrics` 端口仅在容器网络内抓取，不发布到宿主机；宿主机发布端口仅绑定 `127.0.0.1`）：
 
 ```bash
 # 启动五服务栈
@@ -264,6 +264,8 @@ docker compose up -d --build
 # 停止并清理本项目容器与网络
 docker compose down
 ```
+
+本地演示凭据仅用于回环地址演示，禁止用于生产或对外共享环境：Gateway 使用合成 API Key `infergate-demo-synthetic-key-do-not-use-in-prod`；Grafana 管理员为 `admin` / `infergate-demo-admin`，并默认开启匿名 Viewer。
 
 ## Makefile 与测试命令
 

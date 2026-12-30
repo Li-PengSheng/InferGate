@@ -6,6 +6,42 @@
 
 暂无。
 
+## D3 · 可观测性第一轮复审
+
+### D3-01 · P1 · panic 恢复与 HTTP 指标结算顺序反转
+
+**状态**　已实际复现、修复并经定向测试验证（`4043f24`），待 GPT 复审。
+
+**触发与复现**　在 `9a3fb75` 上运行 [TestGatewayMetricsPanicSettlementOrdering](../internal/gateway/metrics_d3_test.go)：未提交响应的 panic 最终由 Recovery 返回 500，但 `requests_total` 先被指标 defer 结算为默认 `2xx`，实测 `requests_total{5xx} = 0`。同一测试同时覆盖已提交 SSE 后 panic 的保护性用例。
+
+**根因与修复**　原 `inferenceMetricsMiddleware` 挂在 `/v1` 组内层，panic 时其 defer 先于全局 `safeRecoveryMiddleware` 执行，读到尚未写入的默认 `200`。`4043f24` 将指标中间件提升到全局且位于 Recovery 外层，仅对 `FullPath()=="/v1/chat/completions"` 生效；Recovery 先写出 500 或保持已提交的 SSE 状态，指标 defer 返回后按最终状态只结算一次。`/healthz`、404/405 与 `/metrics` 不进入推理指标。
+
+### D3-02 · P1 · rejected_total 将所有 JSON 错误无条件计为拒绝
+
+**状态**　已实际复现、修复并经定向测试验证（`4043f24`），待 GPT 复审。
+
+**触发与复现**　在 `9a3fb75` 上运行 [TestGatewayMetricsRejectedTotalBoundary](../internal/gateway/metrics_d3_test.go)：排队超时被计为 `rejected_total{reason="queue_timeout"}=1`，Worker 执行失败被计为 `rejected_total{reason="worker_internal_error"}=1`；请求取消、`request_timeout` 与 panic 内部错误也未与执行失败区分。
+
+**根因与修复**　原 `writeAPIError` 无差别记录所有 JSON 错误。`4043f24` 移除该处记录，改为在明确拒绝分支显式调用 `observeGatewayRejection`：入口鉴权/校验/限流、调度器 `ErrQueueFull`/`ErrCapacityFull`/`ErrNoAvailableBackend`/`ErrClosed`、本地 Worker 准入与前置校验拒绝（含流式首帧前）各计一次；取消、`queue_timeout`/`request_timeout`、远程上游 `upstream_*` 执行失败、Worker 执行失败/协议错误、内部错误与 panic 恢复均不计入。真实枚举与边界已写入 [D3 验收记录](verification/D3.md)。回归见 `TestGatewayMetricsRejectedTotalBoundary`（鉴权、队满、排队超时、Worker `CAPACITY_FULL`、Worker 执行失败、请求超时与客户端取消）。
+
+### D3-03 · P2 · 指标文档枚举与实际注册标签不一致
+
+**状态**　已修复（回归测试 `19d8539`；文档随本轮交审提交修正）。
+
+**问题与修复**　`D3.md` 原将 `worker_rejected_total` 记为仅 `reason` 标签且遗漏 `invalid_argument`/`unknown`，实际为 `operation`（`unary`/`stream`）与 `reason`；`rejected_total` 原因列表、`requests_total` 的 `status_class`（含 `cancelled`/`unknown`）、`queue_wait_seconds` 的 outcome 枚举与四组 histogram bucket 也与代码不符。已按 [metrics_gateway.go](../internal/observability/metrics_gateway.go) 与 [metrics_worker.go](../internal/observability/metrics_worker.go) 实际注册值更正文档，并新增 `TestGenerateMetricsWorkerRejectionLabelsAndReasons` 校验 Worker 标签与真实拒绝原因。
+
+### D3-04 · P2 · Compose 本地观测端口默认暴露全部接口且演示凭据未说明
+
+**状态**　已修复（`6c66780`），`docker compose config --quiet` 通过。
+
+**问题与修复**　原 Compose 将 Grafana `3000`、Prometheus `9090`、Jaeger UI `16686` 与 Gateway `8080` 发布到所有宿主机接口，且 Grafana 演示管理员密码与匿名 Viewer 未在文档说明。现宿主机发布端口全部限定 `127.0.0.1`，容器内部使用服务名通信不变；Worker `9091` 与 Gateway `9092` 管理端口继续不发布到宿主机；README 与 D3 验收记录注明凭据仅用于本机回环演示。
+
+### D3-05 · P2 · 验收证据引用不存在的测试名且未区分自动化与人工验证
+
+**状态**　已修正（补齐测试 `19d8539`；文档随本轮交审提交修正）。
+
+**问题与修复**　原 D3 矩阵多处引用不存在的测试函数名，并把 Compose 人工分步记录表述为已通过实测。已改用真实测试名，补齐管理端口/OTel 配置校验、OTel 关闭 noop、公开端口不暴露 `/metrics` 与 Worker 拒绝指标测试；矩阵逐项标注自动化/人工证据，实验 A/B/C 明确为实施阶段人工分步记录，本轮未重跑全栈实验，仅以 `docker compose config --quiet` 校验配置；未验证项集中记录于 [D3 验收记录](verification/D3.md) 第 5 节。
+
 ## D2 · 静态多 Worker 路由与健康探测
 
 ### D2-01 · P1 · 探测解锁后发布结果与推理故障隔离之间的乱序竞争
