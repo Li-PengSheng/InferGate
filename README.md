@@ -103,7 +103,8 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway | `INFERGATE_GATEWAY_HTTP_ADDR` | `:8080` | Gateway HTTP 监听地址（`host:port`） |
 | Gateway | `INFERGATE_GATEWAY_MAX_HANDLERS` | `64` | 入口活跃业务 Handler 非阻塞并发上限 |
 | Gateway | `INFERGATE_GATEWAY_API_KEY` | **必填（无默认）** | 静态 Bearer 鉴权密钥（仅可见 ASCII、无空白/逗号/换行；请求须仅携带唯一 `Authorization` Header） |
-| Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC） |
+| Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态单 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC；与 `INFERGATE_GATEWAY_WORKERS` 互斥） |
+| Gateway | `INFERGATE_GATEWAY_WORKERS` | 未设置（兼容单节点旧变量） | 静态多 Worker JSON 数组（`[{"id":"worker-a","addr":"127.0.0.1:50051","capacity":2}]`）；与显式 `WORKER_ADDR`/`WORKER_CAPACITY` 互斥 |
 | Gateway | `INFERGATE_GATEWAY_MODEL_ALIAS` | `mock-chat` | 对外暴露的静态模型别名 |
 | Gateway | `INFERGATE_GATEWAY_UPSTREAM_MODEL` | `mock` | 转发给 Worker 的实际模型名 |
 | Gateway | `INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY` | `4` | 本地池运行并发上限（范围 `[1, 2147483647]`，C1 工程初值） |

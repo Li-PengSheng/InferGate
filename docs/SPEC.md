@@ -145,6 +145,17 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 - **迟滞与新鲜度正交**：`paused` 记忆状态与 `STALE` 过期判定严格分离——`91%（PAUSED）→ >5s（STALE）→ 88%` 仍保持 `PAUSED` 直到降至 `<= 85%`；首次有效样本直接落在 `(85%, 90%)` 区间时因尚未触及 `90%` 高水位，保持 `OK`。采样失败或非法样本（`total==0` / `used>total`）绝不刷新有效采样时间。
 - **准入与 `GetStatus` 边界**：`Admission.Acquire()` 严格按 `draining`（`Unavailable`）→ `GPU_GUARD`/`GPU_STALE`（`ResourceExhausted` + `ErrorInfo` → Gateway HTTP 503）→ `CAPACITY_FULL`（`ResourceExhausted` → HTTP 429）顺序执行；`draining` 不可被后续 GPU 恢复逆转；在途请求不受保护暂停影响；`GetStatus` 仅读内存快照（不触碰 GPU、不占名额），`status_sampled_at_unix_ms` 与 `gpu_sampled_at_unix_ms` 独立，显式 `0` 字节显存保留 `optional` 存在性。
 
+### D2 静态多 Worker 路由与健康探测约定
+
+在保持 A1–D1 契约与 `api/proto/inference/v1/inference.proto` 冻结不变的基础上，D2 启用静态多 Worker 实例列表、每实例长期复用 `grpc.ClientConn`、独立健康探测与按预留实例路由：
+
+| 环境变量 | 默认值 | 校验与用途 |
+|---|---|---|
+| `INFERGATE_GATEWAY_WORKERS` | 未设置（兼容单节点旧变量） | 静态多 Worker JSON 数组，格式 `[{"id":"worker-a","addr":"127.0.0.1:50051","capacity":2}]`；拒绝空串、`null`、空数组、未知字段、尾随数据、重复 ID、规范化后重复地址及非法容量；与显式设置的 `INFERGATE_GATEWAY_WORKER_ADDR` / `INFERGATE_GATEWAY_WORKER_CAPACITY` 互斥；`INFERGATE_GATEWAY_LOCAL_MAX_CONCURRENCY` 保持独立，不按实例容量之和自动扩大 |
+
+- **连接与健康探测**：每个静态实例复用唯一长期 `grpc.ClientConn`（同一连接承载 `Generate`、`GenerateStream`、`Health.Check` 与 `GetStatus`，禁用 `WaitForReady` 与客户端自动重试）。所有静态实例初始不可派发，每实例运行独立可取消探测循环（`1s` 周期、`1s` 单轮超时、`5s` 状态/GPU 独立过期阈值与未来时间戳拒绝），连续 2 次完整探测成功（Health `SERVING` + 有效 `GetStatus` + `accepting_requests=true`）后开放接流；探测失败或进程重启（`GetStatus.worker_id` 变化）立即清零计数并重新确认，绝不清零在途 `local_reserved`。
+- **故障隔离与预筛映射**：Gateway 严格按 `Lease.InstanceID()` 解析对应实例客户端（不静默回退默认节点），Unary 与 Stream 遇真实可用性故障（`Unavailable`、`GPU_GUARD`、`GPU_STALE`）时先于 `lease.Release()` 同步隔离并递增探测 `epoch`（丢弃在途旧探测成功结果），当前失败请求绝不重放或跨节点重试；`CAPACITY_FULL`、参数错误、客户端取消与超时绝不触发隔离。全池无可用实例时快速返回 `503`（全池同因 `GPU_GUARD`/`GPU_STALE` 保留精确错误码 `gpu_guard`/`gpu_stale`，混合故障或离线统一映射为 `worker_unavailable`），排队中全部节点下线立即唤醒并返回 `503`。
+
 ## 2. HTTP 与 gRPC 契约
 
 - POST /v1/chat/completions 接受 Bearer Key。上游使用独立凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。
