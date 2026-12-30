@@ -278,6 +278,8 @@ Gateway 与 Worker 独立开关，默认关闭且不创建诊断监听器或服�
 
 使用本地 Mock 与合成输入，记录进程、提交、负载和采样窗口。CPU 用于定位热点，heap 对比存活内存，goroutine 对比阻塞位置。原始 profile 留在本地，仓库只保留脱敏摘要。一次峰值不能证明泄漏，需比较重复负载和排空后状态。
 
+D3.1 验收记录见 [docs/verification/D3.1.md](verification/D3.1.md)，其中提供 E1 可直接复用的采集与分析命令；E1 单独运行性能基准。
+
 ## 6. Kubernetes 必验收
 
 kind + kube-prometheus-stack + ServiceMonitor + prometheus-adapter + autoscaling/v2。固定一个 Gateway，不配置 Gateway HPA。仅对 mock-llm-worker Deployment 扩缩。每 Pod 独立处理 4 个并发请求，网关池上限 16。
