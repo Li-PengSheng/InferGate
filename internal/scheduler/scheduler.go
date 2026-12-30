@@ -72,6 +72,19 @@ func (e *BackendUnavailableError) Unwrap() error {
 	return ErrNoAvailableBackend
 }
 
+// InstanceHealthUpdate 描述某实例一次健康探测或推理故障产生的可用性更新。
+//   - Version 为每实例单调递增版本号（0 表示无版本直接更新；> 0 时调度器在 capMu 内
+//     拒绝 <= 当前版本的过期乱序更新，彻底消除 Prober 解锁与实际发布之间的竞争窗口）；
+//   - StatusValidUntil / GPUValidUntil 为该样本的绝对有效截止时间（零值表示不施加对应截止检查），
+//     调度器在 capMu 派发临界区按最新时钟复核，杜绝在两轮探测之间向已过期样本派发请求。
+type InstanceHealthUpdate struct {
+	Version          uint64
+	Available        bool
+	Reason           UnavailableReason
+	StatusValidUntil time.Time
+	GPUValidUntil    time.Time
+}
+
 // InstanceConfig 描述一个物理/逻辑推理实例在 Gateway 侧登记的静态容量账目。
 // 多个逻辑模型池可通过引用同一 ID 共享该实例的唯一 local_reserved 计数。
 type InstanceConfig struct {
@@ -166,9 +179,46 @@ type instanceAccount struct {
 	localReserved     int
 	available         bool
 	unavailableReason UnavailableReason
+	healthVersion     uint64
+	statusValidUntil  time.Time
+	gpuValidUntil     time.Time
 	// pools 保存绑定该实例的全部模型池（Scheduler.New 完成后只读），释放时直接遍历唤醒，无需每次分配切片。
 	pools      []*poolState
 	wakeCursor int
+}
+
+// effectiveAvailabilityLocked 在持有 capMu 的前提下按最新时间复核实例是否真正可派发：
+//   - 显式不可用或容量 <= 0 -> 不可派发；
+//   - 状态采样时间已超过 5 秒有效截止时间（now.After(statusValidUntil)）-> 不可派发（worker_unavailable）；
+//   - GPU 样本时间已超过 5 秒有效截止时间（now.After(gpuValidUntil)）-> 不可派发（gpu_stale）。
+func (inst *instanceAccount) effectiveAvailabilityLocked(now time.Time) (bool, UnavailableReason) {
+	if !inst.available || inst.capacity <= 0 {
+		if inst.unavailableReason == UnavailableReasonNone {
+			return false, UnavailableReasonUnavailable
+		}
+		return false, inst.unavailableReason
+	}
+	if !inst.statusValidUntil.IsZero() && now.After(inst.statusValidUntil) {
+		return false, UnavailableReasonUnavailable
+	}
+	if !inst.gpuValidUntil.IsZero() && now.After(inst.gpuValidUntil) {
+		return false, UnavailableReasonGPUStale
+	}
+	return true, UnavailableReasonNone
+}
+
+// earliestExpiryLocked 返回实例当前已设置的状态/GPU 有效截止时间中的较早者（零值表示无截止时间）。
+func (inst *instanceAccount) earliestExpiryLocked() time.Time {
+	switch {
+	case inst.statusValidUntil.IsZero():
+		return inst.gpuValidUntil
+	case inst.gpuValidUntil.IsZero():
+		return inst.statusValidUntil
+	case inst.statusValidUntil.Before(inst.gpuValidUntil):
+		return inst.statusValidUntil
+	default:
+		return inst.gpuValidUntil
+	}
 }
 
 type acquireResult struct {
@@ -493,14 +543,16 @@ func (s *Scheduler) PoolSnapshot(poolName string) (PoolSnapshot, bool) {
 	return snap, true
 }
 
-// SetInstanceAvailable 在运行时更新指定静态实例的可派发状态，并立即唤醒关联模型池调度循环。
+// UpdateInstanceHealth 在单一 capMu 临界区内以单调版本号更新实例可用状态与样本有效截止时间，
+// 并立即唤醒关联模型池调度循环。
 //
 // 关键不变量：
-//   - 仅更新 available 与 unavailableReason，绝不销毁在途 Lease 或清零 local_reserved；
-//   - 调度器已 Close 后拒绝将任何实例重新置为可用（防止停机期间的晚到探测结果重新开放准入）；
-//   - 锁外发送非阻塞 wakeCh 信号：恢复可用时立即派发 FIFO 队首；全部实例不可用时立即唤醒
-//     调度循环使已排队请求快速返回 BackendUnavailableError，避免干等到 queue_timeout。
-func (s *Scheduler) SetInstanceAvailable(instanceID string, available bool, reason UnavailableReason) bool {
+//   - 若 update.Version > 0 且 <= inst.healthVersion，直接拒绝该乱序旧更新，
+//     彻底防止“探测通过 epoch 检查并解锁 -> ReportFailure 隔离 -> 迟到探测通知重新开放节点”的发布竞争；
+//   - 仅更新可用状态、原因与有效截止时间，绝不销毁在途 Lease 或清零 local_reserved；
+//   - 调度器已 Close 后拒绝将任何实例重新置为可用；
+//   - 锁外发送非阻塞 wakeCh 信号：恢复可用时立即派发队首；全部不可用时立即唤醒调度循环快速拒绝排队任务。
+func (s *Scheduler) UpdateInstanceHealth(instanceID string, update InstanceHealthUpdate) bool {
 	if s == nil {
 		return false
 	}
@@ -510,19 +562,31 @@ func (s *Scheduler) SetInstanceAvailable(instanceID string, available bool, reas
 	}
 
 	s.capMu.Lock()
-	if s.closed && available {
+	if update.Version > 0 && update.Version <= inst.healthVersion {
 		s.capMu.Unlock()
 		return false
 	}
-	if available {
+	if s.closed && update.Available {
+		s.capMu.Unlock()
+		return false
+	}
+	if update.Version > 0 {
+		inst.healthVersion = update.Version
+	}
+	if update.Available {
 		inst.available = true
 		inst.unavailableReason = UnavailableReasonNone
+		inst.statusValidUntil = update.StatusValidUntil
+		inst.gpuValidUntil = update.GPUValidUntil
 	} else {
 		inst.available = false
+		reason := update.Reason
 		if reason == UnavailableReasonNone {
 			reason = UnavailableReasonUnavailable
 		}
 		inst.unavailableReason = reason
+		inst.statusValidUntil = time.Time{}
+		inst.gpuValidUntil = time.Time{}
 	}
 	s.capMu.Unlock()
 
@@ -530,6 +594,14 @@ func (s *Scheduler) SetInstanceAvailable(instanceID string, available bool, reas
 		p.signalWake()
 	}
 	return true
+}
+
+// SetInstanceAvailable 在运行时无版本地更新指定静态实例的可派发状态（供简单测试直接调用）。
+func (s *Scheduler) SetInstanceAvailable(instanceID string, available bool, reason UnavailableReason) bool {
+	return s.UpdateInstanceHealth(instanceID, InstanceHealthUpdate{
+		Available: available,
+		Reason:    reason,
+	})
 }
 
 // InstanceSnapshot 返回指定推理实例的 Gateway 本地预留账目快照。
@@ -542,11 +614,12 @@ func (s *Scheduler) InstanceSnapshot(instanceID string) (InstanceSnapshot, bool)
 		return InstanceSnapshot{}, false
 	}
 	s.capMu.Lock()
+	avail, _ := inst.effectiveAvailabilityLocked(s.now())
 	snap := InstanceSnapshot{
 		ID:            inst.id,
 		Capacity:      inst.capacity,
 		LocalReserved: inst.localReserved,
-		Available:     inst.available,
+		Available:     avail,
 	}
 	s.capMu.Unlock()
 	return snap, true
@@ -634,7 +707,7 @@ func (p *poolState) tryReserveFor(w *waiter, queued bool) (*Lease, error) {
 		for i := 0; i < n; i++ {
 			idx := (start + i) % n
 			inst := p.instances[idx]
-			if !inst.available || inst.capacity <= 0 {
+			if avail, _ := inst.effectiveAvailabilityLocked(now); !avail {
 				continue
 			}
 			hasAvailable = true
@@ -647,7 +720,7 @@ func (p *poolState) tryReserveFor(w *waiter, queued bool) (*Lease, error) {
 		}
 	}
 	if !hasAvailable {
-		return nil, p.backendUnavailableErrLocked()
+		return nil, p.backendUnavailableErrLocked(now)
 	}
 	if chosen == nil {
 		return nil, nil
@@ -662,13 +735,13 @@ func (p *poolState) tryReserveFor(w *waiter, queued bool) (*Lease, error) {
 // backendUnavailableErrLocked 在已持有 capMu 且确认池内无可用实例时计算归类错误：
 // 若所有实例均因同一 GPU 原因（gpu_guard 或 gpu_stale）不可用则保留该精确原因（兼容 D1 契约）；
 // 若存在混合故障或普通连接不可用则统一归类为 worker_unavailable。
-func (p *poolState) backendUnavailableErrLocked() error {
+func (p *poolState) backendUnavailableErrLocked(now time.Time) error {
 	if len(p.instances) == 0 {
 		return &BackendUnavailableError{Reason: UnavailableReasonUnavailable}
 	}
 	var common UnavailableReason
 	for i, inst := range p.instances {
-		r := inst.unavailableReason
+		_, r := inst.effectiveAvailabilityLocked(now)
 		if r == UnavailableReasonNone {
 			r = UnavailableReasonUnavailable
 		}
@@ -692,12 +765,45 @@ func (p *poolState) checkAvailableBackendErr() error {
 	}
 	p.sched.capMu.Lock()
 	defer p.sched.capMu.Unlock()
+	now := p.sched.now()
 	for _, inst := range p.instances {
-		if inst.available && inst.capacity > 0 {
+		if avail, _ := inst.effectiveAvailabilityLocked(now); avail {
 			return nil
 		}
 	}
-	return p.backendUnavailableErrLocked()
+	return p.backendUnavailableErrLocked(now)
+}
+
+// nextAllUnavailableDeadline 返回当前所有可派发实例全部因快照过期而不可用的时刻（零值表示存在无截止时间的可用实例或当前已无可用实例）。
+// 复用池级唯一定时器，使队列中的等待任务在最后健康实例的样本过期时及时结束，无需为每个请求或样本新建协程。
+func (p *poolState) nextAllUnavailableDeadline() time.Time {
+	if p.direct || len(p.instances) == 0 {
+		return time.Time{}
+	}
+	p.sched.capMu.Lock()
+	defer p.sched.capMu.Unlock()
+	now := p.sched.now()
+	var latest time.Time
+	hasAvailable := false
+	for _, inst := range p.instances {
+		if avail, _ := inst.effectiveAvailabilityLocked(now); !avail {
+			continue
+		}
+		hasAvailable = true
+		exp := inst.earliestExpiryLocked()
+		if exp.IsZero() {
+			// 存在无显式有效截止时间的可用实例，不会因快照过期导致全池不可用。
+			return time.Time{}
+		}
+		if latest.IsZero() || exp.After(latest) {
+			latest = exp
+		}
+	}
+	if !hasAvailable {
+		return time.Time{}
+	}
+	// 加 1ms 越过严格 now.After(validUntil) 边界，避免定时器提前于 validUntil 触发导致空转。
+	return latest.Add(time.Millisecond)
 }
 
 func (p *poolState) setQueued(n int) {
@@ -729,6 +835,9 @@ func (p *poolState) runLoop() {
 		stopTimer()
 		if !hasWaiters {
 			return
+		}
+		if expiry := p.nextAllUnavailableDeadline(); !expiry.IsZero() && expiry.Before(earliest) {
+			earliest = expiry
 		}
 		d := earliest.Sub(p.sched.now())
 		if d < 0 {

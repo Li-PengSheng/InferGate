@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -242,4 +243,189 @@ func waitUntilPoolQueued(t *testing.T, sched *Scheduler, poolName string, want i
 	}
 	snap, _ := sched.PoolSnapshot(poolName)
 	t.Fatalf("pool %q queued=%d, want %d", poolName, snap.Queued, want)
+}
+
+func TestSchedulerP1_01RejectsOutOfOrderStaleHealthVersion(t *testing.T) {
+	// P1-01：模拟探测成功（version=2）解锁后延迟到达，而推理故障 ReportFailure（version=3）先到达 Scheduler。
+	// Scheduler 必须在 capMu 内拒绝旧版本（version=2），绝不重新开放故障实例。
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	sched, err := New(Config{
+		Now: func() time.Time { return base },
+		Instances: []InstanceConfig{
+			{ID: "worker-a", Capacity: 2, Unavailable: true},
+		},
+		Pools: []PoolConfig{
+			{
+				Name:          "local-chat",
+				Capacity:      2,
+				QueueCapacity: 2,
+				MaxQueueWait:  time.Second,
+				InstanceIDs:   []string{"worker-a"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	// ReportFailure(version=3) 先到达。
+	if !sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{
+		Version:   3,
+		Available: false,
+		Reason:    UnavailableReasonUnavailable,
+	}) {
+		t.Fatal("expected version=3 failure update to be accepted")
+	}
+
+	// 迟到的探测成功(version=2) 必须被拒绝。
+	if sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{
+		Version:          2,
+		Available:        true,
+		StatusValidUntil: base.Add(5 * time.Second),
+	}) {
+		t.Fatal("stale version=2 update must be rejected after version=3")
+	}
+	if snap, _ := sched.InstanceSnapshot("worker-a"); snap.Available {
+		t.Fatal("worker-a must remain unavailable after stale version=2 rejected")
+	}
+
+	// 新版本(version=4) 恢复正常接流。
+	if !sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{
+		Version:          4,
+		Available:        true,
+		StatusValidUntil: base.Add(5 * time.Second),
+	}) {
+		t.Fatal("expected version=4 update to be accepted")
+	}
+	if snap, _ := sched.InstanceSnapshot("worker-a"); !snap.Available {
+		t.Fatal("worker-a should become available on version=4")
+	}
+}
+
+func TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch(t *testing.T) {
+	// P1-02：可控时钟验证普通状态与 GPU 样本独立过期，均在 Scheduler 派发临界区生效，不依赖下一次探测。
+	//   1. 普通状态剩余有效期 100ms -> 未到期前可取得 Lease -> 推进时钟 101ms -> 直接拒绝 worker_unavailable；
+	//   2. 状态剩余 4s、GPU 样本剩余 100ms -> 推进时钟 101ms -> 直接拒绝 gpu_stale；
+	//   3. 排队中实例快照过期 -> 复用池定时器在到期时立即结束排队任务并返回 gpu_stale，不干等到 queue_timeout。
+	var clockMu sync.Mutex
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	sched, err := New(Config{
+		Now: getNow,
+		Instances: []InstanceConfig{
+			{ID: "worker-a", Capacity: 1, Unavailable: true},
+		},
+		Pools: []PoolConfig{
+			{
+				Name:          "local-chat",
+				Capacity:      1,
+				QueueCapacity: 2,
+				MaxQueueWait:  10 * time.Second,
+				InstanceIDs:   []string{"worker-a"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	// 1. 普通状态剩余 100ms 有效期。
+	sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{
+		Version:          1,
+		Available:        true,
+		StatusValidUntil: getNow().Add(100 * time.Millisecond),
+	})
+	l1, err := sched.Submit(context.Background(), "local-chat", getNow().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("Submit before status expiry error = %v", err)
+	}
+	l1.Release()
+
+	// 推进时钟越过 100ms 有效期且不执行下一次探测 -> 不得取得 Lease。
+	advance(101 * time.Millisecond)
+	_, err = sched.Submit(context.Background(), "local-chat", getNow().Add(5*time.Second))
+	var unavailErr *BackendUnavailableError
+	if !errors.Is(err, ErrNoAvailableBackend) || !errors.As(err, &unavailErr) || unavailErr.Reason != UnavailableReasonUnavailable {
+		t.Fatalf("Submit after status expiry = %v, want BackendUnavailableError(worker_unavailable)", err)
+	}
+
+	// 2. 状态有效 4s，但 GPU 样本仅剩余 100ms -> 推进 101ms 后保留 gpu_stale 语义。
+	sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{
+		Version:          2,
+		Available:        true,
+		StatusValidUntil: getNow().Add(4 * time.Second),
+		GPUValidUntil:    getNow().Add(100 * time.Millisecond),
+	})
+	l2, err := sched.Submit(context.Background(), "local-chat", getNow().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("Submit before GPU expiry error = %v", err)
+	}
+	l2.Release()
+
+	advance(101 * time.Millisecond)
+	_, err = sched.Submit(context.Background(), "local-chat", getNow().Add(5*time.Second))
+	if !errors.Is(err, ErrNoAvailableBackend) || !errors.As(err, &unavailErr) || unavailErr.Reason != UnavailableReasonGPUStale {
+		t.Fatalf("Submit after GPU expiry = %v, want BackendUnavailableError(gpu_stale)", err)
+	}
+
+	// 3. 排队期间最后健康实例的 GPU 样本到期（使用真实时钟短窗口 60ms 验证池级定时器自动唤醒排空）。
+	realSched, err := New(Config{
+		Instances: []InstanceConfig{
+			{ID: "worker-a", Capacity: 1, Unavailable: true},
+		},
+		Pools: []PoolConfig{
+			{
+				Name:          "local-chat",
+				Capacity:      1,
+				QueueCapacity: 2,
+				MaxQueueWait:  10 * time.Second,
+				InstanceIDs:   []string{"worker-a"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(real) error = %v", err)
+	}
+	defer func() { _ = realSched.Close() }()
+
+	realNow := time.Now()
+	realSched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{
+		Version:          1,
+		Available:        true,
+		StatusValidUntil: realNow.Add(4 * time.Second),
+		GPUValidUntil:    realNow.Add(60 * time.Millisecond),
+	})
+	activeLease, err := realSched.Submit(context.Background(), "local-chat", realNow.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("Submit activeLease error = %v", err)
+	}
+	defer activeLease.Release()
+
+	queuedCh := make(chan acquireResult, 1)
+	go func() {
+		l, e := realSched.Submit(context.Background(), "local-chat", time.Now().Add(15*time.Second))
+		queuedCh <- acquireResult{lease: l, err: e}
+	}()
+	waitUntilPoolQueued(t, realSched, "local-chat", 1)
+
+	select {
+	case res := <-queuedCh:
+		if !errors.Is(res.err, ErrNoAvailableBackend) || !errors.As(res.err, &unavailErr) || unavailErr.Reason != UnavailableReasonGPUStale {
+			t.Fatalf("queued waiter after GPU expiry = (%v, %v), want gpu_stale", res.lease, res.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter did not wake promptly on GPU snapshot expiry (waited toward 10s queue_timeout)")
+	}
 }

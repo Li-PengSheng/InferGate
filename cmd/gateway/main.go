@@ -261,11 +261,17 @@ func runWithDeps(
 		}
 	}()
 
-	// 阶段 2d：创建每实例独立的健康探测器（单向同步可用状态至调度器，并在推理故障时支持同步隔离）。
+	// 阶段 2d：创建每实例独立的健康探测器（携带单调版本号与样本有效截止时间单向同步至调度器，并在推理故障时支持同步隔离）。
 	prober := workerclient.NewProber(
 		probeTargets,
-		func(instanceID string, available bool, reason workerclient.HealthReason) {
-			sched.SetInstanceAvailable(instanceID, available, scheduler.UnavailableReason(reason))
+		func(instanceID string, update workerclient.HealthUpdate) {
+			sched.UpdateInstanceHealth(instanceID, scheduler.InstanceHealthUpdate{
+				Version:          update.Version,
+				Available:        update.Available,
+				Reason:           scheduler.UnavailableReason(update.Reason),
+				StatusValidUntil: update.StatusValidUntil,
+				GPUValidUntil:    update.GPUValidUntil,
+			})
 		},
 		proberOpts...,
 	)

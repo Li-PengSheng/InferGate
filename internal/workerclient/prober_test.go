@@ -134,8 +134,8 @@ func TestProberTwoConsecutiveSuccessesFailureResetAndRestartIdentity(t *testing.
 	}
 	prober := NewProber(
 		map[string]ProbeTarget{"worker-a": target},
-		func(id string, avail bool, reason HealthReason) {
-			events = append(events, event{avail: avail, reason: reason})
+		func(id string, update HealthUpdate) {
+			events = append(events, event{avail: update.Available, reason: update.Reason})
 		},
 		WithProberClock(curNow),
 	)
@@ -233,8 +233,8 @@ func TestProberStaleProbeDoesNotOverrideFreshInferenceFailure(t *testing.T) {
 	var lastAvail atomic.Bool
 	prober := NewProber(
 		map[string]ProbeTarget{"worker-a": target},
-		func(id string, avail bool, reason HealthReason) {
-			lastAvail.Store(avail)
+		func(id string, update HealthUpdate) {
+			lastAvail.Store(update.Available)
 		},
 		WithProberClock(func() time.Time { return now }),
 	)
@@ -403,8 +403,8 @@ func TestProberGPUGuardStalenessAndIndependentTimestamps(t *testing.T) {
 			}
 			prober := NewProber(
 				map[string]ProbeTarget{"w1": target},
-				func(id string, avail bool, reason HealthReason) {
-					gotReason = reason
+				func(id string, update HealthUpdate) {
+					gotReason = update.Reason
 				},
 				WithProberClock(func() time.Time { return base }),
 			)
@@ -444,11 +444,11 @@ func TestProberSlowNodeDoesNotBlockHealthyNodeAndStopIsBounded(t *testing.T) {
 			"slow": slowTarget,
 			"fast": fastTarget,
 		},
-		func(id string, avail bool, reason HealthReason) {
-			if stopped.Load() && avail {
+		func(id string, update HealthUpdate) {
+			if stopped.Load() && update.Available {
 				reopenedAfterStop.Store(true)
 			}
-			if id == "fast" && avail {
+			if id == "fast" && update.Available {
 				fastOnce.Do(func() { close(fastReady) })
 			}
 		},
@@ -479,5 +479,92 @@ func TestProberSlowNodeDoesNotBlockHealthyNodeAndStopIsBounded(t *testing.T) {
 	}
 	if reopenedAfterStop.Load() {
 		t.Fatal("prober reopened an instance after Stop()")
+	}
+}
+
+func TestProberP1_01PublishRaceAfterEpochCheckDoesNotReopenFailedInstance(t *testing.T) {
+	// P1-01 运行期复现：探测 2 在锁内通过 epoch 校验并解锁后、实际发布到下游之前被阻塞；
+	// 期间推理失败调用 ReportFailure 先行发布 available=false，随后放行旧探测 2 的发布，
+	// 下游最终状态绝不得被旧探测重新开放为 available=true。
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	target := &fakeProbeTarget{
+		statusFn: func(ctx context.Context) (*inferencev1.StatusResponse, error) {
+			return healthyStatus("proc-1", now), nil
+		},
+	}
+
+	probe2NotifyEntered := make(chan struct{})
+	releaseProbe2Notify := make(chan struct{})
+	var blockOnce sync.Once
+
+	var (
+		sinkMu      sync.Mutex
+		sinkAvail   bool
+		sinkVersion uint64
+		probe2Ver   uint64
+		failVer     uint64
+	)
+	prober := NewProber(
+		map[string]ProbeTarget{"worker-a": target},
+		func(id string, update HealthUpdate) {
+			if update.Available {
+				blockOnce.Do(func() {
+					sinkMu.Lock()
+					probe2Ver = update.Version
+					sinkMu.Unlock()
+					close(probe2NotifyEntered)
+					<-releaseProbe2Notify
+				})
+			} else if update.Reason == ReasonUnavailable && probe2Ver > 0 {
+				sinkMu.Lock()
+				failVer = update.Version
+				sinkMu.Unlock()
+			}
+			sinkMu.Lock()
+			if update.Version > sinkVersion {
+				sinkVersion = update.Version
+				sinkAvail = update.Available
+			}
+			sinkMu.Unlock()
+		},
+		WithProberClock(func() time.Time { return now }),
+	)
+
+	// 第 1 次探测：consecutive=1，仍为 false。
+	prober.ProbeOnce(context.Background(), "worker-a")
+
+	// 第 2 次探测在协程中执行，会在 st.mu 解锁后、写入下游前卡在 probe2NotifyEntered。
+	probe2Done := make(chan struct{})
+	go func() {
+		defer close(probe2Done)
+		prober.ProbeOnce(context.Background(), "worker-a")
+	}()
+	select {
+	case <-probe2NotifyEntered:
+	case <-time.After(time.Second):
+		t.Fatal("probe 2 did not reach notify barrier")
+	}
+
+	// 推理故障在探测 2 实际发布前调用 ReportFailure，获得更高单调版本号。
+	prober.ReportFailure("worker-a", ReasonUnavailable)
+
+	// 放行迟到的探测 2 发布。
+	close(releaseProbe2Notify)
+	select {
+	case <-probe2Done:
+	case <-time.After(time.Second):
+		t.Fatal("probe 2 did not finish")
+	}
+
+	sinkMu.Lock()
+	gotAvail := sinkAvail
+	gotProbe2Ver := probe2Ver
+	gotFailVer := failVer
+	sinkMu.Unlock()
+	if gotFailVer <= gotProbe2Ver {
+		t.Fatalf("expected ReportFailure version (%d) > delayed probe 2 version (%d)", gotFailVer, gotProbe2Ver)
+	}
+	if gotAvail {
+		t.Fatal("delayed probe 2 notify reopened failed instance in downstream sink after ReportFailure")
 	}
 }

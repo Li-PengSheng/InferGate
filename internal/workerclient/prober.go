@@ -36,8 +36,18 @@ type ProbeTarget interface {
 	GetStatus(ctx context.Context) (*inferencev1.StatusResponse, error)
 }
 
+// HealthUpdate 描述单个实例单次探测或推理故障产生的完整可用性状态更新。
+// Version 为每实例严格单调递增版本号，供调度器在自身临界区内拒绝乱序到达的旧更新。
+type HealthUpdate struct {
+	Version          uint64
+	Available        bool
+	Reason           HealthReason
+	StatusValidUntil time.Time
+	GPUValidUntil    time.Time
+}
+
 // AvailabilityCallback 在实例可用性或不可用原因变化时同步通知上层调度器。
-type AvailabilityCallback func(instanceID string, available bool, reason HealthReason)
+type AvailabilityCallback func(instanceID string, update HealthUpdate)
 
 // ProberOption 配置 Prober 的周期、超时与时钟（默认采用 SPEC 常量与真实系统时钟）。
 type ProberOption func(*Prober)
@@ -73,14 +83,13 @@ type instanceProbeState struct {
 	id     string
 	target ProbeTarget
 
-	// mu 保护该实例的全部探测状态与 epoch 版本号；严禁在持锁期间发起网络 RPC。
+	// mu 保护该实例的全部探测状态与单调版本号；严禁在持锁期间发起网络 RPC。
 	mu                 sync.Mutex
-	epoch              uint64
+	version            uint64
 	consecutiveSuccess int
 	available          bool
 	reason             HealthReason
 	lastWorkerID       string
-	lastValidAt        time.Time
 }
 
 // Prober 为每个静态 Worker 实例运行独立、可取消的串行健康探测循环。
@@ -197,13 +206,18 @@ func (p *Prober) ReportFailure(instanceID string, reason HealthReason) {
 	}
 
 	st.mu.Lock()
-	st.epoch++
+	st.version++
+	ver := st.version
 	st.consecutiveSuccess = 0
 	st.available = false
 	st.reason = reason
 	st.mu.Unlock()
 
-	p.notify(instanceID, false, reason)
+	p.notify(instanceID, HealthUpdate{
+		Version:   ver,
+		Available: false,
+		Reason:    reason,
+	})
 }
 
 // ProbeOnce 对指定实例执行单轮完整探测（标准 Health + GetStatus），供后台循环与确定性单测共用。
@@ -216,26 +230,20 @@ func (p *Prober) ProbeOnce(ctx context.Context, instanceID string) {
 }
 
 func (p *Prober) runInstanceLoop(ctx context.Context, st *instanceProbeState) {
-	// 启动后立即执行首次探测，随后按 interval 周期串行刷新（同一实例绝不重叠探测）。
+	// 启动后立即执行首次探测，随后用 time.NewTicker 按固定 interval 触发串行探测：
+	//   - 避免单次探测耗时叠加到刷新周期（始终贴近 SPEC 1 秒刷新频率）；
+	//   - 单协程串行执行，若单轮探测慢于周期则 Ticker 自动丢弃重叠滴答，绝不并发重叠探测同一实例。
 	p.probeInstance(ctx, st)
 
-	timer := time.NewTimer(p.interval)
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}()
+	ticker := time.NewTicker(p.interval)
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-ticker.C:
 			p.probeInstance(ctx, st)
-			timer.Reset(p.interval)
 		}
 	}
 }
@@ -246,7 +254,7 @@ func (p *Prober) probeInstance(ctx context.Context, st *instanceProbeState) {
 	}
 
 	st.mu.Lock()
-	startEpoch := st.epoch
+	startVersion := st.version
 	st.mu.Unlock()
 
 	probeCtx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -266,62 +274,76 @@ func (p *Prober) probeInstance(ctx context.Context, st *instanceProbeState) {
 	}
 
 	now := p.now()
-	ok, failReason := p.validateProbeResponse(now, healthStatus, healthErr, statusResp, statusErr)
+	statusValidUntil, gpuValidUntil, ok, failReason := p.validateProbeResponse(now, healthStatus, healthErr, statusResp, statusErr)
 
 	var (
 		shouldNotify bool
-		newAvail     bool
-		newReason    HealthReason
+		update       HealthUpdate
 	)
 
 	st.mu.Lock()
-	if st.epoch != startEpoch || p.isStopped() {
+	if st.version != startVersion || p.isStopped() {
 		// 探测在途期间发生了推理故障隔离或 Gateway 停机：丢弃旧探测结果，绝不覆盖新状态。
 		st.mu.Unlock()
 		return
 	}
+
+	st.version++
+	ver := st.version
 
 	if !ok {
 		st.consecutiveSuccess = 0
 		st.available = false
 		st.reason = failReason
 		shouldNotify = true
-		newAvail = false
-		newReason = failReason
+		update = HealthUpdate{
+			Version:   ver,
+			Available: false,
+			Reason:    failReason,
+		}
 	} else if st.lastWorkerID != "" && st.lastWorkerID != statusResp.GetWorkerId() {
 		// 检测到运行时 Worker 进程身份变化（重启）：不触碰调度器 local_reserved，
 		// 强制重新确认连续两次健康探测（本次记为新身份的第 1 次成功，仍保持不可派发）。
 		st.lastWorkerID = statusResp.GetWorkerId()
 		st.consecutiveSuccess = 1
-		st.lastValidAt = now
 		st.available = false
 		st.reason = ReasonUnavailable
 		shouldNotify = true
-		newAvail = false
-		newReason = ReasonUnavailable
+		update = HealthUpdate{
+			Version:   ver,
+			Available: false,
+			Reason:    ReasonUnavailable,
+		}
 	} else {
 		st.lastWorkerID = statusResp.GetWorkerId()
 		st.consecutiveSuccess++
-		st.lastValidAt = now
 		if st.consecutiveSuccess >= RequiredConsecutiveSuccesses {
 			st.available = true
 			st.reason = ReasonNone
 			shouldNotify = true
-			newAvail = true
-			newReason = ReasonNone
+			update = HealthUpdate{
+				Version:          ver,
+				Available:        true,
+				Reason:           ReasonNone,
+				StatusValidUntil: statusValidUntil,
+				GPUValidUntil:    gpuValidUntil,
+			}
 		} else {
 			// 第 1 次成功仍保持未就绪，持续同步不可用状态。
 			st.available = false
 			st.reason = ReasonUnavailable
 			shouldNotify = true
-			newAvail = false
-			newReason = ReasonUnavailable
+			update = HealthUpdate{
+				Version:   ver,
+				Available: false,
+				Reason:    ReasonUnavailable,
+			}
 		}
 	}
 	st.mu.Unlock()
 
 	if shouldNotify {
-		p.notify(st.id, newAvail, newReason)
+		p.notify(st.id, update)
 	}
 }
 
@@ -331,60 +353,62 @@ func (p *Prober) validateProbeResponse(
 	healthErr error,
 	resp *inferencev1.StatusResponse,
 	statusErr error,
-) (bool, HealthReason) {
+) (statusValidUntil time.Time, gpuValidUntil time.Time, ok bool, reason HealthReason) {
 	if healthErr != nil || healthStatus != healthpb.HealthCheckResponse_SERVING {
-		return false, ReasonUnavailable
+		return time.Time{}, time.Time{}, false, ReasonUnavailable
 	}
 	if statusErr != nil || resp == nil {
-		return false, ReasonUnavailable
+		return time.Time{}, time.Time{}, false, ReasonUnavailable
 	}
 	if resp.GetWorkerId() == "" || resp.GetMaxConcurrency() <= 0 {
-		return false, ReasonUnavailable
+		return time.Time{}, time.Time{}, false, ReasonUnavailable
 	}
 
 	// 校验 Worker 状态采样时间（禁止 0/负值、未来时间戳或超过 5 秒过期）。
 	statusTS := resp.GetStatusSampledAtUnixMs()
 	if statusTS <= 0 {
-		return false, ReasonUnavailable
+		return time.Time{}, time.Time{}, false, ReasonUnavailable
 	}
 	statusAt := time.UnixMilli(statusTS)
 	if statusAt.Sub(now) > p.maxFutureSkew || now.Sub(statusAt) > p.statusStaleAfter {
-		return false, ReasonUnavailable
+		return time.Time{}, time.Time{}, false, ReasonUnavailable
 	}
+	statusValidUntil = statusAt.Add(p.statusStaleAfter)
 
 	// 校验 GPU 保护状态与独立 GPU 样本新鲜度。
 	if resp.GetGpuGuardEnabled() {
 		switch resp.GetGpuGuardState() {
 		case inferencev1.GpuGuardState_GPU_GUARD_STATE_PAUSED:
-			return false, ReasonGPUGuard
+			return time.Time{}, time.Time{}, false, ReasonGPUGuard
 		case inferencev1.GpuGuardState_GPU_GUARD_STATE_STALE:
-			return false, ReasonGPUStale
+			return time.Time{}, time.Time{}, false, ReasonGPUStale
 		case inferencev1.GpuGuardState_GPU_GUARD_STATE_OK:
 			if resp.GpuMemoryUsedBytes == nil || resp.GpuMemoryTotalBytes == nil || resp.GpuSampledAtUnixMs == nil {
-				return false, ReasonGPUStale
+				return time.Time{}, time.Time{}, false, ReasonGPUStale
 			}
 			total := *resp.GpuMemoryTotalBytes
 			used := *resp.GpuMemoryUsedBytes
 			if total == 0 || used > total {
-				return false, ReasonGPUStale
+				return time.Time{}, time.Time{}, false, ReasonGPUStale
 			}
 			gpuTS := *resp.GpuSampledAtUnixMs
 			if gpuTS <= 0 {
-				return false, ReasonGPUStale
+				return time.Time{}, time.Time{}, false, ReasonGPUStale
 			}
 			gpuAt := time.UnixMilli(gpuTS)
 			if gpuAt.Sub(now) > p.maxFutureSkew || now.Sub(gpuAt) > p.gpuStaleAfter {
-				return false, ReasonGPUStale
+				return time.Time{}, time.Time{}, false, ReasonGPUStale
 			}
+			gpuValidUntil = gpuAt.Add(p.gpuStaleAfter)
 		default:
-			return false, ReasonGPUStale
+			return time.Time{}, time.Time{}, false, ReasonGPUStale
 		}
 	}
 
 	if !resp.GetAcceptingRequests() {
-		return false, ReasonUnavailable
+		return time.Time{}, time.Time{}, false, ReasonUnavailable
 	}
-	return true, ReasonNone
+	return statusValidUntil, gpuValidUntil, true, ReasonNone
 }
 
 func (p *Prober) isStopped() bool {
@@ -393,13 +417,13 @@ func (p *Prober) isStopped() bool {
 	return p.stopped
 }
 
-func (p *Prober) notify(instanceID string, available bool, reason HealthReason) {
+func (p *Prober) notify(instanceID string, update HealthUpdate) {
 	if p.onChange == nil {
 		return
 	}
 	// 停机后再也不允许将实例重新开放给调度器。
-	if available && p.isStopped() {
+	if update.Available && p.isStopped() {
 		return
 	}
-	p.onChange(instanceID, available, reason)
+	p.onChange(instanceID, update)
 }
