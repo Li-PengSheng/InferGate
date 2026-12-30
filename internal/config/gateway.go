@@ -17,6 +17,8 @@ import (
 const (
 	// EnvGatewayHTTPAddr 指定 Gateway 对外 HTTP 监听地址。
 	EnvGatewayHTTPAddr = "INFERGATE_GATEWAY_HTTP_ADDR"
+	// EnvGatewayAdminAddr 指定 Gateway 内部管理 HTTP 监听地址（仅暴露内部 GET /metrics 与 /healthz，默认 "127.0.0.1:9092"）。
+	EnvGatewayAdminAddr = "INFERGATE_GATEWAY_ADMIN_ADDR"
 	// EnvGatewayMaxHandlers 指定 Gateway 入口活跃 HTTP Handler 上限（单位：个）。
 	EnvGatewayMaxHandlers = "INFERGATE_GATEWAY_MAX_HANDLERS"
 	// EnvGatewayAPIKey 指定 Gateway 静态 Bearer 鉴权密钥（必填，禁止内置默认密钥）。
@@ -78,6 +80,8 @@ const (
 
 	// DefaultGatewayHTTPAddr 是 Gateway HTTP 服务的默认监听地址。
 	DefaultGatewayHTTPAddr = ":8080"
+	// DefaultGatewayAdminAddr 是 Gateway 内部管理 HTTP 服务的默认监听地址（仅回环开放 /metrics）。
+	DefaultGatewayAdminAddr = "127.0.0.1:9092"
 	// DefaultGatewayMaxHandlers 是 Gateway 入口并发 Handler 的默认上限（单位：个）。
 	DefaultGatewayMaxHandlers = 64
 	// DefaultGatewayWorkerAddr 是本地单机开发场景下 Worker gRPC 的默认拨号目标地址。
@@ -163,6 +167,8 @@ type WorkerInstanceConfig struct {
 type GatewayConfig struct {
 	// HTTPAddr 为 Gateway HTTP 服务监听地址（host:port，默认 ":8080"）。
 	HTTPAddr string
+	// AdminAddr 为 Gateway 内部管理 HTTP 服务监听地址（host:port，默认 "127.0.0.1:9092"，仅内部暴露 /metrics）。
+	AdminAddr string
 	// MaxHandlers 为入口允许同时活跃的业务 HTTP Handler 上限（单位：个，默认 64，必须 > 0）。
 	MaxHandlers int
 	// APIKey 为静态 Bearer 鉴权密钥（必填，无默认值，严禁日志输出或透传至 Worker）。
@@ -195,6 +201,8 @@ type GatewayConfig struct {
 	LocalMaxQueueWait time.Duration
 	// Remote 为可选远程兼容 HTTP 模型池配置；为 nil 表示仅启用本地 gRPC 池。
 	Remote *RemotePoolConfig
+	// OTel 保存 Gateway 进程级 OpenTelemetry Trace 配置（默认关闭，未启用时不依赖 Jaeger）。
+	OTel OTelConfig
 }
 
 // LoadGateway 从环境变量加载并校验 Gateway 配置。
@@ -209,6 +217,17 @@ func LoadGateway() (GatewayConfig, error) {
 	}
 	if err := validateListenAddr(EnvGatewayHTTPAddr, httpAddr); err != nil {
 		return GatewayConfig{}, err
+	}
+
+	adminAddr, err := lookupOrDefault(EnvGatewayAdminAddr, DefaultGatewayAdminAddr)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	if err := validateListenAddr(EnvGatewayAdminAddr, adminAddr); err != nil {
+		return GatewayConfig{}, err
+	}
+	if canonicalListenAddr(httpAddr) == canonicalListenAddr(adminAddr) {
+		return GatewayConfig{}, fmt.Errorf("%s must not be identical to %s", EnvGatewayAdminAddr, EnvGatewayHTTPAddr)
 	}
 
 	maxHandlersRaw, err := lookupOrDefault(EnvGatewayMaxHandlers, strconv.Itoa(DefaultGatewayMaxHandlers))
@@ -341,8 +360,14 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, err
 	}
 
+	otelCfg, err := loadOTelConfig("infergate-gateway")
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+
 	return GatewayConfig{
 		HTTPAddr:            httpAddr,
+		AdminAddr:           adminAddr,
 		MaxHandlers:         maxHandlers,
 		APIKey:              apiKey,
 		WorkerAddr:          workerAddr,
@@ -359,6 +384,7 @@ func LoadGateway() (GatewayConfig, error) {
 		LocalQueueCapacity:  localQueueCap,
 		LocalMaxQueueWait:   localMaxQueueWait,
 		Remote:              remoteCfg,
+		OTel:                otelCfg,
 	}, nil
 }
 

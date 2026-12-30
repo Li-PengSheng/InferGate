@@ -26,6 +26,7 @@ func clearEnvVars(t *testing.T, keys ...string) {
 
 var allConfigEnvKeys = []string{
 	EnvGatewayHTTPAddr,
+	EnvGatewayAdminAddr,
 	EnvGatewayMaxHandlers,
 	EnvGatewayAPIKey,
 	EnvGatewayWorkerAddr,
@@ -63,6 +64,10 @@ var allConfigEnvKeys = []string{
 	EnvWorkerGPUGuardEnabled,
 	EnvWorkerGPUUUID,
 	EnvWorkerGPUReader,
+	EnvOTelEnabled,
+	EnvOTelExporterOTLPEndpoint,
+	EnvOTelServiceName,
+	EnvOTelSampleRatio,
 }
 
 func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
@@ -294,6 +299,7 @@ func TestLoadGatewayRemotePoolConfigAndConflicts(t *testing.T) {
 func defaultGatewayConfigForTest() GatewayConfig {
 	return GatewayConfig{
 		HTTPAddr:            DefaultGatewayHTTPAddr,
+		AdminAddr:           DefaultGatewayAdminAddr,
 		MaxHandlers:         DefaultGatewayMaxHandlers,
 		APIKey:              testSyntheticAPIKey,
 		WorkerAddr:          DefaultGatewayWorkerAddr,
@@ -315,6 +321,12 @@ func defaultGatewayConfigForTest() GatewayConfig {
 		},
 		LocalQueueCapacity: DefaultGatewayLocalQueueCapacity,
 		LocalMaxQueueWait:  DefaultGatewayLocalMaxQueueWait,
+		OTel: OTelConfig{
+			Enabled:      DefaultOTelEnabled,
+			OTLPEndpoint: DefaultOTelOTLPEndpoint,
+			ServiceName:  "infergate-gateway",
+			SampleRatio:  DefaultOTelSampleRatio,
+		},
 	}
 }
 
@@ -352,6 +364,7 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 			},
 			want: GatewayConfig{
 				HTTPAddr:            ":18080",
+				AdminAddr:           DefaultGatewayAdminAddr,
 				MaxHandlers:         128,
 				APIKey:              "synthetic-override-key",
 				WorkerAddr:          "worker.internal:50052",
@@ -373,6 +386,12 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 				},
 				LocalQueueCapacity: 0,
 				LocalMaxQueueWait:  1500 * time.Millisecond,
+				OTel: OTelConfig{
+					Enabled:      DefaultOTelEnabled,
+					OTLPEndpoint: DefaultOTelOTLPEndpoint,
+					ServiceName:  "infergate-gateway",
+					SampleRatio:  DefaultOTelSampleRatio,
+				},
 			},
 		},
 		{
