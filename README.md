@@ -25,7 +25,7 @@
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
-- Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；后续推进 D3.1（按需开启的本地 pprof）。
+- Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；D3.1 本地 pprof 已实现并完成两轮真实本地诊断实验记录，待审查验收（详见 [docs/verification/D3.1.md](docs/verification/D3.1.md)）。
 - Sprint 3：验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
 
 ## 目标架构
@@ -109,6 +109,10 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway / Worker | `INFERGATE_OTEL_EXPORTER_OTLP_ENDPOINT` | `127.0.0.1:4317` | OTLP gRPC 收集器地址（仅启用 OTel 时校验） |
 | Gateway / Worker | `INFERGATE_OTEL_SERVICE_NAME` | `infergate-gateway` / `infergate-worker` | OTel `service.name` 资源属性 |
 | Gateway / Worker | `INFERGATE_OTEL_SAMPLE_RATIO` | `1.0` | OTel 采样率（`[0.0, 1.0]`） |
+| Gateway | `INFERGATE_GATEWAY_PPROF_ENABLED` | `false` | 是否启用 Gateway 本地 pprof 诊断端口（默认关闭，不创建监听器或服务协程） |
+| Gateway | `INFERGATE_GATEWAY_PPROF_ADDR` | `127.0.0.1:6060` | pprof 监听地址（仅允许显式回环 IP:port，不得与公开 HTTP/管理端口冲突） |
+| Worker | `INFERGATE_WORKER_PPROF_ENABLED` | `false` | 是否启用 Worker 本地 pprof 诊断端口（默认关闭，不创建监听器或服务协程） |
+| Worker | `INFERGATE_WORKER_PPROF_ADDR` | `127.0.0.1:6061` | pprof 监听地址（仅允许显式回环 IP:port，不得与管理 HTTP/gRPC 端口冲突） |
 | Gateway | `INFERGATE_GATEWAY_MAX_HANDLERS` | `64` | 入口活跃业务 Handler 非阻塞并发上限 |
 | Gateway | `INFERGATE_GATEWAY_API_KEY` | **必填（无默认）** | 静态 Bearer 鉴权密钥（仅可见 ASCII、无空白/逗号/换行；请求须仅携带唯一 `Authorization` Header） |
 | Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态单 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC；与 `INFERGATE_GATEWAY_WORKERS` 互斥） |
@@ -301,6 +305,7 @@ mise exec -- go test -count=10 ./tests/integration/...
 - [B3 取消传播专项验收记录](docs/verification/B3.md)：记录本地与远程请求取消、截止时间传播、跨层资源回收矩阵及真实 Ollama 首帧后取消复测样本。
 - [C1 调度器与队列验收记录](docs/verification/C1.md)：记录 Gateway 单层有界 FIFO 队列、原子 `local_reserved` 预留、跨池共享实例唤醒与三层背压恢复验收矩阵。
 - [D3 可观测性验收记录](docs/verification/D3.md)：记录指标契约、跨进程 OpenTelemetry Trace、Prometheus/Grafana/Jaeger 集成与五服务 Docker Compose 实验证据。
+- [D3.1 本地 pprof 验收记录](docs/verification/D3.1.md)：记录按需诊断端口契约、自动化测试、两轮真实本地 CPU/heap/goroutine 采样与 E1 可复用采集分析命令。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
 - [开发路线](docs/ROADMAP.md)：春招版三个 Sprint 与历史验收记录。
