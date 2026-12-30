@@ -40,6 +40,38 @@
 
 **根因与修复**　`3a594d8` 将 builder 固定为 `golang:1.27.5-bookworm`，与本地/CI 工具链一致；随后 `./deploy/kind/up.sh` 实际构建 `infergate:kind-f1-v1`、部署并完成全部 kind 实验。
 
+### F1-05 · P1 · EndpointSlice 聚合丢失 terminating/未就绪冲突与重复 IP:port 容量风险
+
+**状态**　已实际复现、修复并经定向测试与独立 kind 复测验证，待复审（`1f62d80`）。
+
+**触发与复现**　原 [aggregate.go](../internal/k8sdiscovery/aggregate.go) 先调用 `endpointReady` 再按 UID 去重。失败测试 `TestCollectInstancesNonDispatchableUIDStateWinsRegardlessOfOrder` 构造同一 Pod UID 的 ready 切片与 terminating、Ready=false、Ready=nil、Serving=false 切片（两种遍历顺序）：修复前仍返回 `uid-a` 可派发实例；`TestCollectInstancesMalformedEndpointOrPortBlocksSameUID` 与 `TestCollectInstancesRejectsDuplicateAddressAcrossDifferentUIDs` 同样复现异常端口/地址被忽略、两个不同 UID 共享 IP:port 时返回两个实例（会被 Registry 按实例重复核算容量）。
+
+**根因与修复**　`1f62d80` 改为先按 UID 汇总后再决定候选：同一 UID 的任意 terminating/未就绪/Serving false/异常地址端口状态优先阻断，后续切片中的 ready 条目不能恢复；不同未阻断 UID 共享同一 IP:port 时全部阻断；旧 terminating UID 的地址不参与跨 UID 判断，保留 IP 复用恢复；其他 Service/Namespace 与 IPv6/FQDN 数据不参与目标聚合；结果与顺序无关、冲突移除后恢复。新增 `TestCollectInstances...` 系列覆盖冲突优先级、异常端口/地址、重复地址容量、隔离与恢复。独立 kind 复测 96/96 请求完整终态通过（见 [F1.md](verification/F1.md) 5.10）。
+
+### F1-06 · P1 · Worker `/drain` 非本地可触发不可逆排空
+
+**状态**　已实际复现、修复并经定向测试与独立 kind 复测验证，待复审（`22e2b23`）。
+
+**触发与复现**　原 `GET /drain` 无条件调用 `BeginDrain` 与 Health Shutdown，未检查请求来源；管理端口绑定 `0.0.0.0:9091`。失败测试 `TestWorkerDrainRequiresLoopbackRemoteAddr` 以非回环 `RemoteAddr`（含伪造 `X-Forwarded-For: 127.0.0.1`）请求：修复前返回 200 并进入 draining。
+
+**根因与修复**　`22e2b23` 在 handler 中仅依据 TCP `RemoteAddr` 判断回环，普通非本地请求返回 403，不读取可信代理头；新增同一 worker 二进制的 `worker drain` 子命令，默认连接 `127.0.0.1:<admin port>/drain`、客户端超时有界（2s）、目标必须回环；Kubernetes preStop 从 `httpGet` 改为 `exec ["/usr/local/bin/worker", "drain"]`。未新增独立管理服务、权限框架或运行时工具，Dockerfile 未变；readiness、metrics、SIGTERM 排空路径保持。kind 实测：另一 Pod 经 Worker IP 伪造 XFF 得 403 且 readiness 仍 200；Pod 内 `worker drain` 返回 0、readiness 变 false/503、EndpointSlice ready=false，二次执行仍为 0。
+
+### F1-07 · P2 · discovery 同步失败原因被主动 cancel 覆盖
+
+**状态**　已实际复现、修复并经定向测试验证，待复审（`c61011b`）。
+
+**触发与复现**　原 [discovery.go](../internal/k8sdiscovery/discovery.go) `Start` 在同步失败后先调用 `cancel()` 再读取 `runCtx.Err()`；失败测试模拟 List 持续失败触发同步超时，修复前错误为 `wait for EndpointSlice cache sync: context canceled`，把本地同步超时误归因为父 Context 取消。
+
+**根因与修复**　`c61011b` 在清理前保存 `parentErr` 与 `syncErr`：父 Context 结束返回 `context.Canceled` 归因，本地超时返回 `timed out after ...: context.DeadlineExceeded`；`TestDiscovererStartSyncFailuresAreBoundedAndCleaned` 分别断言父 Context 取消与同步超时两种错误。
+
+### F1-08 · P2 · 旧 F1 Stream 证据被截断，HTTP 200 不能当作流式成功
+
+**状态**　已只读核对原始记录并更正文档，未修改旧证据（新复测 `F1-review-fixes`，代码提交 `1f62d80`/`c61011b`/`22e2b23`）。
+
+**触发与复现**　只读审计旧 `/home/lmy/verification-data/InferGate/F1/requests/drain421.jsonl`：48 条 Stream 均 HTTP 200 且 `done=true`（旧 harness 采集时观测到 `[DONE]`），但每条 `response_sample` 恰为 1024 字符并截断，无法回读 `finish_reason` 或确认无 SSE error；52 条 Unary 的 `response_sample` 完整（241 字符）且含 `finish_reason=stop`。
+
+**根因与修复**　旧 harness 将响应样本截断保存，文档仅据此写成 HTTP 200/全部请求成功，未区分流式终态。已在 [F1.md](verification/F1.md) 5.4/7 明确该证据边界；独立新目录 `F1-review-fixes` 的 4→2 缩容复测逐请求保存完整 SSE body，并由独立校验器确认 48/48 Stream 均有唯一末位 `[DONE]`、紧邻的 `finish_reason=stop`、0 SSE error、正常 EOF，旧记录保持未改且校验通过。
+
 ## D3 · 可观测性第二轮复审
 
 ## D3 · 可观测性第二轮复审

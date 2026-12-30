@@ -168,8 +168,8 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 | `INFERGATE_GATEWAY_K8S_PORT_NAME` | `grpc` | 必须存在的命名 TCP 端口（IANA 端口名），不依赖 `Ports[0]` |
 
 - **发现生命周期**：`kubernetes` 模式使用 `InClusterConfig` 创建 typed discovery client 与专用 EndpointSlice SharedInformer；启动等待缓存同步，受调用方 Context 与 30 秒上限约束，失败返回可诊断错误并停止监听。Add/Update/Delete 回调只发送合并通知，不解析对象、不拨号、不调用 Registry。唯一后台协调循环读取缓存全量，按 Pod UID 聚合、去重、确定性排序后调用现有 `Registry.Reconcile`；失败按 `200ms → 2s` 有界退避自动重试。监听断线由 client-go 恢复；停机取消 informer 与协调循环，且停机后拒绝新的实例注册。`INFERGATE_GATEWAY_WORKER_CAPACITY` 在两种模式下都表示每个本地实例的容量（默认 4）。
-- **保守端点策略**：本轮只接受 IPv4 与指定命名 TCP 端口；缺少 targetRef/UID、未就绪（含 nil Ready，按未知/未就绪处理）、terminating、Serving 显式 false、地址或端口异常、同一 Pod UID 出现不同地址/端口冲突的端点均跳过；同 UID 同地址的重复端点去重；绝不用 IP 作为实例身份。空集合是合法状态，但缓存/API 读取失败不会被当作空集合。
-- **Worker 管理端口**：在现有管理端口新增内部 `GET /readyz` 与幂等 `GET /drain`。`/readyz` 依据 `accepting_requests` 返回 200/503；瞬时满载仍为 200，排空或 GPU 保护不接收时为 503。`/drain` 是 preStop 使用的 GET 触发器，幂等执行 `Admission.BeginDrain` 与 gRPC Health `Shutdown` 后立即返回，不等待在途请求；随后 SIGTERM 仍进入原有共享优雅排空预算与 `GracefulStop`，超时按既有强停流程处理。管理端口不通过 Worker 公开 Service 暴露，pprof 保持默认关闭，`terminationGracePeriodSeconds` 必须大于排空与强制回收预算之和。
+- **保守端点策略**：本轮只接受 IPv4 与指定命名 TCP 端口；按 Pod UID 聚合时非可派发状态优先：同一 UID 的任意端点只要出现 terminating、未就绪（含 nil Ready，按未知/未就绪处理）、Serving 显式 false 或地址/端口异常，即阻断整个 UID，后续切片中的 ready 条目不能恢复它；同 UID 多个不同地址/端口冲突阻断，相同地址去重；两个不同可派发 UID 同时声明相同 IP:port 时全部阻断，避免按实例重复核算容量（已阻断 UID 的地址不参与该判断，保留 IP 复用恢复）；结果不依赖切片遍历顺序，冲突切片移除后可在下次快照恢复。缺少 targetRef/UID 的端点跳过，绝不用 IP 作为实例身份；其他 Service/Namespace 与 IPv6/FQDN 切片不参与目标 UID 聚合。空集合是合法状态，但缓存/API 读取失败不会被当作空集合。
+- **Worker 管理端口**：在现有管理端口新增内部 `GET /readyz` 与仅接受回环 `RemoteAddr` 的幂等 `GET /drain`。`/readyz` 依据 `accepting_requests` 返回 200/503；瞬时满载仍为 200，排空或 GPU 保护不接收时为 503。`/drain` 仅接受 TCP 对端为回环地址的请求，拒绝普通非本地请求，且不信任 `X-Forwarded-For`/`X-Real-IP` 等可伪造代理头；它幂等执行 `Admission.BeginDrain` 与 gRPC Health `Shutdown` 后立即返回，不等待在途请求。Kubernetes preStop 使用同一 worker 二进制的 `worker drain` 子命令，在容器内通过回环管理端口触发该端点并立即退出（客户端请求有界超时）；随后 SIGTERM 仍进入原有共享优雅排空预算与 `GracefulStop`，超时按既有强停流程处理。管理端口不通过 Worker 公开 Service 暴露，pprof 保持默认关闭，`terminationGracePeriodSeconds` 必须大于排空与强制回收预算之和。
 - F1 的固定版本部署、最小权限清单与实机验收记录见 [docs/verification/F1.md](verification/F1.md)；F2 的每 Pod 指标、ServiceMonitor、Prometheus Adapter 与 HPA 不在 F1 范围内。
 
 ## 2. HTTP 与 gRPC 契约
@@ -275,7 +275,7 @@ Prometheus 按配置中的池、操作、有限状态和原因分类。禁用请
  
 Gateway 与 Worker 使用 otelgrpc 和一致的 TraceContext 传播配置。分别统计 RPC 建流、首个有效内容和整个 Recv 生命周期，成功必须读到合法终帧和正常 EOF。Worker 暴露活跃执行数、过载拒绝、显存保护和执行耗时。验收时同一条 Trace 能串联入口、排队、gRPC Client、Server 与执行器。
 
-- Gateway 通过独立内部管理端口 `INFERGATE_GATEWAY_ADMIN_ADDR`（默认 `127.0.0.1:9092`，禁止与 `INFERGATE_GATEWAY_HTTP_ADDR` 相同）提供 `GET /metrics`，公开业务端口严禁暴露 `/metrics`。Worker 复用已有管理端口 `INFERGATE_WORKER_ADMIN_ADDR`（默认 `:9091`）提供 `GET /metrics`、内部 `GET /readyz` 与 preStop 幂等触发 `GET /drain`（见 F1 约定）。
+- Gateway 通过独立内部管理端口 `INFERGATE_GATEWAY_ADMIN_ADDR`（默认 `127.0.0.1:9092`，禁止与 `INFERGATE_GATEWAY_HTTP_ADDR` 相同）提供 `GET /metrics`，公开业务端口严禁暴露 `/metrics`。Worker 复用已有管理端口 `INFERGATE_WORKER_ADMIN_ADDR`（默认 `:9091`）提供 `GET /metrics`、内部 `GET /readyz` 与仅接受回环请求的幂等 `GET /drain`（preStop 通过 `worker drain` 子命令触发，见 F1 约定）。
 - OpenTelemetry 通过 `INFERGATE_OTEL_ENABLED`（默认 `false`）、`INFERGATE_OTEL_EXPORTER_OTLP_ENDPOINT`（启用时默认 `127.0.0.1:4317`，明文 OTLP gRPC）、`INFERGATE_OTEL_SERVICE_NAME`（默认 `infergate-gateway` / `infergate-worker`）与 `INFERGATE_OTEL_SAMPLE_RATIO`（默认 `1.0`，范围 `[0, 1]`）配置；未启用时不连接外部收集器。`otelgrpc` 仅传播 W3C `TraceContext`，过滤 `/grpc.health.v1.Health/` 与 `GetStatus` 探测噪声；流式增量通过首内容/首工具 Span Event 记录，不为每个 token 创建独立 Span。
 
 ### 本地 pprof 诊断（D3.1）
@@ -302,7 +302,7 @@ kind + kube-prometheus-stack + ServiceMonitor + prometheus-adapter + autoscaling
 
 1. Prometheus 每 5 秒抓取一次。Adapter 按 namespace、pod 返回即时 Gauge，不用 rate 或 3 分钟聚合窗口。Worker 暴露 mock_worker_active_requests Gauge，空闲时仍输出 0。每个 Worker Pod 由 ServiceMonitor 单独抓取，Adapter 映射 namespace 和 pod，按 Pod 返回唯一值。用 custom.metrics.k8s.io 查询确认值与 Worker 日志一致。
 2. HPA 使用 Pods 类型指标 mock_worker_active_requests，AverageValue 为 3，最少 1、最多 4。指标来自被扩容的 Worker。Gateway 队列深度仅作对照。缩容稳定窗口设为 120 秒。
-3. Gateway 以只读、命名空间级 EndpointSlice list/watch 发现目标 Service 的就绪地址，按 Pod UID 区分实例，使用 client-go 的 EndpointSlice SharedInformer，启动等待缓存同步，断线后由客户端库恢复监听和必要的重新列举。回调只入队，后台按缓存全量聚合目标 Service 的切片并幂等更新实例，处理增删改与重复事件。禁止手写原始 Watch 循环或在回调中阻塞拨号。每个新增就绪副本增加 4 个可派发名额。终止中或未就绪节点立即停发，旧请求保留计数直到完成。先从可选集合移除，再等待在途归零后关闭连接。Worker 的 preStop 触发排空，readiness 失败并拒绝新 RPC，SIGTERM 进入限时 GracefulStop，超时调用 Stop。
+3. Gateway 以只读、命名空间级 EndpointSlice list/watch 发现目标 Service 的就绪地址，按 Pod UID 区分实例，使用 client-go 的 EndpointSlice SharedInformer，启动等待缓存同步，断线后由客户端库恢复监听和必要的重新列举。回调只入队，后台按缓存全量聚合目标 Service 的切片并幂等更新实例，处理增删改与重复事件。禁止手写原始 Watch 循环或在回调中阻塞拨号。每个新增就绪副本增加 4 个可派发名额。终止中或未就绪节点立即停发，旧请求保留计数直到完成。先从可选集合移除，再等待在途归零后关闭连接。Worker 的 preStop（exec `worker drain` 经回环管理端口）触发排空，readiness 失败并拒绝新 RPC，SIGTERM 进入限时 GracefulStop，超时调用 Stop。
 4. 以固定间隔约 14 RPS、Mock 每次处理 1 秒持续施压 240 秒，对比固定单副本和 HPA。采集副本数、每 Pod 指标及完成量、排队 P95、拒绝率、成功吞吐。扩容目标 1→4，观察新增 Pod 真实接流。停止施压后等待缩回 1，检查在途任务的终态。记录实际时间线，未达到目标按失败排查。
 5. 按实际就绪与接流时间分段。1→2→3→4 为参考轨迹，记录实际变化，不要求固定轮数。扩容过渡期单列 429、504，不能从总失败率剔除。四副本均接流且前期积压消退后统计稳态，窗口不足则延长施压并记录原因。与同等时长单副本窗口比较成功吞吐及排队 P95，报告样本量。确定性流量下稳态拒绝率目标为零，非零时排查抖动、排队和容量，不把理论容量当作保证。停压后另计缩容时间，确认两端在途、队列与预留均归零。
 6. 提交可重建集群的脚本、固定版本清单、受限 RBAC、资源 requests/limits、探针、压测与清理命令。结论限定为模拟 Worker 水平扩缩，不外推到物理 GPU。

@@ -58,6 +58,9 @@ Gateway 与 Worker 的 Service 均为 ClusterIP；Gateway 管理端口 9092 与 
 
 ```bash
 kubectl --context "$CTX" -n infergate port-forward svc/infergate-gateway 18080:8080
+# 仅容器内本地触发排空（与 preStop 相同命令；非本地 Pod IP 请求会被 403 拒绝）：
+# kubectl --context "$CTX" -n infergate exec <worker-pod> -- /usr/local/bin/worker drain
+
 # 非流式推理（合成演示密钥）
 curl -sS http://127.0.0.1:18080/v1/chat/completions \
   -H 'Authorization: Bearer infergate-kind-demo-synthetic-key-not-for-production' \
@@ -86,7 +89,7 @@ curl -sS http://127.0.0.1:19091/metrics | grep -E 'mock_worker_(active_requests|
 - `manifests/00-namespace.yaml`：独立 `infergate` namespace。
 - `manifests/10-rbac.yaml`：Gateway ServiceAccount 仅具备本 namespace 的 EndpointSlice `list/watch` 权限（无 `get`、无跨 namespace 权限）。
 - `manifests/15-secret.yaml`：仅含本地演示用合成 API Key，不是真实凭据。
-- `manifests/20-worker.yaml`：Worker Deployment/Service、`/readyz` readiness、`/healthz` liveness、`preStop` 调用幂等 `/drain`、`terminationGracePeriodSeconds: 30` 与 10s 优雅排空预算；管理端口不进入 Service。
+- `manifests/20-worker.yaml`：Worker Deployment/Service、`/readyz` readiness、`/healthz` liveness、`preStop` 以 `exec` 执行 `/usr/local/bin/worker drain`（容器内回环触发幂等 `/drain`）、`terminationGracePeriodSeconds: 30` 与 10s 优雅排空预算；管理端口不进入 Service。`/drain` 仅接受回环 `RemoteAddr`，非本地请求即使伪造 `X-Forwarded-For` 也返回 403。
 - `manifests/30-gateway.yaml`：Gateway Deployment/Service、固定 1 副本、本地池 16、每实例容量 4、ServiceAccount/RoleBinding、独立探针；不配置 HPA。
 - Worker 发现限定 IPv4 与命名端口 `grpc`；IPv6、未就绪、terminating、缺少 targetRef/UID 或冲突端点的保守处理见实现与验证文档。
 - 单控制面 kind 集群用于验证生命周期；watch 断线重连仅由 fake client 测试覆盖，不等同于真实集群网络中断实验。

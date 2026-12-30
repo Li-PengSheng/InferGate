@@ -23,7 +23,7 @@
 - **可靠性合并回归与测试效率优化（C2/C4 已验收）**：复用 B3/C1/D2 与停机测试完成 `C2-01`–`C2-10`、`C4-01`–`C4-10` 合并可靠性回归，收敛 `RouterConfig.WorkerResolver`（关闭 `D2-05`）并移除仅测试使用的生产导出方法，新增可选日常开发目标 `make race-fast`（默认 `make check` 与 CI 保持不变）。验收映射与耗时对照见 [docs/verification/C2-C4.md](docs/verification/C2-C4.md)。
 
 - **隔离 Mock 下的背压对照实验（E1 已验收）**：固定执行容量与到达轨迹，对比 A 直接并发（QueueCapacity=0，429 `capacity_full`）、B 仅限制等待时间（256，突发出现 429 `queue_full`）、B′ 补充对照（512，独立三轮正式实验与一轮诊断）与 C 完整背压（16）；区分 HTTP 429 主动拒绝与 HTTP 504 排队超时，记录成功吞吐、拒绝/超时率、成功延迟、排队 P95 桶估算、两端采样观测峰值、IdleStableTime（含 1s 稳定确认窗口）与事后 OverloadRecoveryTime；原始数据持久化于仓库外（未提交）。详见 [docs/verification/E1.md](docs/verification/E1.md)。
-- **Kubernetes EndpointSlice 动态发现与 Worker 排空（F1 已实现，待审查）**：新增 [internal/k8sdiscovery](internal/k8sdiscovery) 使用 client-go v0.37.0 typed discovery client 与专用 EndpointSlice SharedInformer，显式 `INFERGATE_GATEWAY_DISCOVERY_MODE=kubernetes` 启用且与静态 Worker 配置互斥；List/Watch 按 `kubernetes.io/service-name` 过滤，启动等待缓存同步，回调仅发非阻塞合并通知，单协调循环读取全量缓存、按 Pod UID 聚合去重并幂等调用现有 Registry；保守跳过 IPv6/FQDN、未就绪、terminating、缺失 targetRef/UID、冲突地址/端口与未使用命名端口的端点。Worker 管理端口新增内部 `GET /readyz` 与幂等 `GET /drain`（供 preStop 立即触发排空，SIGTERM 仍走现有有界 GracefulStop）；[deploy/kind](deploy/kind/README.md) 提供固定版本、独立集群/namespace/context、最小权限 EndpointSlice list/watch RBAC、探针、preStop、requests/limits 与清理脚本。已通过 fake client/informer 测试与真实 kind v1.37.0 的 1→2→4→2→1→0→1、Pod 删除重建、Unary/Stream 与逐 Pod 指标验收；详细时间线、Pod UID 与证据边界见 [docs/verification/F1.md](docs/verification/F1.md)。**F1 尚未合并、未推送，ROADMAP 未勾选。**
+- **Kubernetes EndpointSlice 动态发现与 Worker 排空（F1 已实现，待审查）**：新增 [internal/k8sdiscovery](internal/k8sdiscovery) 使用 client-go v0.37.0 typed discovery client 与专用 EndpointSlice SharedInformer，显式 `INFERGATE_GATEWAY_DISCOVERY_MODE=kubernetes` 启用且与静态 Worker 配置互斥；List/Watch 按 `kubernetes.io/service-name` 过滤，启动等待缓存同步，回调仅发非阻塞合并通知，单协调循环读取全量缓存、按 Pod UID 聚合去重并幂等调用现有 Registry；同一 UID 同时出现 ready 与 terminating/未就绪/异常端口时由非可派发状态阻断，两个不同 UID 共享同一 IP:port 时全部保守阻断，缺失 targetRef/UID、IPv6/FQDN 与未使用命名端口的端点跳过。Worker 管理端口新增内部 `GET /readyz` 与仅接受回环 `RemoteAddr` 的幂等 `GET /drain`；preStop 通过同一 worker 二进制的 `worker drain` 子命令在容器内触发，SIGTERM 仍走现有有界 GracefulStop；[deploy/kind](deploy/kind/README.md) 提供固定版本、独立集群/namespace/context、最小权限 EndpointSlice list/watch RBAC、探针、preStop、requests/limits 与清理脚本。已通过 fake client/informer 测试与真实 kind v1.37.0 的 1→2→4→2→1→0→1、Pod 删除重建、Unary/Stream 与逐 Pod 指标验收；详细时间线、Pod UID 与证据边界见 [docs/verification/F1.md](docs/verification/F1.md)。**F1 尚未合并、未推送，ROADMAP 未勾选。**
 
 ### 尚未实现（后续阶段）
 
@@ -74,7 +74,7 @@ mise exec -- protoc-gen-go-grpc --version
 ├── api/proto/inference/v1/inference.proto
 ├── cmd/
 │   ├── gateway/{main.go, main_test.go}         # Gateway Gin HTTP + 共享 Worker ClientConn 装配与停机
-│   └── worker/{main.go, admin.go, main_test.go} # Worker 管理 HTTP（含 /readyz、/drain）+ gRPC 装配与停机
+│   └── worker/{main.go, admin.go, drain.go, main_test.go} # Worker 管理 HTTP（含 /readyz、回环 /drain）、drain 子命令 + gRPC 装配与停机
 ├── deploy/kind/                                # F1 kind 清单、固定版本、RBAC 与启停脚本（不进入默认 CI）
 ├── docs/{ISSUES.md, InferGate-Handbook.md, ROADMAP.md, SPEC.md}
 ├── docs/verification/                           # 各阶段验收记录（含 F1.md）
@@ -148,7 +148,7 @@ mise exec -- protoc-gen-go-grpc --version
 | Gateway | `INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS` | `2048` | 远程池省略 `max_tokens` 时的默认输出上限（SPEC 初值） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_MAX_OUTPUT_TOKENS` | `4096` | 远程池显式 `max_tokens` 允许上限（B2 工程初值） |
 | Gateway | `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT` | `14s` | 远程池端到端请求总超时预算（SPEC 初值） |
-| Worker | `INFERGATE_WORKER_ADMIN_ADDR` | `:9091` | Worker 管理 HTTP 监听地址（`GET /healthz`、`/readyz`、`/metrics` 与 preStop 幂等触发器 `GET /drain`；仅 Pod 内部使用） |
+| Worker | `INFERGATE_WORKER_ADMIN_ADDR` | `:9091` | Worker 管理 HTTP 监听地址（`GET /healthz`、`/readyz`、`/metrics` 与仅接受回环 `RemoteAddr` 的幂等 `GET /drain`；preStop 使用 `worker drain` 子命令） |
 | Worker | `INFERGATE_WORKER_GRPC_ADDR` | `:50051` | Worker 内部 gRPC 监听地址（`InferenceService` + 标准 `Health`） |
 | Worker | `INFERGATE_WORKER_BACKEND` | `mock` | Worker 执行器类型（`mock` 或 `ollama`，单进程仅启用一种） |
 | Worker | `INFERGATE_WORKER_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama 本地 HTTP API 基础地址（B2 工程初值） |
