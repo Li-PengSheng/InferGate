@@ -997,11 +997,16 @@ func (p *poolState) checkAvailableBackendErr() error {
 //     且队列排空后 hasWaiters 为 false，timer 随即停止，不会空转；
 //   - 否则返回最晚过期实例的 validUntil + 1ms（越过严格 now.After 边界）。
 func (p *poolState) nextAllUnavailableDeadline() time.Time {
-	if p.direct || len(p.instances) == 0 {
+	// direct 为初始化后不可变字段，保留锁外快速返回；p.instances 由 capMu 保护，
+	// 必须在持锁后读取长度，避免与动态 removeInstanceLocked 改写切片发生数据竞争。
+	if p.direct {
 		return time.Time{}
 	}
 	p.sched.capMu.Lock()
 	defer p.sched.capMu.Unlock()
+	if len(p.instances) == 0 {
+		return time.Time{}
+	}
 	now := p.sched.now()
 	var latest time.Time
 	hasAvailable := false
