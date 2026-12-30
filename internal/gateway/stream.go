@@ -14,6 +14,9 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/status"
 )
 
@@ -329,6 +332,12 @@ func serveStreamCompletion(
 		}
 		outcomeSettled = true
 		cfg.Metrics.ObserveStreamOutcome(modelAlias, outcome)
+		if sp := trace.SpanFromContext(rpcCtx); sp.IsRecording() {
+			sp.SetAttributes(attribute.String("stream.outcome", outcome))
+			if outcome != observability.StreamOutcomeCompleted {
+				sp.SetStatus(otelcodes.Error, outcome)
+			}
+		}
 	}
 	if openStream == nil {
 		settleOutcome(observability.StreamOutcomeFailed)
@@ -598,10 +607,12 @@ func serveStreamCompletion(
 			if !ttftTextRecorded && p.Delta.Content != nil && *p.Delta.Content != "" {
 				ttftTextRecorded = true
 				cfg.Metrics.ObserveTTFT(modelAlias, observability.TTFTKindText, cfg.Now().Sub(entryTime))
+				trace.SpanFromContext(rpcCtx).AddEvent("first_text_delta")
 			}
 			if !ttftToolRecorded && len(p.Delta.ToolCalls) > 0 {
 				ttftToolRecorded = true
 				cfg.Metrics.ObserveTTFT(modelAlias, observability.TTFTKindTool, cfg.Now().Sub(entryTime))
+				trace.SpanFromContext(rpcCtx).AddEvent("first_tool_delta")
 			}
 			state = streamStateStreaming
 

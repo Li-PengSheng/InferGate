@@ -18,6 +18,8 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -453,7 +455,18 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 
 		// 从 HTTP Request Context 派生上游调用 Context，绝不使用 context.Background 切断取消传播：
 		// 当 HTTP 客户端断开连接时，reqCtx 取消会立即传递到 rpcCtx，触发 Worker gRPC 或远程 HTTP 取消。
-		rpcCtx, cancel := context.WithDeadline(reqCtx, effectiveDeadline)
+		opName := "unary"
+		if parsed.Stream {
+			opName = "stream"
+		}
+		traceCtx, rootSpan := observability.Tracer().Start(reqCtx, "gateway.chat_completions")
+		rootSpan.SetAttributes(
+			attribute.String("pool", parsed.Pool.ModelAlias),
+			attribute.String("operation", opName),
+		)
+		defer rootSpan.End()
+
+		rpcCtx, cancel := context.WithDeadline(traceCtx, effectiveDeadline)
 		defer cancel()
 
 		if err := rpcCtx.Err(); err != nil {
@@ -473,7 +486,18 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		// 仅在取得 Lease 后才允许执行后端 RPC 或远程 HTTP；排队期间绝不提交 HTTP 200，
 		// 且端到端总截止时间 effectiveDeadline 始终从入口锚定，不在出队派发时重置。
 		// 排队等待路径不执行同步入队日志回调，避免慢日志阻塞 Lease 接收或取消归还。
-		lease, waitStats, schedErr := cfg.Scheduler.SubmitWithStats(rpcCtx, parsed.Pool.ModelAlias, effectiveDeadline)
+		waitCtx, waitSpan := observability.Tracer().Start(rpcCtx, "gateway.scheduler.wait")
+		lease, waitStats, schedErr := cfg.Scheduler.SubmitWithStats(waitCtx, parsed.Pool.ModelAlias, effectiveDeadline)
+		waitSpan.SetAttributes(
+			attribute.String("pool", parsed.Pool.ModelAlias),
+			attribute.Bool("queued", waitStats.Queued),
+		)
+		if schedErr != nil {
+			waitSpan.SetStatus(otelcodes.Error, queueWaitOutcome(schedErr))
+		} else if lease != nil && lease.InstanceID() != "" {
+			waitSpan.SetAttributes(attribute.String("instance_id", lease.InstanceID()))
+		}
+		waitSpan.End()
 		if waitStats.Queued {
 			cfg.Metrics.ObserveQueueWait(parsed.Pool.ModelAlias, queueWaitOutcome(schedErr), waitStats.WaitDuration)
 		}

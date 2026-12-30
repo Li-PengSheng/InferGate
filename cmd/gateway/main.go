@@ -176,6 +176,24 @@ func runWithDeps(
 	shutdownTimeout time.Duration,
 	proberOpts ...workerclient.ProberOption,
 ) error {
+	// 阶段 1b：初始化可选 OpenTelemetry Trace（默认关闭，不依赖 Jaeger；停机时在 HTTP 排空后以独立有界超时关闭）。
+	shutdownTracing, err := observability.InitTracing(ctx, observability.TracingConfig{
+		Enabled:      cfg.OTel.Enabled,
+		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
+		ServiceName:  cfg.OTel.ServiceName,
+		SampleRatio:  cfg.OTel.SampleRatio,
+	})
+	if err != nil {
+		return fmt.Errorf("init gateway tracing: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), observability.DefaultTracingShutdownTimeout)
+		defer cancel()
+		if shutErr := shutdownTracing(shutCtx); shutErr != nil {
+			logger.Warn("shutdown gateway tracing failed", "err", shutErr)
+		}
+	}()
+
 	workers := effectiveWorkers(cfg)
 
 	// 阶段 2：为每个静态 Worker 实例创建长期复用的 gRPC Client（延迟建连，不要求 Worker 已在线）。
@@ -369,6 +387,24 @@ func serveGateway(
 		Metrics:            gwMetrics,
 		Logger:             logger,
 	}
+
+	// 阶段 1b：初始化可选 OpenTelemetry Trace（默认关闭，不依赖 Jaeger；停机时在 HTTP 排空后以独立有界超时关闭）。
+	shutdownTracing, err := observability.InitTracing(ctx, observability.TracingConfig{
+		Enabled:      cfg.OTel.Enabled,
+		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
+		ServiceName:  cfg.OTel.ServiceName,
+		SampleRatio:  cfg.OTel.SampleRatio,
+	})
+	if err != nil {
+		return fmt.Errorf("init gateway tracing: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), observability.DefaultTracingShutdownTimeout)
+		defer cancel()
+		if shutErr := shutdownTracing(shutCtx); shutErr != nil {
+			logger.Warn("shutdown gateway tracing failed", "err", shutErr)
+		}
+	}()
 
 	workers := effectiveWorkers(cfg)
 	logFields := []any{

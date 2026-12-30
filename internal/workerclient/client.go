@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -64,6 +65,7 @@ func New(target string) (*Client, error) {
 	conn, err := grpc.NewClient(
 		target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(observability.GRPCClientStatsHandler()),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("workerclient: create client conn for %s: %w", target, err)

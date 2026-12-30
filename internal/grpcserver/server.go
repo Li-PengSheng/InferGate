@@ -18,6 +18,8 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
 	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -167,17 +169,25 @@ func (s *InferenceServer) Generate(ctx context.Context, req *inferencev1.Generat
 		defer stopAfter()
 	}
 
+	execCtx, execSpan := observability.Tracer().Start(execCtx, "worker.executor.generate")
+	defer execSpan.End()
+
 	execStart := time.Now()
 	resp, err := s.executor.Generate(execCtx, req)
 	execDur := time.Since(execStart)
 	if err != nil {
-		s.metrics.ObserveExecution("unary", executionOutcome(ctx, err), execDur)
+		outcome := executionOutcome(ctx, err)
+		execSpan.SetAttributes(attribute.String("outcome", outcome))
+		execSpan.SetStatus(otelcodes.Error, outcome)
+		s.metrics.ObserveExecution("unary", outcome, execDur)
 		return nil, s.mapExecutorError(ctx, err)
 	}
 	if resp == nil {
+		execSpan.SetStatus(otelcodes.Error, "empty_response")
 		s.metrics.ObserveExecution("unary", "error", execDur)
 		return nil, status.Error(codes.Internal, "inference executor returned empty response")
 	}
+	execSpan.SetAttributes(attribute.String("outcome", "ok"))
 	s.metrics.ObserveExecution("unary", "ok", execDur)
 	return resp, nil
 }
@@ -273,20 +283,31 @@ func (s *InferenceServer) GenerateStream(req *inferencev1.GenerateRequest, strea
 		return nil
 	}
 
+	execCtx, execSpan := observability.Tracer().Start(execCtx, "worker.executor.generate_stream")
+	defer execSpan.End()
+
 	execStart := time.Now()
 	if err := streamExec.GenerateStream(execCtx, req, emit); err != nil {
-		s.metrics.ObserveExecution("stream", executionOutcome(ctx, err), time.Since(execStart))
+		outcome := executionOutcome(ctx, err)
+		execSpan.SetAttributes(attribute.String("outcome", outcome))
+		execSpan.SetStatus(otelcodes.Error, outcome)
+		s.metrics.ObserveExecution("stream", outcome, time.Since(execStart))
 		return s.mapStreamError(ctx, sendErr, err)
 	}
 	// 防御执行器吞掉 emit 返回的校验/取消/Send 错误而返回 nil，避免向 Gateway 发出正常 EOF 掩盖故障。
 	if emitErr != nil {
-		s.metrics.ObserveExecution("stream", executionOutcome(ctx, emitErr), time.Since(execStart))
+		outcome := executionOutcome(ctx, emitErr)
+		execSpan.SetAttributes(attribute.String("outcome", outcome))
+		execSpan.SetStatus(otelcodes.Error, outcome)
+		s.metrics.ObserveExecution("stream", outcome, time.Since(execStart))
 		return s.mapStreamError(ctx, sendErr, emitErr)
 	}
 	if !finalSent {
+		execSpan.SetStatus(otelcodes.Error, "missing_final_chunk")
 		s.metrics.ObserveExecution("stream", "error", time.Since(execStart))
 		return status.Error(codes.Internal, "stream executor completed without final chunk")
 	}
+	execSpan.SetAttributes(attribute.String("outcome", "ok"))
 	s.metrics.ObserveExecution("stream", "ok", time.Since(execStart))
 	return nil
 }

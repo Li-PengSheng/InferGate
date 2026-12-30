@@ -90,6 +90,24 @@ func runWithConfig(
 		forceReclaimTimeout = defaultForceReclaimTimeout
 	}
 
+	// 阶段 1b：初始化可选 OpenTelemetry Trace（默认关闭，不依赖 Jaeger；停机时在业务排空后以独立有界超时关闭）。
+	shutdownTracing, err := observability.InitTracing(ctx, observability.TracingConfig{
+		Enabled:      cfg.OTel.Enabled,
+		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
+		ServiceName:  cfg.OTel.ServiceName,
+		SampleRatio:  cfg.OTel.SampleRatio,
+	})
+	if err != nil {
+		return fmt.Errorf("init worker tracing: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), observability.DefaultTracingShutdownTimeout)
+		defer cancel()
+		if shutErr := shutdownTracing(shutCtx); shutErr != nil {
+			logger.Warn("shutdown worker tracing failed", "err", shutErr)
+		}
+	}()
+
 	var (
 		admOpts    []worker.AdmissionOption
 		gpuSampler *gpuguard.Sampler
@@ -321,7 +339,7 @@ func serveDualWithConfig(
 		return fmt.Errorf("init inference grpc server: %w", err)
 	}
 
-	grpcSrv := grpc.NewServer()
+	grpcSrv := grpc.NewServer(grpc.StatsHandler(observability.GRPCServerStatsHandler()))
 	inferencev1.RegisterInferenceServiceServer(grpcSrv, infSrv)
 
 	healthSrv := health.NewServer()
