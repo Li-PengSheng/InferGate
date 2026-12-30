@@ -41,6 +41,7 @@ func testGatewayConfig(addr string) config.GatewayConfig {
 		WorkerCapacity:      4,
 		LocalQueueCapacity:  16,
 		LocalMaxQueueWait:   2 * time.Second,
+		DiscoveryMode:       config.DiscoveryModeStatic,
 	}
 }
 
@@ -862,4 +863,163 @@ func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testin
 			t.Fatalf("closeCounts = (%d, %d), want (1, 1)", clientA.closeCount.Load(), clientB.closeCount.Load())
 		}
 	})
+}
+
+func kubernetesTestGatewayConfig(addr string) config.GatewayConfig {
+	cfg := testGatewayConfig(addr)
+	cfg.DiscoveryMode = config.DiscoveryModeKubernetes
+	cfg.Kubernetes = &config.KubernetesDiscoveryConfig{
+		Namespace: "infergate",
+		Service:   "mock-llm-worker",
+		PortName:  "grpc",
+	}
+	cfg.Workers = nil
+	// 故意保留静态默认地址，断言 kubernetes 模式绝不回退为静态 Worker。
+	cfg.WorkerAddr = "static-should-not-be-used:50051"
+	return cfg
+}
+
+type fakeWorkerDiscovery struct {
+	startFn     func(context.Context) error
+	client      *orderTrackingWorkerClient
+	startCount  atomic.Int32
+	stopCount   atomic.Int32
+	closeAtStop atomic.Int32
+}
+
+func (d *fakeWorkerDiscovery) Start(ctx context.Context) error {
+	d.startCount.Add(1)
+	if d.startFn != nil {
+		return d.startFn(ctx)
+	}
+	return nil
+}
+
+func (d *fakeWorkerDiscovery) Stop() {
+	if d.client != nil {
+		d.closeAtStop.Store(d.client.closeCount.Load())
+	}
+	d.stopCount.Add(1)
+}
+
+func TestEffectiveWorkersKubernetesModeIgnoresStaticFallback(t *testing.T) {
+	cfg := kubernetesTestGatewayConfig("127.0.0.1:18080")
+	cfg.Workers = []config.WorkerInstanceConfig{{ID: "static-x", Addr: "127.0.0.1:50051", Capacity: 2}}
+	if got := effectiveWorkers(cfg); len(got) != 0 {
+		t.Fatalf("effectiveWorkers(kubernetes) = %+v, want no static instance", got)
+	}
+}
+
+func TestRunWithDepsKubernetesDiscoveryRegistersInstanceAndStopsBeforeClose(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
+	oldDiscovery := newWorkerDiscovery
+	var disc *fakeWorkerDiscovery
+	newWorkerDiscovery = func(_ config.GatewayConfig, registry *workerregistry.Registry, _ *slog.Logger) (workerDiscovery, error) {
+		disc = &fakeWorkerDiscovery{
+			client: client,
+			startFn: func(context.Context) error {
+				return registry.Reconcile([]workerregistry.Instance{{ID: "pod-uid-1", Addr: "127.0.0.1:51001", Capacity: 2}})
+			},
+		}
+		return disc, nil
+	}
+	defer func() { newWorkerDiscovery = oldDiscovery }()
+
+	cfg := kubernetesTestGatewayConfig(rawLn.Addr().String())
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- runWithDeps(
+			srvCtx,
+			cfg,
+			func(string) (closableWorkerClient, error) { return client, nil },
+			func(string, string) (net.Listener, error) { return rawLn, nil },
+			discardLogger(),
+			2*time.Second,
+			workerclient.WithProbeInterval(5*time.Millisecond),
+		)
+	}()
+	client.waitReady(t)
+	if disc == nil || disc.startCount.Load() != 1 {
+		t.Fatalf("discovery Start count = %v, want 1", disc)
+	}
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	defer httpClient.CloseIdleConnections()
+	req, err := http.NewRequest(http.MethodPost, "http://"+rawLn.Addr().String()+"/v1/chat/completions",
+		strings.NewReader(`{"model":"mock-chat","messages":[{"role":"user","content":"discovered"}]}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("request through discovered instance failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	cancelSrv()
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runWithDeps did not exit")
+	}
+	if got := disc.stopCount.Load(); got != 1 {
+		t.Fatalf("discovery Stop count = %d, want 1", got)
+	}
+	if got := disc.closeAtStop.Load(); got != 0 {
+		t.Fatalf("worker client closed %d time(s) before discovery Stop, want 0", got)
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("worker client close count = %d, want 1", got)
+	}
+}
+
+func TestRunWithDepsKubernetesDiscoveryStartFailureClosesListener(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	ln := &closeNotifyListener{Listener: raw, closedCh: make(chan struct{})}
+	oldDiscovery := newWorkerDiscovery
+	var disc *fakeWorkerDiscovery
+	newWorkerDiscovery = func(_ config.GatewayConfig, _ *workerregistry.Registry, _ *slog.Logger) (workerDiscovery, error) {
+		disc = &fakeWorkerDiscovery{startFn: func(context.Context) error {
+			return errors.New("simulated cache sync timeout")
+		}}
+		return disc, nil
+	}
+	defer func() { newWorkerDiscovery = oldDiscovery }()
+
+	cfg := kubernetesTestGatewayConfig(ln.Addr().String())
+	err = runWithDeps(
+		context.Background(),
+		cfg,
+		func(string) (closableWorkerClient, error) { return &orderTrackingWorkerClient{}, nil },
+		func(string, string) (net.Listener, error) { return ln, nil },
+		discardLogger(),
+		time.Second,
+	)
+	if err == nil || !strings.Contains(err.Error(), "start kubernetes worker discovery") || !strings.Contains(err.Error(), "simulated cache sync timeout") {
+		t.Fatalf("runWithDeps() error = %v, want start discovery error", err)
+	}
+	select {
+	case <-ln.closedCh:
+	default:
+		t.Fatal("HTTP listener was not closed after discovery start failure")
+	}
+	if disc == nil || disc.startCount.Load() != 1 || disc.stopCount.Load() != 1 {
+		t.Fatalf("discovery lifecycle = %+v, want Start once and Stop once", disc)
+	}
 }

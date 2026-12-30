@@ -28,6 +28,7 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
+	"github.com/Li-PengSheng/InferGate/internal/k8sdiscovery"
 	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"github.com/Li-PengSheng/InferGate/internal/workerclient"
@@ -102,6 +103,10 @@ func run(ctx context.Context, logger *slog.Logger, shutdownTimeout time.Duration
 }
 
 func effectiveWorkers(cfg config.GatewayConfig) []config.WorkerInstanceConfig {
+	if cfg.DiscoveryMode == config.DiscoveryModeKubernetes {
+		// kubernetes 模式下静态列表必须为空，实例全部由 EndpointSlice 发现后经 Registry.Reconcile 投递。
+		return nil
+	}
 	if len(cfg.Workers) > 0 {
 		return cfg.Workers
 	}
@@ -113,6 +118,30 @@ func effectiveWorkers(cfg config.GatewayConfig) []config.WorkerInstanceConfig {
 		},
 	}
 }
+
+// workerDiscovery 抽象 Gateway 动态 Worker 来源的启动/停止生命周期；生产实现为 k8sdiscovery.Discoverer。
+type workerDiscovery interface {
+	Start(context.Context) error
+	Stop()
+}
+
+// defaultWorkerDiscovery 按配置构造 Kubernetes EndpointSlice 发现器，并复用 Registry 作为唯一协调目标。
+func defaultWorkerDiscovery(cfg config.GatewayConfig, registry *workerregistry.Registry, logger *slog.Logger) (workerDiscovery, error) {
+	if cfg.Kubernetes == nil {
+		return nil, errors.New("kubernetes discovery config is missing")
+	}
+	return k8sdiscovery.New(k8sdiscovery.Config{
+		Namespace:  cfg.Kubernetes.Namespace,
+		Service:    cfg.Kubernetes.Service,
+		PortName:   cfg.Kubernetes.PortName,
+		Capacity:   cfg.WorkerCapacity,
+		Reconciler: registry,
+		Logger:     logger,
+	})
+}
+
+// newWorkerDiscovery 是装配层测试缝：生产固定为 defaultWorkerDiscovery，测试可注入桩以验证生命周期与失败清理。
+var newWorkerDiscovery = defaultWorkerDiscovery
 
 // runWithDeps 是共享 Worker 连接、健康探测与调度器的唯一生命周期所有者。
 //
@@ -135,6 +164,10 @@ func runWithDeps(
 	shutdownTimeout time.Duration,
 	proberOpts ...workerclient.ProberOption,
 ) (returnErr error) {
+	if cfg.DiscoveryMode == "" {
+		// 手工装配测试与旧调用方未显式设置时按默认静态模式处理；LoadGateway 已显式写入 static。
+		cfg.DiscoveryMode = config.DiscoveryModeStatic
+	}
 	workers := effectiveWorkers(cfg)
 
 	// 阶段 2：创建 Gateway 模型池单层有界 FIFO 调度器。本地池接受动态实例且初始零实例；
@@ -196,6 +229,18 @@ func runWithDeps(
 		return fmt.Errorf("init worker registry desired instances: %w", err)
 	}
 
+	// 阶段 2c2：kubernetes 发现仅创建对象；首次 informer 同步与协调在 Registry.Start 之后执行。
+	// defer 顺序保证停机时先停发现器（等待协调循环退出），再由 Registry.Close 回收连接。
+	var discovery workerDiscovery
+	if cfg.DiscoveryMode == config.DiscoveryModeKubernetes {
+		d, diskErr := newWorkerDiscovery(cfg, registry, logger)
+		if diskErr != nil {
+			return fmt.Errorf("init kubernetes worker discovery: %w", diskErr)
+		}
+		discovery = d
+		defer discovery.Stop()
+	}
+
 	// 阶段 2d：若配置了可选远程兼容池，创建复用的远程 HTTP 客户端并登记排空后唯一清理入口。
 	var remoteClient closableRemoteClient
 	if cfg.Remote != nil {
@@ -246,7 +291,26 @@ func runWithDeps(
 
 	// 先启动探测循环，再登记停机回调；即使 ctx 已取消，AfterFunc 也会立即执行。
 	if err := registry.Start(ctx); err != nil {
+		_ = ln.Close()
+		if adminLn != nil {
+			_ = adminLn.Close()
+		}
+		if pprofLn != nil {
+			_ = pprofLn.Close()
+		}
 		return fmt.Errorf("start worker registry: %w", err)
+	}
+	if discovery != nil {
+		if startErr := discovery.Start(ctx); startErr != nil {
+			_ = ln.Close()
+			if adminLn != nil {
+				_ = adminLn.Close()
+			}
+			if pprofLn != nil {
+				_ = pprofLn.Close()
+			}
+			return fmt.Errorf("start kubernetes worker discovery: %w", startErr)
+		}
 	}
 	// 收到停机信号时立即停止调度器新准入（唤醒未派发等待者返回 503），并停止协调与健康探测；
 	// 已派发在途请求仍持有 Lease，待 httpserver.Serve 排空/强停返回后由 registry.Close 在有限预算内回收连接。
@@ -342,6 +406,7 @@ func serveGateway(
 		"service", serviceName,
 		"addr", ln.Addr().String(),
 		"worker_count", len(workers),
+		"discovery_mode", cfg.DiscoveryMode,
 		"model_alias", cfg.ModelAlias,
 		"upstream_model", cfg.UpstreamModel,
 		"max_handlers", cfg.MaxHandlers,
