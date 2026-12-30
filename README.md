@@ -77,6 +77,7 @@ mise exec -- protoc-gen-go-grpc --version
 │   ├── grpcserver/                             # Generate / GenerateStream / GetStatus RPC 与结构化错误映射
 │   ├── httpserver/                             # 公共 HTTP /healthz 与优雅停机
 │   ├── scheduler/                              # 每池单层有界 FIFO 队列、local_reserved 原子预留与跨池唤醒（C1）
+│   ├── gpuguard/                               # Worker GPU 显存双阈值保护、采样器及 NVML/nvidia-smi Reader
 │   ├── worker/                                 # 非阻塞硬并发准入与执行器小接口
 │   └── workerclient/                           # 可复用单实例 Worker gRPC Unary/Stream 客户端
 ├── tests/
@@ -132,6 +133,9 @@ mise exec -- protoc-gen-go-grpc --version
 | Worker | `INFERGATE_WORKER_MOCK_DELAY` | `1s` | Mock 执行器单次模拟推理时延（非负 Go duration，如 `0s`/`100ms`/`1s`） |
 | Worker | `INFERGATE_WORKER_ID` | 启动期自动生成 | 可选稳定实例 ID（同一进程生命周期内固定不变） |
 | Worker | `INFERGATE_WORKER_SHUTDOWN_TIMEOUT` | `5s` | `SIGINT`/`SIGTERM` 后管理 HTTP 与 gRPC 共享的排空停机预算（须 `> 0`） |
+| Worker | `INFERGATE_WORKER_GPU_GUARD_ENABLED` | `false` | 是否启用本地 GPU 显存保护（仅允许 `ollama` 后端，默认关闭，详见 [docs/SPEC.md](docs/SPEC.md)） |
+| Worker | `INFERGATE_WORKER_GPU_UUID` | 未设置 | 启用 GPU 保护时必填，显式绑定单一 NVIDIA GPU UUID |
+| Worker | `INFERGATE_WORKER_GPU_READER` | `auto` | GPU 显存采样器：`auto`（NVML 优先、失败回退同 UUID `nvidia-smi`）、`nvml` 或 `nvidia-smi` |
 
 > 真实模型配置提示：本地默认超时 `10s` 与远程默认超时 `14s` 为 A4/SPEC 工程初值。在 CPU 推理本地 Ollama 模型或调用长思考/高延迟远程模型时，请按实际模型显式调大 `INFERGATE_GATEWAY_REQUEST_TIMEOUT` 与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT`；如宿主机 CPU 推理存在线程敏感性，可在 Worker 启动时按需显式指定 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`（详见 [docs/verification/B2.md](docs/verification/B2.md) 与 [docs/ISSUES.md](docs/ISSUES.md) `B2-08`/`B2-10`）。
 

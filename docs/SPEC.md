@@ -131,6 +131,20 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
   - `503 worker_unavailable`：池绑定实例全部已知不可派发时快速失败，不进入等待队列；
   - `503 service_shutting_down`：Gateway 收到 `SIGINT`/`SIGTERM` 时立即关闭调度器新准入并唤醒队列中未派发任务，已派发在途请求继续持有 `Lease` 并在 `httpserver.Serve` 排空窗口内完成退出。
 
+### D1 Worker GPU 显存保护配置与边界约定
+
+在保持 A1–C1 契约与 `api/proto/inference/v1/inference.proto` 冻结不变的基础上，D1 为 `ollama` 后端 Worker 提供可选本地 GPU 显存准入保护（默认关闭，Mock 与 CPU Ollama 无需 GPU）：
+
+| 环境变量 | 默认值 | 校验与用途 |
+|---|---|---|
+| `INFERGATE_WORKER_GPU_GUARD_ENABLED` | `false` | 仅允许 `"true"` 或 `"false"`；禁止与 `INFERGATE_WORKER_BACKEND=mock` 组合 |
+| `INFERGATE_WORKER_GPU_UUID` | 未设置 | 启用保护时必填，显式绑定单一 NVIDIA GPU UUID（禁止含空白或回退至 GPU 0） |
+| `INFERGATE_WORKER_GPU_READER` | `auto` | 采样后端：`auto`（NVML 优先，初始化或采样失败自动回退同 UUID `nvidia-smi`）、`nvml` 或 `nvidia-smi` |
+
+- **具名默认常量**：高水位暂停 `90%`（`used/total >= 90%`，128 位精确整数比较避免溢出）、低水位恢复 `85%`（`used/total <= 85%`）、采样周期 `1s`、过期阈值 `5s`（`age > 5s` 判 `STALE`）、`nvidia-smi` 单次子进程超时 `2s`（独立进程组 + `WaitDelay` 防止孙进程持住管道）。
+- **迟滞与新鲜度正交**：`paused` 记忆状态与 `STALE` 过期判定严格分离——`91%（PAUSED）→ >5s（STALE）→ 88%` 仍保持 `PAUSED` 直到降至 `<= 85%`；首次有效样本直接落在 `(85%, 90%)` 区间时因尚未触及 `90%` 高水位，保持 `OK`。采样失败或非法样本（`total==0` / `used>total`）绝不刷新有效采样时间。
+- **准入与 `GetStatus` 边界**：`Admission.Acquire()` 严格按 `draining`（`Unavailable`）→ `GPU_GUARD`/`GPU_STALE`（`ResourceExhausted` + `ErrorInfo` → Gateway HTTP 503）→ `CAPACITY_FULL`（`ResourceExhausted` → HTTP 429）顺序执行；`draining` 不可被后续 GPU 恢复逆转；在途请求不受保护暂停影响；`GetStatus` 仅读内存快照（不触碰 GPU、不占名额），`status_sampled_at_unix_ms` 与 `gpu_sampled_at_unix_ms` 独立，显式 `0` 字节显存保留 `optional` 存在性。
+
 ## 2. HTTP 与 gRPC 契约
 
 - POST /v1/chat/completions 接受 Bearer Key。上游使用独立凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。
