@@ -102,6 +102,8 @@ type WorkerConfig struct {
 	GPUReader string
 	// OTel 保存 Worker 进程级 OpenTelemetry Trace 配置（默认关闭，未启用时不依赖 Jaeger）。
 	OTel OTelConfig
+	// PProf 保存 Worker 本地 pprof 诊断服务配置（默认关闭，启用时仅允许显式回环 IP）。
+	PProf PProfConfig
 }
 
 // LoadWorker 从环境变量加载并校验 Worker 配置。
@@ -196,6 +198,19 @@ func LoadWorker() (WorkerConfig, error) {
 		return WorkerConfig{}, err
 	}
 
+	pprofCfg, err := loadPProfConfig(EnvWorkerPProfEnabled, EnvWorkerPProfAddr, DefaultWorkerPProfEnabled, DefaultWorkerPProfAddr)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	if pprofCfg.Enabled {
+		if listenAddrsConflict(pprofCfg.Addr, adminAddr) {
+			return WorkerConfig{}, fmt.Errorf("%s must not conflict with %s", EnvWorkerPProfAddr, EnvWorkerAdminAddr)
+		}
+		if listenAddrsConflict(pprofCfg.Addr, grpcAddr) {
+			return WorkerConfig{}, fmt.Errorf("%s must not conflict with %s", EnvWorkerPProfAddr, EnvWorkerGRPCAddr)
+		}
+	}
+
 	return WorkerConfig{
 		AdminAddr:       adminAddr,
 		GRPCAddr:        grpcAddr,
@@ -210,6 +225,7 @@ func LoadWorker() (WorkerConfig, error) {
 		GPUUUID:         gpuUUID,
 		GPUReader:       gpuReader,
 		OTel:            otelCfg,
+		PProf:           pprofCfg,
 	}, nil
 }
 

@@ -262,11 +262,23 @@ Gateway 与 Worker 使用 otelgrpc 和一致的 TraceContext 传播配置。分�
 - Gateway 通过独立内部管理端口 `INFERGATE_GATEWAY_ADMIN_ADDR`（默认 `127.0.0.1:9092`，禁止与 `INFERGATE_GATEWAY_HTTP_ADDR` 相同）提供 `GET /metrics`，公开业务端口严禁暴露 `/metrics`。Worker 复用已有管理端口 `INFERGATE_WORKER_ADMIN_ADDR`（默认 `:9091`）提供 `GET /metrics`。
 - OpenTelemetry 通过 `INFERGATE_OTEL_ENABLED`（默认 `false`）、`INFERGATE_OTEL_EXPORTER_OTLP_ENDPOINT`（启用时默认 `127.0.0.1:4317`，明文 OTLP gRPC）、`INFERGATE_OTEL_SERVICE_NAME`（默认 `infergate-gateway` / `infergate-worker`）与 `INFERGATE_OTEL_SAMPLE_RATIO`（默认 `1.0`，范围 `[0, 1]`）配置；未启用时不连接外部收集器。`otelgrpc` 仅传播 W3C `TraceContext`，过滤 `/grpc.health.v1.Health/` 与 `GetStatus` 探测噪声；流式增量通过首内容/首工具 Span Event 记录，不为每个 token 创建独立 Span。
 
-### 本地 pprof 诊断（D3.1，待实现）
+### 本地 pprof 诊断（D3.1）
 
-Gateway 与 Worker 独立开关，默认关闭。显式启用时只允许独立的回环地址监听器和专用 ServeMux，分别指定端口。业务 API、管理端口、Ingress 和 Service 不暴露 /debug/pprof/。进程停机时关闭诊断服务。验收需同时检查关闭状态、启用后的端口隔离和退出后端口释放。
+Gateway 与 Worker 独立开关，默认关闭且不创建诊断监听器或服务协程。显式启用时只允许独立的回环地址监听器和专用 ServeMux，分别指定端口：
+
+| 进程 | 环境变量 | 默认值 | 校验与用途 |
+|---|---|---|---|
+| Gateway | `INFERGATE_GATEWAY_PPROF_ENABLED` | `false` | 仅允许 `true`/`false`；启用时才创建独立诊断监听器与服务协程 |
+| Gateway | `INFERGATE_GATEWAY_PPROF_ADDR` | `127.0.0.1:6060` | 必须为显式回环 IP:port；拒绝通配地址、非回环 IP、主机名、空主机、非法端口及与公开 HTTP/管理 HTTP 端口冲突 |
+| Worker | `INFERGATE_WORKER_PPROF_ENABLED` | `false` | 仅允许 `true`/`false`；启用时才创建独立诊断监听器与服务协程 |
+| Worker | `INFERGATE_WORKER_PPROF_ADDR` | `127.0.0.1:6061` | 必须为显式回环 IP:port；拒绝通配地址、非回环 IP、主机名、空主机、非法端口及与管理 HTTP/gRPC 端口冲突 |
+
+- **隔离与暴露**：使用 `net/http/pprof` 标准库 Handler，零新增依赖；启用时使用独立 Listener 与专用 ServeMux，显式注册 `Index`/`Cmdline`/`Profile`/`Symbol`/`Trace` 与 named profile。导入 `net/http/pprof` 默认向 `http.DefaultServeMux` 注册路由的副作用不得扩散：业务 Gin 路由与管理 ServeMux 绝不复用 `DefaultServeMux`。业务 API、管理端口、Compose、Service、Ingress 均不暴露 `/debug/pprof/`，诊断端口不得通过 Compose、Service 或 Ingress 发布。
+- **生命周期**：启动失败回收已创建监听器与共享资源；正常停机与采样期间停机均须有界退出，诊断服务收到停机信号后立即关闭连接并释放端口，不等待长时间 CPU profile 完成，不拖延业务排空。
 
 使用本地 Mock 与合成输入，记录进程、提交、负载和采样窗口。CPU 用于定位热点，heap 对比存活内存，goroutine 对比阻塞位置。原始 profile 留在本地，仓库只保留脱敏摘要。一次峰值不能证明泄漏，需比较重复负载和排空后状态。
+
+D3.1 验收记录见 [docs/verification/D3.1.md](verification/D3.1.md)，其中提供 E1 可直接复用的采集与分析命令；E1 单独运行性能基准。
 
 ## 6. Kubernetes 必验收
 

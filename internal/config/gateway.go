@@ -203,6 +203,8 @@ type GatewayConfig struct {
 	Remote *RemotePoolConfig
 	// OTel 保存 Gateway 进程级 OpenTelemetry Trace 配置（默认关闭，未启用时不依赖 Jaeger）。
 	OTel OTelConfig
+	// PProf 保存 Gateway 本地 pprof 诊断服务配置（默认关闭，启用时仅允许显式回环 IP）。
+	PProf PProfConfig
 }
 
 // LoadGateway 从环境变量加载并校验 Gateway 配置。
@@ -365,6 +367,19 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, err
 	}
 
+	pprofCfg, err := loadPProfConfig(EnvGatewayPProfEnabled, EnvGatewayPProfAddr, DefaultGatewayPProfEnabled, DefaultGatewayPProfAddr)
+	if err != nil {
+		return GatewayConfig{}, err
+	}
+	if pprofCfg.Enabled {
+		if listenAddrsConflict(pprofCfg.Addr, httpAddr) {
+			return GatewayConfig{}, fmt.Errorf("%s must not conflict with %s", EnvGatewayPProfAddr, EnvGatewayHTTPAddr)
+		}
+		if listenAddrsConflict(pprofCfg.Addr, adminAddr) {
+			return GatewayConfig{}, fmt.Errorf("%s must not conflict with %s", EnvGatewayPProfAddr, EnvGatewayAdminAddr)
+		}
+	}
+
 	return GatewayConfig{
 		HTTPAddr:            httpAddr,
 		AdminAddr:           adminAddr,
@@ -385,6 +400,7 @@ func LoadGateway() (GatewayConfig, error) {
 		LocalMaxQueueWait:   localMaxQueueWait,
 		Remote:              remoteCfg,
 		OTel:                otelCfg,
+		PProf:               pprofCfg,
 	}, nil
 }
 

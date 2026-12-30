@@ -132,3 +132,54 @@ func Serve(ctx context.Context, ln net.Listener, handler http.Handler, logger *s
 	logger.Info("http server stopped cleanly", "addr", listenAddr)
 	return nil
 }
+
+// ServeDiagnostics 运行独立诊断 HTTP 服务（如本地 pprof），沿用 Serve 的监听超时与非预期监听错误处理，
+// 但收到停机信号后立即关闭监听与在途连接，不等待诊断请求优雅完成。
+// 长时间 CPU profile 等诊断 Handler 不响应请求 Context 取消，若走优雅排空会拖延业务停机；
+// 诊断数据在停机时可丢弃，因此诊断服务必须在信号到达后立即释放端口并返回。
+// 调用方负责在启动失败路径关闭尚未移交的 Listener；正常返回或异常返回前本函数会关闭 ln。
+func ServeDiagnostics(ctx context.Context, ln net.Listener, handler http.Handler, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	listenAddr := ln.Addr().String()
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: DefaultReadHeaderTimeout,
+		IdleTimeout:       DefaultIdleTimeout,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+
+	serveErrCh := make(chan error, 1)
+	// 服务 goroutine：只由本函数通过 srv.Close 停止，并向唯一 channel 发送退出结果，保证不泄漏。
+	go func() {
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- nil
+			return
+		}
+		serveErrCh <- err
+	}()
+
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			return fmt.Errorf("diagnostics http server failed: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		logger.Info("shutdown signal received, closing diagnostics http server", "addr", listenAddr)
+	}
+
+	closeErr := srv.Close()
+	serveErr := <-serveErrCh
+	if serveErr != nil {
+		return fmt.Errorf("diagnostics http server exit: %w", serveErr)
+	}
+	if closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+		return fmt.Errorf("close diagnostics http server: %w", closeErr)
+	}
+	logger.Info("diagnostics http server stopped", "addr", listenAddr)
+	return nil
+}

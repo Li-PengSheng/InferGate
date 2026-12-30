@@ -84,6 +84,93 @@ func TestNewHealthMux(t *testing.T) {
 	})
 }
 
+func TestServeDiagnosticsImmediateCloseOnShutdown(t *testing.T) {
+	// 触发条件：诊断 Handler 通过 entered 通道确定性确认已进入执行，并无限期阻塞直至停机断言完成
+	// （release 只在断言结束后关闭，因此阻塞窗口显著长于 500ms 停机断言上界，模拟长时间诊断请求）。
+	// 可观察结果：停机信号到达后 ServeDiagnostics 有界返回、端口可重新绑定、客户端连接被立即解除；
+	// 本测试使用受控阻塞 Handler 验证停机边界，不声称真实 CPU profile 已启动；真实采集由 pprof 用例覆盖。
+	ln := newNotifyCloseListener(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	handlerDone := make(chan struct{})
+	var (
+		enteredOnce sync.Once
+		releaseOnce sync.Once
+	)
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		close(handlerDone)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- ServeDiagnostics(ctx, ln, handler, discardLogger()) }()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, err := client.Get("http://" + ln.Addr().String() + "/debug/pprof/")
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		reqDone <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("ServeDiagnostics exited prematurely: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("diagnostics handler did not start")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeDiagnostics() error = %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ServeDiagnostics did not exit promptly while handler blocked")
+	}
+
+	rebind, err := net.Listen("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("diagnostics port was not released: %v", err)
+	}
+	_ = rebind.Close()
+
+	select {
+	case err := <-reqDone:
+		if err == nil {
+			t.Fatal("diagnostics client unexpectedly received response after connection close")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("blocked diagnostics client did not observe connection release after shutdown")
+	}
+
+	unblock()
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked diagnostics handler did not exit after release")
+	}
+}
+
+func TestHealthMuxDoesNotExposePProf(t *testing.T) {
+	mux := NewHealthMux("gateway")
+	for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/goroutine"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404 on management mux", path, rec.Code)
+		}
+	}
+}
+
 func TestServeGracefulDrain(t *testing.T) {
 	// 并发测试通过 entered、ln.closed、handlerCanceled 与 release 固定以下执行顺序：
 	// 1. 请求进入 Handler 并阻塞；
