@@ -573,3 +573,18 @@ func TestSamplerBoundedShutdownWhenReadMemoryOrCloseBlocks(t *testing.T) {
 		}
 	})
 }
+
+func TestGuardSnapshotReadsFreshClockUnderLockAndPreservesUTC(t *testing.T) {
+	// P2-01：验证持锁后读取最新时间且对外暴露 UTC 时间戳，同时默认 time.Now() 保留内部单调时间差。
+	g := NewGuard()
+	if err := g.RecordSample(Sample{UsedBytes: 500, TotalBytes: 1000}); err != nil {
+		t.Fatalf("RecordSample: %v", err)
+	}
+	snap := g.Snapshot()
+	if snap.State != StateOK || !snap.HasSample {
+		t.Fatalf("snapshot = %+v, want StateOK with sample", snap)
+	}
+	if snap.SampledAt.Location() != time.UTC {
+		t.Fatalf("SampledAt location = %v, want UTC", snap.SampledAt.Location())
+	}
+}

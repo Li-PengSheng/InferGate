@@ -157,19 +157,21 @@ func NewGuard(opts ...GuardOption) *Guard {
 
 // RecordSample 校验并记录一次新的显存样本，刷新最近有效采样时间并按双阈值更新 paused 状态。
 // 若样本非法（total == 0 或 used > total），返回 ErrInvalidSample 且不修改任何内部状态。
+//
+// 时钟约定：在持锁后调用 g.now()（须为纯内存、快速、不可重入时钟）并保留原始 time.Time，
+// 避免锁前旧时间戳错序，同时保留 Go time.Now() 的单调时钟读数以供后续 Sub() 免疫墙钟跳变。
 func (g *Guard) RecordSample(sample Sample) error {
 	if err := sample.Validate(); err != nil {
 		return err
 	}
 
-	sampledAt := g.now().UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	g.hasSample = true
 	g.lastUsed = sample.UsedBytes
 	g.lastTotal = sample.TotalBytes
-	g.lastSampledAt = sampledAt
+	g.lastSampledAt = g.now()
 
 	switch {
 	case ratioAtLeastPercent(sample.UsedBytes, sample.TotalBytes, HighWatermarkPercent):
@@ -187,18 +189,21 @@ func (g *Guard) RecordError(_ error) {
 	// 故意不刷新 lastSampledAt 或 paused；保留该方法使采样器失败路径语义显式可读。
 }
 
-// Snapshot 在短内存锁内返回当前一致的 GPU 保护快照（纯内存运算，绝不执行硬件 I/O）。
+// Snapshot 在短内存锁内读取最新时间并返回当前一致的 GPU 保护快照（纯内存运算，绝不执行硬件 I/O）。
+// 内部新鲜度计算保留单调时钟差，对外暴露的 SampledAt 统一转换为 UTC 时间戳。
 func (g *Guard) Snapshot() Snapshot {
-	now := g.now().UTC()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	now := g.now()
 	snap := Snapshot{
 		Enabled:    true,
 		HasSample:  g.hasSample,
 		UsedBytes:  g.lastUsed,
 		TotalBytes: g.lastTotal,
-		SampledAt:  g.lastSampledAt,
+	}
+	if g.hasSample {
+		snap.SampledAt = g.lastSampledAt.UTC()
 	}
 
 	if !g.hasSample || now.Sub(g.lastSampledAt) > g.staleThreshold {
