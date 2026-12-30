@@ -6,6 +6,36 @@
 
 暂无。
 
+## D1 · Worker GPU 显存保护
+
+### D1-01 · P1 · 采样器有界等待后同步关闭 Reader 导致停机重新进入无界阻塞
+
+**状态**　已实际运行期复现、修复并通过 GPT 第二轮复核（`db2e36c`；`fd19509` 进一步将 NVML 切换为官方 `go-nvml` 绑定并保留单所有者停机模型）。
+
+**触发与复现**　在 `df4e5e8` 上使用持锁阻塞测试替身 `lockedBlockingReader`（模拟 `nvmlReader` 中 `ReadMemory` 与 `Close` 争抢同一把 `r.mu` 的行为）运行 `TestSamplerBoundedShutdownWhenReadMemoryOrCloseBlocks`：取消采样器上下文并经 `Wait(50ms)` 正常超时返回后，调用 `sampler.Close()`（对应 `cmd/worker/main.go` 退出时的 `defer gpuSampler.Close()`）在 200ms 内未返回（`sampler.Close() blocked after Wait timeout while ReadMemory held lock`），导致 Worker 的有界停机失效。
+
+**根因**　`nvmlReader.ReadMemory` 持 `r.mu` 执行同步 C 调用（原手写 CGO，现为官方 `go-nvml` 的 `GetMemoryInfo`），而 `nvmlReader.Close` 同样需要 `r.mu` 以避免与在途采样并发 `nvml.Shutdown`；原 `Sampler` 将 `Close()` 留在调用方 `defer` 同步执行，即使 `Wait(waitCtx)` 已超时退出，主协程退出时仍会因争抢 `r.mu`（或 `Reader.Close()` 自身阻塞）再次进入无界等待。
+
+**修复与回归**　`db2e36c` 在 [sampler.go](../internal/gpuguard/sampler.go) 与 [cmd/worker/main.go](../cmd/worker/main.go) 将 Reader 生命周期收归单所有者模型：采样器未启动（如启动期监听失败）时由 `defer Close()` 同步关闭 Reader；一旦 `Start(ctx)` 启动成功，Reader 关闭完全移交唯一后台采样协程在循环退出后串行执行，关闭完成后才关闭 `doneCh`，此后外部 `Close()` 绝不再同步调用 `reader.Close()`。回归测试见 [guard_test.go](../internal/gpuguard/guard_test.go) 的 `TestSamplerBoundedShutdownWhenReadMemoryOrCloseBlocks` 与 [cmd/worker/main_test.go](../cmd/worker/main_test.go) 的 `TestWorkerRunWithGPUSamplerShutdownBoundaries`（覆盖正常停机、监听失败、ReadMemory 持锁阻塞及 Reader.Close 阻塞四条路径）。
+
+**遗留限制**　Go 无法强杀阻塞在同步 C 函数中的单个 OS 线程；当底层驱动彻底卡死导致 `Wait` 超时，Worker 记录告警并返回非零退出码交由操作系统回收进程资源。
+
+### D1-02 · P1 · nvidia-smi 子进程派生孙进程继承管道导致超时控制失效
+
+**状态**　开发期实际复现并修复（`d22bbab`）。
+
+**触发与复现**　在 D1 开发期首次运行 `TestSMIReaderExecAndTimeout`（受控脚本 `#!/bin/sh\nsleep 10\n`，`WithSMITimeout(80ms)`）时，`exec.CommandContext` 仅向 `/bin/sh` 发送 `SIGKILL`，未终止继承了 stdout/stderr 管道的孙进程 `sleep 10`，导致 `cmd.Wait()` 阻塞满 `10.00s` 失败（`slow nvidia-smi took 10.003577532s, expected bounded timeout`）。
+
+**根因与修复**　`exec.CommandContext` 默认只终止直接子进程 PID，不清理其进程组，且 `bytes.Buffer` stdout/stderr 管道需等所有持有写端的进程退出才会 EOF。`d22bbab` 新增 [smi_unix.go](../internal/gpuguard/smi_unix.go) 设置 `SysProcAttr{Setpgid: true}` 与 `cmd.Cancel` 向整组发送 `syscall.Kill(-pid, SIGKILL)`，并在 [smi.go](../internal/gpuguard/smi.go) 增加 `cmd.WaitDelay = 200ms` 兜底管道回收；修复后 10 轮 `-race` 降至 `1.88s` 全部通过。
+
+### D1-03 · P2 · 未启动 Sampler 并发 Close 时的返回时机与 closeErr 同步缺口
+
+**状态**　GPT 第二轮静态复核记录（低影响 P2，后续维护项，本轮不扩大修复范围）。
+
+**风险说明**　在 [sampler.go](../internal/gpuguard/sampler.go) 中，若两个 goroutine 对**尚未调用 `Start`** 的同一个 `Sampler` 并发执行 `Close()`，第一个调用方在解锁后执行 `s.reader.Close()` 并写入 `s.closeErr`，第二个调用方在锁内看到 `closed == true` 后可能先于底层 `reader.Close()` 完成返回 `nil`，且对 `closeErr` 的读写缺少同步。
+
+**影响边界**　当前生产装配（[cmd/worker/main.go](../cmd/worker/main.go)）仅由主流程单次 `defer gpuSampler.Close()` 调用，不存在未启动态并发 `Close()` 路径；保留作为后续维护记录，必要时可用 `sync.Once` + 完成通道或持锁同步收口。
+
 ## C1 · Gateway 单层有界 FIFO 队列与容量原子预留
 
 ### C1-02 · P1 · 逐请求入队观测回调/消费协程导致的调度阻塞、停机挂起与 Lease 滞留

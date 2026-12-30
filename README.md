@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Phase 1 · A1–A4、Phase 2 · B1–B3 与 Phase 3 · C1 已验收）
+## 当前状态（A1–C1 已验收；Sprint 1 · D1 软件实现与离线验收通过，真机 NVIDIA GPU 待验）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f` 与 C1 已完成验收）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`；D1 软件与离线验收 `fd19509`）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -17,12 +17,13 @@
 - **请求取消、截止时间传播与跨层资源回收（B3）**：补齐 `OpenAICompatStream.Recv` 与 `OllamaExecutor.GenerateStream` 在已缓存多帧、读取后取消窗口及上游提前干净 EOF 时的上下文优先错误收口（`B3-01`）；完成 `B3-T01`–`B3-T12` 专项离线、真实双进程 TCP（受控 Ollama/远程上游）及并发场景 A–D（执行器延迟退出保容、正常完成与取消竞争服务端终态唯一、连续取消恢复、共享连接隔离）验收，并留存真实 Ollama 首帧后取消与恢复复测记录（见 [docs/verification/B3.md](docs/verification/B3.md)）。
 - **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Mock / Ollama / 远程兼容上游的 Unary 与 Streaming 文本及工具协议保真、池间隔离、Worker 离线时远程池可用、队列背压与快速拒绝、取消与超时回收及优雅停机端口释放。
 - **Gateway 单层有界 FIFO 队列与容量原子预留（C1）**：新增仅依赖 Go 标准库的 `internal/scheduler` 包，实现每模型池单层有界 FIFO 队列、单临界区不可分割的 `local_reserved` 原子预留与锁内时间/取消复核（`C1-01`）、跨池共享实例无分配唤醒、排队取消/超时与停机唤醒；接入 `internal/gateway` 与 `cmd/gateway` 统一管理本地与远程池的 Unary/SSE 生命周期，且等待路径无阻塞日志回调（`C1-02`）。三层验收矩阵与证据归属见 [docs/verification/C1.md](docs/verification/C1.md)。
+- **Worker GPU 显存保护与故障回退（D1 软件与离线验收通过，真机待验）**：新增 `internal/gpuguard` 包，基于官方 `github.com/NVIDIA/go-nvml v0.13.5-1`（`linux && cgo`）与同 UUID `nvidia-smi` 子进程组超时回退实现 90%/85% 双阈值迟滞保护、5 秒样本过期（含 `PAUSED → STALE → 88%` 迟滞记忆保持）与单所有者有界停机模型；接入 Worker `Admission`、Unary/Stream 准入（`GPU_GUARD`/`GPU_STALE` → HTTP 503）及 `GetStatus` optional 字段，Mock 与未启用保护的 CPU Ollama 路径及 `CGO_ENABLED=0` 均不依赖 NVIDIA 驱动。离线验收矩阵与真机复现步骤见 [docs/verification/D1.md](docs/verification/D1.md)（真实 NVIDIA GPU 实测待硬件环境补测）。
 
 ### 尚未实现（后续阶段）
 
-- Sprint 1 从 D1 显存保护开始，随后接入多 Worker 路由，合并验收取消、停机与并发回归。
-- Sprint 2 补齐 Compose、Prometheus、Grafana、Jaeger 和按需开启的本地 pprof。
-- Sprint 3 验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
+- Sprint 1：D1 真实 NVIDIA 硬件对照实验待补测；下一步独立推进 D2 静态多 Worker 路由，随后执行 C2 / C4 合并回归。
+- Sprint 2：补齐 Compose、Prometheus、Grafana、Jaeger 和按需开启的本地 pprof。
+- Sprint 3：验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
 
 ## 目标架构
 
@@ -77,6 +78,7 @@ mise exec -- protoc-gen-go-grpc --version
 │   ├── grpcserver/                             # Generate / GenerateStream / GetStatus RPC 与结构化错误映射
 │   ├── httpserver/                             # 公共 HTTP /healthz 与优雅停机
 │   ├── scheduler/                              # 每池单层有界 FIFO 队列、local_reserved 原子预留与跨池唤醒（C1）
+│   ├── gpuguard/                               # Worker GPU 显存双阈值保护、采样器及 NVML/nvidia-smi Reader
 │   ├── worker/                                 # 非阻塞硬并发准入与执行器小接口
 │   └── workerclient/                           # 可复用单实例 Worker gRPC Unary/Stream 客户端
 ├── tests/
@@ -132,6 +134,9 @@ mise exec -- protoc-gen-go-grpc --version
 | Worker | `INFERGATE_WORKER_MOCK_DELAY` | `1s` | Mock 执行器单次模拟推理时延（非负 Go duration，如 `0s`/`100ms`/`1s`） |
 | Worker | `INFERGATE_WORKER_ID` | 启动期自动生成 | 可选稳定实例 ID（同一进程生命周期内固定不变） |
 | Worker | `INFERGATE_WORKER_SHUTDOWN_TIMEOUT` | `5s` | `SIGINT`/`SIGTERM` 后管理 HTTP 与 gRPC 共享的排空停机预算（须 `> 0`） |
+| Worker | `INFERGATE_WORKER_GPU_GUARD_ENABLED` | `false` | 是否启用本地 GPU 显存保护（仅允许 `ollama` 后端，默认关闭，详见 [docs/SPEC.md](docs/SPEC.md)） |
+| Worker | `INFERGATE_WORKER_GPU_UUID` | 未设置 | 启用 GPU 保护时必填，显式绑定单一 NVIDIA GPU UUID |
+| Worker | `INFERGATE_WORKER_GPU_READER` | `auto` | GPU 显存采样器：`auto`（NVML 优先、失败回退同 UUID `nvidia-smi`）、`nvml` 或 `nvidia-smi` |
 
 > 真实模型配置提示：本地默认超时 `10s` 与远程默认超时 `14s` 为 A4/SPEC 工程初值。在 CPU 推理本地 Ollama 模型或调用长思考/高延迟远程模型时，请按实际模型显式调大 `INFERGATE_GATEWAY_REQUEST_TIMEOUT` 与 `INFERGATE_GATEWAY_REMOTE_REQUEST_TIMEOUT`；如宿主机 CPU 推理存在线程敏感性，可在 Worker 启动时按需显式指定 `INFERGATE_WORKER_OLLAMA_NUM_THREAD`（详见 [docs/verification/B2.md](docs/verification/B2.md) 与 [docs/ISSUES.md](docs/ISSUES.md) `B2-08`/`B2-10`）。
 

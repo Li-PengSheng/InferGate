@@ -32,11 +32,24 @@ const (
 	// EnvWorkerOllamaNumThread 指定 Ollama 单次 CPU 推理请求的线程数（options.num_thread，单位：线程数；未设置时省略该字段）。
 	// 注意：该项控制 Ollama 内部单次推理的 CPU 计算线程数，与 Worker 并发请求上限（INFERGATE_WORKER_MAX_CONCURRENCY）含义完全不同。
 	EnvWorkerOllamaNumThread = "INFERGATE_WORKER_OLLAMA_NUM_THREAD"
+	// EnvWorkerGPUGuardEnabled 指定是否启用本地 GPU 显存保护（"true" 或 "false"，默认 "false"）。
+	EnvWorkerGPUGuardEnabled = "INFERGATE_WORKER_GPU_GUARD_ENABLED"
+	// EnvWorkerGPUUUID 指定启用显存保护时显式绑定的 NVIDIA GPU UUID（启用时必填，严禁回退至默认 GPU 0）。
+	EnvWorkerGPUUUID = "INFERGATE_WORKER_GPU_UUID"
+	// EnvWorkerGPUReader 指定显存采样后端（"auto"、"nvml" 或 "nvidia-smi"，默认 "auto"）。
+	EnvWorkerGPUReader = "INFERGATE_WORKER_GPU_READER"
 
 	// WorkerBackendMock 表示确定性回显 Mock 执行器模式（默认）。
 	WorkerBackendMock = "mock"
 	// WorkerBackendOllama 表示本地 Ollama HTTP API 执行器模式。
 	WorkerBackendOllama = "ollama"
+
+	// WorkerGPUReaderAuto 优先使用 NVML，不可用时自动回退至同 UUID 的 nvidia-smi。
+	WorkerGPUReaderAuto = "auto"
+	// WorkerGPUReaderNVML 仅使用 NVML。
+	WorkerGPUReaderNVML = "nvml"
+	// WorkerGPUReaderNvidiaSMI 仅使用 nvidia-smi。
+	WorkerGPUReaderNvidiaSMI = "nvidia-smi"
 
 	// DefaultWorkerAdminAddr 是 Worker 管理 HTTP 的默认监听地址。
 	DefaultWorkerAdminAddr = ":9091"
@@ -52,6 +65,10 @@ const (
 	DefaultWorkerBackend = WorkerBackendMock
 	// DefaultWorkerOllamaBaseURL 是 Ollama 本地服务的默认 HTTP 地址（B2 工程初值）。
 	DefaultWorkerOllamaBaseURL = "http://127.0.0.1:11434"
+	// DefaultWorkerGPUGuardEnabled 默认关闭显存保护，确保 Mock 与 CPU Ollama 无需 GPU 即可运行。
+	DefaultWorkerGPUGuardEnabled = false
+	// DefaultWorkerGPUReader 是启用显存保护时的默认采样后端策略。
+	DefaultWorkerGPUReader = WorkerGPUReaderAuto
 )
 
 // WorkerConfig 保存 Worker 进程的启动配置。
@@ -77,6 +94,12 @@ type WorkerConfig struct {
 	OllamaBaseURL string
 	// OllamaNumThread 为可选的 Ollama CPU 推理线程数（单位：线程数；0 表示未配置，不向 Ollama 写入 options.num_thread）。
 	OllamaNumThread int
+	// GPUGuardEnabled 表示是否启用本地 GPU 显存保护（默认 false；仅允许与 ollama 后端组合）。
+	GPUGuardEnabled bool
+	// GPUUUID 为显式绑定的 NVIDIA GPU UUID（启用显存保护时必填）。
+	GPUUUID string
+	// GPUReader 为显存采样后端策略（"auto"、"nvml" 或 "nvidia-smi"，默认 "auto"）。
+	GPUReader string
 }
 
 // LoadWorker 从环境变量加载并校验 Worker 配置。
@@ -161,6 +184,11 @@ func LoadWorker() (WorkerConfig, error) {
 		return WorkerConfig{}, err
 	}
 
+	gpuGuardEnabled, gpuUUID, gpuReader, err := loadWorkerGPUGuardConfig(backendRaw)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
 	return WorkerConfig{
 		AdminAddr:       adminAddr,
 		GRPCAddr:        grpcAddr,
@@ -171,7 +199,60 @@ func LoadWorker() (WorkerConfig, error) {
 		Backend:         backendRaw,
 		OllamaBaseURL:   ollamaBaseURL,
 		OllamaNumThread: ollamaNumThread,
+		GPUGuardEnabled: gpuGuardEnabled,
+		GPUUUID:         gpuUUID,
+		GPUReader:       gpuReader,
 	}, nil
+}
+
+// loadWorkerGPUGuardConfig 解析并校验 D1 GPU 显存保护配置。
+// 规则：
+//   - 默认关闭，Mock 与未启用保护的 CPU Ollama 路径完全不要求 GPU；
+//   - 启用保护时禁止与 mock 后端组合（SPEC 第 4 节：Mock 池不读取宿主 GPU），且必须显式提供 GPU UUID；
+//   - 显式空值、非法布尔或未知 reader 均拒绝启动。
+func loadWorkerGPUGuardConfig(backend string) (enabled bool, uuid string, reader string, err error) {
+	enabledRaw, err := lookupOrDefault(EnvWorkerGPUGuardEnabled, strconv.FormatBool(DefaultWorkerGPUGuardEnabled))
+	if err != nil {
+		return false, "", "", err
+	}
+	switch enabledRaw {
+	case "true":
+		enabled = true
+	case "false":
+		enabled = false
+	default:
+		return false, "", "", fmt.Errorf("%s: must be \"true\" or \"false\"", EnvWorkerGPUGuardEnabled)
+	}
+
+	reader, err = lookupOrDefault(EnvWorkerGPUReader, DefaultWorkerGPUReader)
+	if err != nil {
+		return false, "", "", err
+	}
+	if reader != WorkerGPUReaderAuto && reader != WorkerGPUReaderNVML && reader != WorkerGPUReaderNvidiaSMI {
+		return false, "", "", fmt.Errorf("%s: must be %q, %q, or %q",
+			EnvWorkerGPUReader, WorkerGPUReaderAuto, WorkerGPUReaderNVML, WorkerGPUReaderNvidiaSMI)
+	}
+
+	if val, ok := os.LookupEnv(EnvWorkerGPUUUID); ok {
+		if err := validateModelName(EnvWorkerGPUUUID, val); err != nil {
+			return false, "", "", err
+		}
+		if strings.ContainsAny(val, " \t\r\n") {
+			return false, "", "", fmt.Errorf("%s: must not contain whitespace", EnvWorkerGPUUUID)
+		}
+		uuid = val
+	}
+
+	if enabled {
+		if backend == WorkerBackendMock {
+			return false, "", "", fmt.Errorf("%s cannot be enabled when %s is %q", EnvWorkerGPUGuardEnabled, EnvWorkerBackend, WorkerBackendMock)
+		}
+		if uuid == "" {
+			return false, "", "", fmt.Errorf("%s: is required when %s is true", EnvWorkerGPUUUID, EnvWorkerGPUGuardEnabled)
+		}
+	}
+
+	return enabled, uuid, reader, nil
 }
 
 // loadOptionalOllamaNumThread 解析可选的 INFERGATE_WORKER_OLLAMA_NUM_THREAD。

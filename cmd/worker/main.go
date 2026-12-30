@@ -26,6 +26,7 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/backend"
 	"github.com/Li-PengSheng/InferGate/internal/config"
+	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
 	"github.com/Li-PengSheng/InferGate/internal/grpcserver"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
@@ -60,7 +61,7 @@ func runMain() int {
 	return 0
 }
 
-// run 装配 Worker 的配置、准入控制、Mock 执行器、双端口监听与双服务生命周期。
+// run 装配 Worker 的配置、准入控制、执行器、可选 GPU 采样器、双端口监听与双服务生命周期。
 // 任一监听失败时立即关闭另一已成功绑定的 Listener，防止端口泄漏。
 func run(ctx context.Context, logger *slog.Logger) error {
 	// 阶段 1：加载并校验配置（仅报出错字段，不打印完整配置）。
@@ -69,9 +70,65 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("load worker config: %w", err)
 	}
 
-	adm, err := worker.NewAdmission(cfg.MaxConcurrency)
+	return runWithConfig(ctx, cfg, gpuguard.NewReader, defaultForceReclaimTimeout, logger)
+}
+
+type gpuReaderConstructor func(mode, uuid string, logger *slog.Logger) (gpuguard.Reader, error)
+
+func runWithConfig(
+	ctx context.Context,
+	cfg config.WorkerConfig,
+	newGPUReader gpuReaderConstructor,
+	forceReclaimTimeout time.Duration,
+	logger *slog.Logger,
+) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if forceReclaimTimeout <= 0 {
+		forceReclaimTimeout = defaultForceReclaimTimeout
+	}
+
+	var (
+		admOpts    []worker.AdmissionOption
+		gpuSampler *gpuguard.Sampler
+		gpuLog     []any
+	)
+	if cfg.GPUGuardEnabled {
+		guard := gpuguard.NewGuard()
+		reader, err := newGPUReader(cfg.GPUReader, cfg.GPUUUID, logger)
+		if err != nil {
+			return fmt.Errorf("init worker gpu reader: %w", err)
+		}
+		sampler, err := gpuguard.NewSampler(guard, reader, gpuguard.WithSamplerLogger(logger))
+		if err != nil {
+			_ = reader.Close()
+			return fmt.Errorf("init worker gpu sampler: %w", err)
+		}
+		gpuSampler = sampler
+		admOpts = append(admOpts, worker.WithGPUGuard(guard))
+		gpuLog = []any{
+			"gpu_guard_enabled", true,
+			"gpu_uuid", cfg.GPUUUID,
+			"gpu_reader", cfg.GPUReader,
+		}
+	}
+
+	adm, err := worker.NewAdmission(cfg.MaxConcurrency, admOpts...)
 	if err != nil {
+		if gpuSampler != nil {
+			_ = gpuSampler.Close()
+		}
 		return fmt.Errorf("init worker admission: %w", err)
+	}
+	if gpuSampler != nil {
+		// 仅在采样器尚未 Start 的启动失败路径中同步释放 Reader；
+		// 一旦 Start，Reader 由采样协程独占关闭，此处绝不在 Wait 超时后再次同步阻塞。
+		defer func() {
+			if closeErr := gpuSampler.Close(); closeErr != nil {
+				logger.Warn("close worker gpu sampler failed", "err", closeErr)
+			}
+		}()
 	}
 
 	var (
@@ -134,10 +191,45 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		"max_concurrency", cfg.MaxConcurrency,
 		"shutdown_timeout", cfg.ShutdownTimeout.String(),
 	}, backendLog...)
+	logArgs = append(logArgs, gpuLog...)
 	logger.Info("worker listening", logArgs...)
 
-	// 阶段 3：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
-	return serveDual(ctx, adminLn, grpcLn, cfg, adm, exec, logger)
+	// 阶段 3：在端口监听就绪后再启动后台 GPU 采样器。
+	var cancelSampler context.CancelFunc
+	if gpuSampler != nil {
+		var samplerCtx context.Context
+		samplerCtx, cancelSampler = context.WithCancel(context.Background())
+		defer cancelSampler()
+		gpuSampler.Start(samplerCtx)
+	}
+
+	// 阶段 4：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
+	serveErr := serveDualWithConfig(
+		ctx,
+		adminLn,
+		grpcLn,
+		httpserver.NewHealthMux(serviceName),
+		cfg,
+		adm,
+		exec,
+		logger,
+		forceReclaimTimeout,
+	)
+
+	// 阶段 5：双服务退出后取消采样协程并在有界预算内等待其退出及完成 Reader 关闭；
+	// 若超时则直接返回错误退出，不再同步调用 Reader.Close()，保证停机总时长严格有界。
+	var samplerStopErr error
+	if gpuSampler != nil {
+		cancelSampler()
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), forceReclaimTimeout)
+		defer cancelWait()
+		if err := gpuSampler.Wait(waitCtx); err != nil {
+			logger.Warn("worker gpu sampler did not exit within shutdown budget", "err", err)
+			samplerStopErr = fmt.Errorf("wait worker gpu sampler exit: %w", err)
+		}
+	}
+
+	return errors.Join(serveErr, samplerStopErr)
 }
 
 func serveDual(
