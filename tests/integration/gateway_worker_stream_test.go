@@ -342,44 +342,8 @@ func TestGatewayWorkerStreamingPreFirstFrameErrorsAndMixedConcurrency(t *testing
 }
 
 func TestGatewayWorkerStreamingClientCancelAndShutdown(t *testing.T) {
-	t.Run("客户端中途断开流后 Worker 执行名额迅速归零", func(t *testing.T) {
-		c := startDualProcessCluster(
-			t,
-			map[string]string{
-				config.EnvGatewayRequestTimeout: "10s",
-			},
-			map[string]string{
-				config.EnvWorkerMockDelay: "4s",
-			},
-		)
-
-		reqCtx, cancelReq := context.WithCancel(context.Background())
-		payload := `{"model":"mock-chat","messages":[{"role":"user","content":"第一段第二段第三段第四段第五段第六段第七段第八段"}],"stream":true}`
-		resp, err := doOpenStreamRequest(t, reqCtx, c.httpClient, c.gwAddr, payload)
-		if err != nil {
-			t.Fatalf("open stream failed: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200", resp.StatusCode)
-		}
-
-		reader := bufio.NewReader(resp.Body)
-		if _, err := readNextSSEEvent(reader); err != nil {
-			t.Fatalf("read first event before cancel: %v", err)
-		}
-		waitForActiveRequests(t, c.workerRPC, 1, 2*time.Second)
-
-		// 中途取消并关闭连接，验证 Worker 远早于 4s MockDelay 即释放名额。
-		startCancel := time.Now()
-		cancelReq()
-		_ = resp.Body.Close()
-
-		waitForActiveRequests(t, c.workerRPC, 0, 2*time.Second)
-		if elapsed := time.Since(startCancel); elapsed >= 2*time.Second {
-			t.Fatalf("worker took %v to reclaim slot after mid-stream client disconnect", elapsed)
-		}
-	})
-
+	// 注：原“客户端中途断开流后 Worker 名额迅速归零”子测试与 TestGatewayWorkerTimeoutCancelOfflineAndLifecycle
+	// 使用兼容的 10s/5s Mock 双进程配置，已合并复用同一双进程集群，此处保留两项独立 SIGTERM 排空进程测试。
 	t.Run("流式请求过程中向 Worker 发送 SIGTERM 优雅排空完成交付并退 0", func(t *testing.T) {
 		c := startDualProcessCluster(
 			t,

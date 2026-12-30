@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -550,7 +551,7 @@ func TestGatewayWorkerTimeoutCancelOfflineAndLifecycle(t *testing.T) {
 		waitForActiveRequests(t, c.workerRPC, 0, 3*time.Second)
 	})
 
-	t.Run("客户端取消后 Worker 容量归零且 Worker 退出不影响 Gateway 存活与 SIGTERM 释放端口", func(t *testing.T) {
+	t.Run("Unary 与 Stream 客户端中途取消后 Worker 容量迅速归零且 Worker 退出不影响 Gateway 存活与 SIGTERM 释放端口", func(t *testing.T) {
 		c := startDualProcessCluster(
 			t,
 			map[string]string{
@@ -561,6 +562,32 @@ func TestGatewayWorkerTimeoutCancelOfflineAndLifecycle(t *testing.T) {
 			},
 		)
 
+		// 1) Stream 首帧后客户端中途断开，验证 Worker 远早于 5s MockDelay 即释放名额（从原独立流式取消集群合并，零断言损失）。
+		streamCtx, cancelStream := context.WithCancel(context.Background())
+		streamPayload := `{"model":"mock-chat","messages":[{"role":"user","content":"第一段第二段第三段第四段第五段第六段第七段第八段"}],"stream":true}`
+		streamResp, err := doOpenStreamRequest(t, streamCtx, c.httpClient, c.gwAddr, streamPayload)
+		if err != nil {
+			t.Fatalf("open stream failed: %v", err)
+		}
+		if streamResp.StatusCode != http.StatusOK {
+			t.Fatalf("stream status = %d, want 200", streamResp.StatusCode)
+		}
+		streamReader := bufio.NewReader(streamResp.Body)
+		if _, err := readNextSSEEvent(streamReader); err != nil {
+			_ = streamResp.Body.Close()
+			t.Fatalf("read first event before cancel: %v", err)
+		}
+		waitForActiveRequests(t, c.workerRPC, 1, 2*time.Second)
+
+		startStreamCancel := time.Now()
+		cancelStream()
+		_ = streamResp.Body.Close()
+		waitForActiveRequests(t, c.workerRPC, 0, 2*time.Second)
+		if elapsed := time.Since(startStreamCancel); elapsed >= 2*time.Second {
+			t.Fatalf("worker took %v to reclaim slot after mid-stream client disconnect", elapsed)
+		}
+
+		// 2) Unary 客户端中途取消，验证取消穿透 Gateway -> gRPC -> Worker 执行器并回收名额。
 		reqCtx, cancelReq := context.WithCancel(context.Background())
 		errCh := make(chan error, 1)
 		go func() {
