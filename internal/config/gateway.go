@@ -1,11 +1,15 @@
 package config
 
 import (
+	"bytes"
 	"crypto/subtle"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -18,7 +22,11 @@ const (
 	// EnvGatewayAPIKey 指定 Gateway 静态 Bearer 鉴权密钥（必填，禁止内置默认密钥）。
 	EnvGatewayAPIKey = "INFERGATE_GATEWAY_API_KEY"
 	// EnvGatewayWorkerAddr 指定 A4 静态单个 Worker 的 gRPC 拨号目标地址（host:port）。
+	// 未设置 EnvGatewayWorkers 时生效；与 EnvGatewayWorkers 显式同时配置时拒绝启动。
 	EnvGatewayWorkerAddr = "INFERGATE_GATEWAY_WORKER_ADDR"
+	// EnvGatewayWorkers 指定 D2 静态多 Worker 实例列表的 JSON 数组，
+	// 格式如 [{"id":"worker-a","addr":"127.0.0.1:50051","capacity":2}]。
+	EnvGatewayWorkers = "INFERGATE_GATEWAY_WORKERS"
 	// EnvGatewayModelAlias 指定 Gateway 对外暴露的静态模型别名（如 "mock-chat"）。
 	EnvGatewayModelAlias = "INFERGATE_GATEWAY_MODEL_ALIAS"
 	// EnvGatewayUpstreamModel 指定转发给 Worker 的实际模型名（如 "mock"）。
@@ -138,6 +146,17 @@ type RemotePoolConfig struct {
 	RequestTimeout time.Duration
 }
 
+// WorkerInstanceConfig 描述 Gateway 侧静态登记的单个 Worker 实例。
+// ID 是 Gateway 侧调度预留与连接复用的索引身份，不要求与 Worker 进程 GetStatus.worker_id 相等。
+type WorkerInstanceConfig struct {
+	// ID 为静态实例稳定唯一标识（仅允许可见字母数字及 . _ -，无空白，最长 128 字节）。
+	ID string
+	// Addr 为经 validateDialAddr 校验的明确 gRPC 拨号地址（host:port）。
+	Addr string
+	// Capacity 为 Gateway 侧维护该实例 local_reserved 的最大并发上限（范围 [1, math.MaxInt32]）。
+	Capacity int
+}
+
 // GatewayConfig 保存 Gateway 进程的启动配置。
 // 零值结构体不合法，必须通过 LoadGateway 加载并校验后使用。
 // 注意：包含敏感字段 APIKey，禁止直接打印整个结构体到日志或错误输出。
@@ -168,6 +187,8 @@ type GatewayConfig struct {
 	LocalMaxConcurrency int
 	// WorkerCapacity 为 Gateway 静态登记的本地 Worker 实例容量上限（默认 4，范围 [1, math.MaxInt32]）。
 	WorkerCapacity int
+	// Workers 为规范化后的静态本地 Worker 实例列表（单节点旧配置与 INFERGATE_GATEWAY_WORKERS 均统一收敛于此，至少包含 1 项）。
+	Workers []WorkerInstanceConfig
 	// LocalQueueCapacity 为本地池单层有界 FIFO 等待队列上限（默认 16，范围 [0, 65536]，0 表示显式禁用排队）。
 	LocalQueueCapacity int
 	// LocalMaxQueueWait 为本地池单次请求的最长排队时间（默认 2s，必须 > 0）。
@@ -207,11 +228,8 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, err
 	}
 
-	workerAddr, err := lookupOrDefault(EnvGatewayWorkerAddr, DefaultGatewayWorkerAddr)
+	workers, workerAddr, workerCap, err := loadStaticWorkers()
 	if err != nil {
-		return GatewayConfig{}, err
-	}
-	if err := validateDialAddr(EnvGatewayWorkerAddr, workerAddr); err != nil {
 		return GatewayConfig{}, err
 	}
 
@@ -300,18 +318,6 @@ func LoadGateway() (GatewayConfig, error) {
 		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayLocalMaxConcurrency, math.MaxInt32)
 	}
 
-	workerCapRaw, err := lookupOrDefault(EnvGatewayWorkerCapacity, strconv.Itoa(DefaultGatewayWorkerCapacity))
-	if err != nil {
-		return GatewayConfig{}, err
-	}
-	workerCap, err := parsePositiveInt(EnvGatewayWorkerCapacity, workerCapRaw)
-	if err != nil {
-		return GatewayConfig{}, err
-	}
-	if workerCap > math.MaxInt32 {
-		return GatewayConfig{}, fmt.Errorf("%s: must not exceed %d", EnvGatewayWorkerCapacity, math.MaxInt32)
-	}
-
 	localQueueCapRaw, err := lookupOrDefault(EnvGatewayLocalQueueCapacity, strconv.Itoa(DefaultGatewayLocalQueueCapacity))
 	if err != nil {
 		return GatewayConfig{}, err
@@ -349,6 +355,7 @@ func LoadGateway() (GatewayConfig, error) {
 		MaxSSEEventBytes:    maxSSEEventBytes,
 		LocalMaxConcurrency: localMaxConc,
 		WorkerCapacity:      workerCap,
+		Workers:             workers,
 		LocalQueueCapacity:  localQueueCap,
 		LocalMaxQueueWait:   localMaxQueueWait,
 		Remote:              remoteCfg,
@@ -501,4 +508,163 @@ func loadOptionalRemotePool(localAlias, gatewayAPIKey string) (*RemotePoolConfig
 		MaxOutputTokens:  maxOutputTokens,
 		RequestTimeout:   reqTimeout,
 	}, nil
+}
+
+type rawWorkerInstanceConfig struct {
+	ID       *string          `json:"id"`
+	Addr     *string          `json:"addr"`
+	Capacity *json.RawMessage `json:"capacity"`
+}
+
+// loadStaticWorkers 统一解析静态本地 Worker 列表：
+//   - 未设置 INFERGATE_GATEWAY_WORKERS 时，兼容 A4/C1 旧单节点环境变量
+//     INFERGATE_GATEWAY_WORKER_ADDR + INFERGATE_GATEWAY_WORKER_CAPACITY 并转换为单元素列表；
+//   - 显式设置 INFERGATE_GATEWAY_WORKERS 时，禁止与旧单节点变量同时显式设置（使用 os.LookupEnv
+//     严格区分未设置与默认值），并严格校验 JSON 数组、未知字段、尾随数据、唯一 ID、
+//     规范化去重地址与正整数容量；任何报错均绝不回显原始 JSON 片段。
+func loadStaticWorkers() ([]WorkerInstanceConfig, string, int, error) {
+	rawWorkers, hasWorkers := os.LookupEnv(EnvGatewayWorkers)
+	_, hasLegacyAddr := os.LookupEnv(EnvGatewayWorkerAddr)
+	_, hasLegacyCap := os.LookupEnv(EnvGatewayWorkerCapacity)
+
+	if hasWorkers {
+		if hasLegacyAddr || hasLegacyCap {
+			return nil, "", 0, fmt.Errorf(
+				"%s: must not be combined with legacy %s or %s",
+				EnvGatewayWorkers, EnvGatewayWorkerAddr, EnvGatewayWorkerCapacity,
+			)
+		}
+		if strings.TrimSpace(rawWorkers) == "" {
+			return nil, "", 0, fmt.Errorf("%s: must not be empty", EnvGatewayWorkers)
+		}
+		workers, err := parseStaticWorkersJSON(rawWorkers)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		return workers, workers[0].Addr, workers[0].Capacity, nil
+	}
+
+	workerAddr, err := lookupOrDefault(EnvGatewayWorkerAddr, DefaultGatewayWorkerAddr)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if err := validateDialAddr(EnvGatewayWorkerAddr, workerAddr); err != nil {
+		return nil, "", 0, err
+	}
+
+	workerCapRaw, err := lookupOrDefault(EnvGatewayWorkerCapacity, strconv.Itoa(DefaultGatewayWorkerCapacity))
+	if err != nil {
+		return nil, "", 0, err
+	}
+	workerCap, err := parsePositiveInt(EnvGatewayWorkerCapacity, workerCapRaw)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if workerCap > math.MaxInt32 {
+		return nil, "", 0, fmt.Errorf("%s: must not exceed %d", EnvGatewayWorkerCapacity, math.MaxInt32)
+	}
+
+	workers := []WorkerInstanceConfig{
+		{
+			ID:       "static-worker:" + workerAddr,
+			Addr:     workerAddr,
+			Capacity: workerCap,
+		},
+	}
+	return workers, workerAddr, workerCap, nil
+}
+
+func parseStaticWorkersJSON(raw string) ([]WorkerInstanceConfig, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed[0] != '[' {
+		return nil, fmt.Errorf("%s: must be a non-empty JSON array", EnvGatewayWorkers)
+	}
+
+	dec := json.NewDecoder(bytes.NewBufferString(raw))
+	dec.DisallowUnknownFields()
+
+	var items []*rawWorkerInstanceConfig
+	if err := dec.Decode(&items); err != nil {
+		// 严禁把 dec.Decode 的原始错误直接 %w 透出，避免未知字段名或非法片段泄露原始配置文本。
+		return nil, fmt.Errorf("%s: invalid worker list JSON (must be array of {id, addr, capacity} without unknown fields)", EnvGatewayWorkers)
+	}
+
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("%s: must contain only a single JSON array without trailing data", EnvGatewayWorkers)
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("%s: must contain at least one worker instance", EnvGatewayWorkers)
+	}
+
+	seenIDs := make(map[string]struct{}, len(items))
+	seenAddrs := make(map[string]struct{}, len(items))
+	out := make([]WorkerInstanceConfig, 0, len(items))
+
+	for i, item := range items {
+		if item == nil {
+			return nil, fmt.Errorf("%s[%d]: worker entry must be a JSON object", EnvGatewayWorkers, i)
+		}
+		if item.ID == nil {
+			return nil, fmt.Errorf("%s[%d].id: is required", EnvGatewayWorkers, i)
+		}
+		if err := validateStaticWorkerID(fmt.Sprintf("%s[%d].id", EnvGatewayWorkers, i), *item.ID); err != nil {
+			return nil, err
+		}
+		if _, dup := seenIDs[*item.ID]; dup {
+			return nil, fmt.Errorf("%s[%d].id: duplicate worker id", EnvGatewayWorkers, i)
+		}
+		seenIDs[*item.ID] = struct{}{}
+
+		if item.Addr == nil {
+			return nil, fmt.Errorf("%s[%d].addr: is required", EnvGatewayWorkers, i)
+		}
+		if err := validateDialAddr(fmt.Sprintf("%s[%d].addr", EnvGatewayWorkers, i), *item.Addr); err != nil {
+			return nil, err
+		}
+		canonAddr := canonicalListenAddr(*item.Addr)
+		if _, dup := seenAddrs[canonAddr]; dup {
+			return nil, fmt.Errorf("%s[%d].addr: duplicate normalized worker address", EnvGatewayWorkers, i)
+		}
+		seenAddrs[canonAddr] = struct{}{}
+
+		if item.Capacity == nil {
+			return nil, fmt.Errorf("%s[%d].capacity: is required", EnvGatewayWorkers, i)
+		}
+		capRaw := strings.TrimSpace(string(*item.Capacity))
+		capVal, err := parsePositiveInt(fmt.Sprintf("%s[%d].capacity", EnvGatewayWorkers, i), capRaw)
+		if err != nil {
+			return nil, err
+		}
+		if capVal > math.MaxInt32 {
+			return nil, fmt.Errorf("%s[%d].capacity: must not exceed %d", EnvGatewayWorkers, i, math.MaxInt32)
+		}
+
+		out = append(out, WorkerInstanceConfig{
+			ID:       *item.ID,
+			Addr:     *item.Addr,
+			Capacity: capVal,
+		})
+	}
+
+	return out, nil
+}
+
+// validateStaticWorkerID 校验静态 Worker 索引 ID：非空、最长 128 字节、仅允许 ASCII 字母数字及 '.', '_', '-'，
+// 且首字符必须为字母或数字，防止空白、控制字符或歧义分隔符进入调度与连接索引。
+func validateStaticWorkerID(field, id string) error {
+	if id == "" || len(id) > 128 {
+		return fmt.Errorf("%s: must be 1 to 128 characters", field)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return fmt.Errorf("%s: must start with an ASCII letter or digit", field)
+		}
+		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
+			return fmt.Errorf("%s: must contain only ASCII letters, digits, '.', '_', or '-'", field)
+		}
+	}
+	return nil
 }

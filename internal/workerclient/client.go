@@ -19,7 +19,11 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
+
+// InferenceServiceName 是标准 gRPC Health 检查的推理服务全名（与 Worker 端保持一致）。
+const InferenceServiceName = "inference.v1.InferenceService"
 
 // ChunkStream 抽象单次 GenerateStream 服务端流 RPC 的顺序读取句柄。
 //
@@ -38,6 +42,7 @@ type Client struct {
 	target string
 	conn   *grpc.ClientConn
 	rpc    inferencev1.InferenceServiceClient
+	health healthpb.HealthClient
 
 	closeOnce sync.Once
 	closeErr  error
@@ -52,8 +57,10 @@ func New(target string) (*Client, error) {
 		return nil, errors.New("workerclient: target address must not be empty")
 	}
 
-	// 采用 grpc-go 新版 grpc.NewClient API，并显式保持默认 fail-fast 行为（不启用 WaitForReady），
-	// 当 Worker 离线时 RPC 立即返回 codes.Unavailable，避免请求在连接层无限期挂起。
+	// 采用 grpc-go 新版 grpc.NewClient API：
+	//   - 显式保持默认 fail-fast 行为（不启用 WaitForReady），Worker 离线时立即返回 codes.Unavailable；
+	//   - 不配置任何 gRPC service config 自动重试策略，杜绝业务推理请求被客户端隐式重放；
+	//   - 同一 ClientConn 复用于 Generate、GenerateStream、Health.Check 与 GetStatus。
 	conn, err := grpc.NewClient(
 		target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -66,6 +73,7 @@ func New(target string) (*Client, error) {
 		target: target,
 		conn:   conn,
 		rpc:    inferencev1.NewInferenceServiceClient(conn),
+		health: healthpb.NewHealthClient(conn),
 	}, nil
 }
 
@@ -98,6 +106,26 @@ func (c *Client) GenerateStream(ctx context.Context, req *inferencev1.GenerateRe
 		return nil, errors.New("workerclient: generate request must not be nil")
 	}
 	return c.rpc.GenerateStream(ctx, req)
+}
+
+// CheckHealth 在同一共享 ClientConn 上执行标准 gRPC Health 检查，绝不新建连接。
+func (c *Client) CheckHealth(ctx context.Context) (healthpb.HealthCheckResponse_ServingStatus, error) {
+	if c == nil || c.health == nil {
+		return healthpb.HealthCheckResponse_UNKNOWN, errors.New("workerclient: client is not initialized")
+	}
+	resp, err := c.health.Check(ctx, &healthpb.HealthCheckRequest{Service: InferenceServiceName})
+	if err != nil {
+		return healthpb.HealthCheckResponse_UNKNOWN, err
+	}
+	return resp.GetStatus(), nil
+}
+
+// GetStatus 在同一共享 ClientConn 上查询 Worker 即时状态快照，绝不新建连接。
+func (c *Client) GetStatus(ctx context.Context) (*inferencev1.StatusResponse, error) {
+	if c == nil || c.rpc == nil {
+		return nil, errors.New("workerclient: client is not initialized")
+	}
+	return c.rpc.GetStatus(ctx, &inferencev1.StatusRequest{})
 }
 
 // Target 返回当前客户端绑定的 Worker 目标地址（用于结构化日志记录）。

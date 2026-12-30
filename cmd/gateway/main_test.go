@@ -16,6 +16,8 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
+	"github.com/Li-PengSheng/InferGate/internal/workerclient"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func discardLogger() *slog.Logger {
@@ -96,6 +98,34 @@ type orderTrackingWorkerClient struct {
 	closeCount       atomic.Int32
 	closedEarly      atomic.Bool
 	closeCh          chan struct{}
+	statusCount      atomic.Int32
+	probedCh         chan struct{}
+}
+
+func (c *orderTrackingWorkerClient) CheckHealth(context.Context) (healthpb.HealthCheckResponse_ServingStatus, error) {
+	return healthpb.HealthCheckResponse_SERVING, nil
+}
+
+func (c *orderTrackingWorkerClient) GetStatus(context.Context) (*inferencev1.StatusResponse, error) {
+	// 第 3 次探测开始时，前两次探测已返回并同步完成了调度器的 SetInstanceAvailable(true)。
+	if c.statusCount.Add(1) == 3 && c.probedCh != nil {
+		close(c.probedCh)
+	}
+	return &inferencev1.StatusResponse{
+		WorkerId:              "fake-worker-1",
+		MaxConcurrency:        4,
+		AcceptingRequests:     true,
+		StatusSampledAtUnixMs: time.Now().UnixMilli(),
+	}, nil
+}
+
+func (c *orderTrackingWorkerClient) waitReady(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.probedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker client did not complete initial health probes")
+	}
 }
 
 func (c *orderTrackingWorkerClient) GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest) (gateway.GenerateChunkStream, error) {
@@ -157,7 +187,8 @@ func TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce(t *testing.T
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	client := &orderTrackingWorkerClient{
-		closeCh: make(chan struct{}),
+		closeCh:  make(chan struct{}),
+		probedCh: make(chan struct{}),
 	}
 	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 		close(entered)
@@ -188,8 +219,10 @@ func TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce(t *testing.T
 			func(string, string) (net.Listener, error) { return ln, nil },
 			discardLogger(),
 			3*time.Second,
+			workerclient.WithProbeInterval(5*time.Millisecond),
 		)
 	}()
+	client.waitReady(t)
 
 	type respResult struct {
 		status int
@@ -300,7 +333,7 @@ func TestRunWithDepsSingleRequestCancelDoesNotCloseSharedClient(t *testing.T) {
 	enteredFirst := make(chan struct{})
 	firstExited := make(chan struct{})
 	var callNum atomic.Int32
-	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
 	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 		if callNum.Add(1) == 1 {
 			close(enteredFirst)
@@ -327,8 +360,10 @@ func TestRunWithDepsSingleRequestCancelDoesNotCloseSharedClient(t *testing.T) {
 			func(string, string) (net.Listener, error) { return rawLn, nil },
 			discardLogger(),
 			2*time.Second,
+			workerclient.WithProbeInterval(5*time.Millisecond),
 		)
 	}()
+	client.waitReady(t)
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	defer httpClient.CloseIdleConnections()
@@ -456,7 +491,7 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 		t.Fatalf("listen tcp: %v", err)
 	}
 	enteredA, releaseA := make(chan struct{}), make(chan struct{})
-	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
 	client.generateFn = func(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 		close(enteredA)
 		select {
@@ -488,8 +523,10 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 			func(string, string) (net.Listener, error) { return rawLn, nil },
 			discardLogger(),
 			3*time.Second,
+			workerclient.WithProbeInterval(5*time.Millisecond),
 		)
 	}()
+	client.waitReady(t)
 
 	type chatRespRes struct {
 		status int
@@ -579,4 +616,115 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 	if got := client.closeCount.Load(); got != 1 {
 		t.Fatalf("workerClient.Close() call count = %d, want 1", got)
 	}
+}
+
+func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testing.T) {
+	// P1-03 / D2-T03：直接在生产装配路径 runWithDeps 与 staticWorkerResolver 上验证：
+	//   1. 第一条连接创建成功、第二条创建失败时，第一条必须关闭恰好一次；
+	//   2. 未知实例 ID 在 staticWorkerResolver.Resolve 中绝不回退默认 Worker；
+	//   3. 双实例正常启动、按实例复用客户端并在停机后全部关闭恰好一次。
+	t.Run("部分初始化失败立即关闭已建连接恰好一次", func(t *testing.T) {
+		clientA := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+		cfg := testGatewayConfig("127.0.0.1:18080")
+		cfg.Workers = []config.WorkerInstanceConfig{
+			{ID: "worker-a", Addr: "127.0.0.1:50051", Capacity: 2},
+			{ID: "worker-b", Addr: "127.0.0.1:50052", Capacity: 2},
+		}
+		wantErr := errors.New("dial worker-b failed")
+
+		err := runWithDeps(
+			context.Background(),
+			cfg,
+			func(target string) (closableWorkerClient, error) {
+				if target == "127.0.0.1:50051" {
+					return clientA, nil
+				}
+				return nil, wantErr
+			},
+			func(string, string) (net.Listener, error) {
+				t.Fatal("listen must not be called when worker client init fails")
+				return nil, nil
+			},
+			discardLogger(),
+			time.Second,
+		)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("runWithDeps() err = %v, want %v", err, wantErr)
+		}
+		if got := clientA.closeCount.Load(); got != 1 {
+			t.Fatalf("clientA.Close() count = %d, want 1", got)
+		}
+	})
+
+	t.Run("staticWorkerResolver 未知 ID 不回退默认 Worker", func(t *testing.T) {
+		clientA := &orderTrackingWorkerClient{}
+		resolver := staticWorkerResolver{
+			clients: map[string]readonlyWorkerClient{
+				"worker-a": clientA,
+			},
+		}
+		if u, s, ok := resolver.Resolve("worker-a"); !ok || u != clientA || s != clientA {
+			t.Fatalf("Resolve(worker-a) = (%v, %v, %v), want clientA", u, s, ok)
+		}
+		if u, s, ok := resolver.Resolve("unknown-worker"); ok || u != nil || s != nil {
+			t.Fatalf("Resolve(unknown-worker) = (%v, %v, %v), must not fallback", u, s, ok)
+		}
+	})
+
+	t.Run("多实例正常初始化、复用与停机各关闭恰好一次", func(t *testing.T) {
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tcp: %v", err)
+		}
+		clientA := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
+		clientB := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
+
+		var dialCount atomic.Int32
+		cfg := testGatewayConfig(rawLn.Addr().String())
+		cfg.Workers = []config.WorkerInstanceConfig{
+			{ID: "worker-a", Addr: "127.0.0.1:50051", Capacity: 2},
+			{ID: "worker-b", Addr: "127.0.0.1:50052", Capacity: 2},
+		}
+
+		srvCtx, cancelSrv := context.WithCancel(context.Background())
+		serveErrCh := make(chan error, 1)
+		go func() {
+			serveErrCh <- runWithDeps(
+				srvCtx,
+				cfg,
+				func(target string) (closableWorkerClient, error) {
+					dialCount.Add(1)
+					if target == "127.0.0.1:50051" {
+						return clientA, nil
+					}
+					return clientB, nil
+				},
+				func(string, string) (net.Listener, error) { return rawLn, nil },
+				discardLogger(),
+				2*time.Second,
+				workerclient.WithProbeInterval(5*time.Millisecond),
+			)
+		}()
+
+		clientA.waitReady(t)
+		clientB.waitReady(t)
+
+		if dialCount.Load() != 2 {
+			t.Fatalf("dialCount = %d, want exactly 2 (one per static instance)", dialCount.Load())
+		}
+
+		cancelSrv()
+		select {
+		case err := <-serveErrCh:
+			if err != nil {
+				t.Fatalf("runWithDeps() shutdown err = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWithDeps() did not exit on cancel")
+		}
+
+		if clientA.closeCount.Load() != 1 || clientB.closeCount.Load() != 1 {
+			t.Fatalf("closeCounts = (%d, %d), want (1, 1)", clientA.closeCount.Load(), clientB.closeCount.Load())
+		}
+	})
 }

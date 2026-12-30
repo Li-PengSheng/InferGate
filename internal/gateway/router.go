@@ -43,6 +43,27 @@ type UnaryWorkerClient interface {
 	Generate(ctx context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
 }
 
+// WorkerClientResolver 按调度器 Lease.InstanceID 解析对应静态 Worker 实例的复用客户端。
+// 找不到目标实例时必须返回 false，严禁静默回退到默认或首个 Worker。
+type WorkerClientResolver interface {
+	Resolve(instanceID string) (UnaryWorkerClient, StreamWorkerClient, bool)
+}
+
+// InstanceHealthReporter 在推理 RPC 出现真实实例可用性故障时同步隔离对应实例。
+// 调用顺序约定：必须在 defer lease.Release() 之前同步调用，防止故障节点被等待队首立即重选。
+type InstanceHealthReporter interface {
+	ReportFailure(instanceID string, reason scheduler.UnavailableReason)
+}
+
+type legacySingleWorkerResolver struct {
+	unary  UnaryWorkerClient
+	stream StreamWorkerClient
+}
+
+func (r legacySingleWorkerResolver) Resolve(_ string) (UnaryWorkerClient, StreamWorkerClient, bool) {
+	return r.unary, r.stream, r.unary != nil
+}
+
 // RemotePoolClient 抽象 Gateway 直连远程 OpenAI 兼容 HTTP 模型池的客户端能力，
 // 不依赖 Worker 健康状态或 Worker Admission，由远程池独立限流保护。
 type RemotePoolClient interface {
@@ -62,6 +83,11 @@ type RouterConfig struct {
 	WorkerClient       UnaryWorkerClient
 	// StreamClient 可选；未单独注入时若 WorkerClient 同时实现了 StreamWorkerClient 则自动复用。
 	StreamClient StreamWorkerClient
+	// WorkerResolver 按 Lease.InstanceID 解析目标静态 Worker 的复用客户端（D2 生产路径必填）；
+	// 仅在旧单节点单测未注入 WorkerResolver 时回退包装 WorkerClient/StreamClient。
+	WorkerResolver WorkerClientResolver
+	// HealthReporter 可选；在本地 Worker RPC 返回真实可用性故障时先于 Lease.Release 同步隔离实例。
+	HealthReporter InstanceHealthReporter
 	// Scheduler 负责所有已注册模型池的单层有界 FIFO 排队、池并发上限与实例 local_reserved 原子预留。
 	// 由调用方（cmd/gateway）持有其完整生命周期并在停机时关闭；取代旧 B2 独立的 RemoteLimiter，杜绝双重容量控制。
 	Scheduler *scheduler.Scheduler
@@ -107,19 +133,26 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	if cfg.Limiter == nil {
 		return nil, errors.New("gateway: handler limiter is required")
 	}
-	if cfg.WorkerClient == nil {
-		return nil, errors.New("gateway: worker client is required")
+	if cfg.WorkerResolver == nil {
+		if cfg.WorkerClient == nil {
+			return nil, errors.New("gateway: worker client or worker resolver is required")
+		}
+		sc := cfg.StreamClient
+		if sc == nil {
+			if streamCapable, ok := cfg.WorkerClient.(StreamWorkerClient); ok {
+				sc = streamCapable
+			}
+		}
+		cfg.WorkerResolver = legacySingleWorkerResolver{
+			unary:  cfg.WorkerClient,
+			stream: sc,
+		}
 	}
 	if cfg.Scheduler == nil {
 		return nil, errors.New("gateway: scheduler is required")
 	}
 	if _, ok := cfg.Scheduler.PoolSnapshot(cfg.Pool.ModelAlias); !ok {
 		return nil, fmt.Errorf("gateway: local pool %q is not registered in scheduler", cfg.Pool.ModelAlias)
-	}
-	if cfg.StreamClient == nil {
-		if sc, ok := cfg.WorkerClient.(StreamWorkerClient); ok {
-			cfg.StreamClient = sc
-		}
 	}
 	if cfg.StreamWriteTimeout <= 0 {
 		cfg.StreamWriteTimeout = DefaultStreamWriteTimeout
@@ -482,7 +515,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				openRemote := func(ctx context.Context) (GenerateChunkStream, error) {
 					return cfg.RemoteClient.GenerateStream(ctx, parsed.Generate, parsed.IncludeUsage)
 				}
-				serveStreamCompletion(c, cfg, openRemote, MapUpstreamError, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+				serveStreamCompletion(c, cfg, openRemote, MapUpstreamError, nil, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
 				return
 			}
 
@@ -518,30 +551,56 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 			return
 		}
 
-		// 阶段 4（本地池 gRPC 分支）：通过复用的共享 ClientConn 调用 Worker GenerateStream / Generate。
-		if parsed.Stream {
-			var openLocal func(ctx context.Context) (GenerateChunkStream, error)
-			if cfg.StreamClient != nil {
-				openLocal = func(ctx context.Context) (GenerateChunkStream, error) {
-					return cfg.StreamClient.GenerateStream(ctx, parsed.Generate)
-				}
-			}
-			serveStreamCompletion(c, cfg, openLocal, MapGRPCError, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+		// 阶段 4（本地池 gRPC 分支）：严格按调度器颁发的 Lease.InstanceID 解析对应复用 ClientConn，
+		// 严禁二次独立选点或在找不到实例时静默回退默认 Worker。
+		instanceID := lease.InstanceID()
+		unaryClient, streamClient, resolved := cfg.WorkerResolver.Resolve(instanceID)
+		if !resolved || unaryClient == nil {
+			cfg.Logger.Error("gateway resolved missing worker instance for lease",
+				"request_id", reqID,
+				"instance_id", instanceID,
+			)
+			writeAPIError(c, *newInternalError("worker_instance_not_found", "internal server error"))
 			return
 		}
 
-		pbResp, err := cfg.WorkerClient.Generate(rpcCtx, parsed.Generate)
+		// 在归还 Lease（defer lease.Release）之前同步隔离真实可用性故障，
+		// 避免故障节点在归还名额后立刻被等待队列队首重新选中；当前请求绝不重放或跨节点重试。
+		reportIfFault := func(rpcErr error) {
+			if cfg.HealthReporter == nil {
+				return
+			}
+			if reason, isFault := ClassifyWorkerAvailabilityFault(reqCtx, rpcCtx, rpcErr); isFault {
+				cfg.HealthReporter.ReportFailure(instanceID, reason)
+			}
+		}
+
+		if parsed.Stream {
+			var openLocal func(ctx context.Context) (GenerateChunkStream, error)
+			if streamClient != nil {
+				openLocal = func(ctx context.Context) (GenerateChunkStream, error) {
+					return streamClient.GenerateStream(ctx, parsed.Generate)
+				}
+			}
+			serveStreamCompletion(c, cfg, openLocal, MapGRPCError, reportIfFault, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+			return
+		}
+
+		pbResp, err := unaryClient.Generate(rpcCtx, parsed.Generate)
 		if err != nil {
+			reportIfFault(err)
 			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
 			if clientCanceled {
 				cfg.Logger.Info("gateway request cancelled during rpc",
 					"request_id", reqID,
+					"instance_id", instanceID,
 					"outcome", "cancelled",
 				)
 				return
 			}
 			cfg.Logger.Warn("gateway worker rpc failed",
 				"request_id", reqID,
+				"instance_id", instanceID,
 				"http_status", mappedErr.Status,
 				"error_code", mappedErr.Code,
 				"grpc_code", status.Code(err).String(),

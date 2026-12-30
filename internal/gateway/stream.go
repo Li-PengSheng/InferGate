@@ -307,6 +307,7 @@ func serveStreamCompletion(
 	cfg RouterConfig,
 	openStream func(ctx context.Context) (GenerateChunkStream, error),
 	mapErr func(reqCtx, rpcCtx context.Context, err error) (APIError, bool),
+	onUpstreamErr func(error),
 	reqID string,
 	reqCtx context.Context,
 	rpcCtx context.Context,
@@ -330,6 +331,9 @@ func serveStreamCompletion(
 	// 也不计作推理成功；上游参数校验、满载、排空或流内协议错误往往在首次 Recv() 才到达。
 	stream, err := openStream(rpcCtx)
 	if err != nil {
+		if onUpstreamErr != nil {
+			onUpstreamErr(err)
+		}
 		mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, err)
 		if clientCanceled {
 			cfg.Logger.Info("gateway stream cancelled during open",
@@ -493,7 +497,11 @@ func serveStreamCompletion(
 				return
 			}
 
-			// 非 EOF 错误：先取消流再区分客户端断开、网关总超时或上游故障。
+			// 非 EOF 错误：先在取消 rpcCtx 前按原始上下文判定是否为真实实例可用性故障并同步隔离，
+			// 再取消流并区分客户端断开、网关总超时或上游故障；绝不重放或切换节点。
+			if onUpstreamErr != nil {
+				onUpstreamErr(recvErr)
+			}
 			cancelRPC()
 			mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, recvErr)
 			if clientCanceled {

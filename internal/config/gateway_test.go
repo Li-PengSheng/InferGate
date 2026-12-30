@@ -3,6 +3,7 @@ package config
 import (
 	"math"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ var allConfigEnvKeys = []string{
 	EnvGatewayMaxHandlers,
 	EnvGatewayAPIKey,
 	EnvGatewayWorkerAddr,
+	EnvGatewayWorkers,
 	EnvGatewayModelAlias,
 	EnvGatewayUpstreamModel,
 	EnvGatewayDefaultMaxTokens,
@@ -304,8 +306,15 @@ func defaultGatewayConfigForTest() GatewayConfig {
 		MaxSSEEventBytes:    DefaultGatewayMaxSSEEventBytes,
 		LocalMaxConcurrency: DefaultGatewayLocalMaxConcurrency,
 		WorkerCapacity:      DefaultGatewayWorkerCapacity,
-		LocalQueueCapacity:  DefaultGatewayLocalQueueCapacity,
-		LocalMaxQueueWait:   DefaultGatewayLocalMaxQueueWait,
+		Workers: []WorkerInstanceConfig{
+			{
+				ID:       "static-worker:" + DefaultGatewayWorkerAddr,
+				Addr:     DefaultGatewayWorkerAddr,
+				Capacity: DefaultGatewayWorkerCapacity,
+			},
+		},
+		LocalQueueCapacity: DefaultGatewayLocalQueueCapacity,
+		LocalMaxQueueWait:  DefaultGatewayLocalMaxQueueWait,
 	}
 }
 
@@ -355,8 +364,15 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 				MaxSSEEventBytes:    32768,
 				LocalMaxConcurrency: 6,
 				WorkerCapacity:      8,
-				LocalQueueCapacity:  0,
-				LocalMaxQueueWait:   1500 * time.Millisecond,
+				Workers: []WorkerInstanceConfig{
+					{
+						ID:       "static-worker:worker.internal:50052",
+						Addr:     "worker.internal:50052",
+						Capacity: 8,
+					},
+				},
+				LocalQueueCapacity: 0,
+				LocalMaxQueueWait:  1500 * time.Millisecond,
 			},
 		},
 		{
@@ -370,6 +386,13 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 				cfg := defaultGatewayConfigForTest()
 				cfg.HTTPAddr = "127.0.0.1:8081"
 				cfg.WorkerAddr = "[::1]:50051"
+				cfg.Workers = []WorkerInstanceConfig{
+					{
+						ID:       "static-worker:[::1]:50051",
+						Addr:     "[::1]:50051",
+						Capacity: DefaultGatewayWorkerCapacity,
+					},
+				}
 				return cfg
 			}(),
 		},
@@ -438,7 +461,7 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadGateway() unexpected error: %v", err)
 			}
-			if got != tc.want {
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("LoadGateway() = %+v, want %+v", got, tc.want)
 			}
 		})
@@ -742,7 +765,7 @@ func TestLoadGatewayIgnoresWorkerEnvAndAvoidsConfigDump(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadGateway() should ignore worker env vars, got error: %v", err)
 	}
-	if got != defaultGatewayConfigForTest() {
+	if !reflect.DeepEqual(got, defaultGatewayConfigForTest()) {
 		t.Fatalf("LoadGateway() = %+v, want defaults", got)
 	}
 

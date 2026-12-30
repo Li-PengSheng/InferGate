@@ -78,6 +78,12 @@ func startDualProcessCluster(
 		httpClient.CloseIdleConnections()
 	})
 
+	// D2 引入连续两次健康探测（默认每秒一次）后才开放接流：
+	// /healthz 200 仅代表进程存活，此处通过有界黑盒请求等待本地池完成初始就绪，不使用固定 sleep 或调试端点。
+	modelAlias := gwEnv[config.EnvGatewayModelAlias]
+	isOllama := wkEnv[config.EnvWorkerBackend] == "ollama"
+	waitForGatewayLocalPoolReady(t, httpClient, gwAddr, modelAlias, isOllama, 6*time.Second)
+
 	return &dualProcessCluster{
 		gwProc:          gwProc,
 		wkProc:          wkProc,
@@ -88,6 +94,33 @@ func startDualProcessCluster(
 		workerHealth:    healthpb.NewHealthClient(conn),
 		httpClient:      httpClient,
 	}
+}
+
+// waitForGatewayLocalPoolReady 通过真实业务请求有界轮询直到 Gateway 本地池完成连续两次健康探测并开始接流：
+//   - 未就绪时 Gateway 调度器返回 503 worker_unavailable；
+//   - 就绪后请求经调度器路由至 Worker，并被 Worker 准入前语义校验立即返回 400（Mock 缺 user 消息；Ollama 含不支持的 tools），
+//     既不触发 mock_delay 也不触达上游 Ollama HTTP，零副作用且无需任何生产调试端点或固定 sleep。
+func waitForGatewayLocalPoolReady(t *testing.T, client *http.Client, gwAddr, modelAlias string, isOllama bool, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	probeBody := `{"model":"` + modelAlias + `","messages":[{"role":"system","content":"ready-check"}],"max_tokens":1}`
+	if isOllama {
+		probeBody = `{"model":"` + modelAlias + `","messages":[{"role":"user","content":"ready-check"}],"tools":[{"type":"function","function":{"name":"ready_probe"}}],"max_tokens":1}`
+	}
+	var lastStatus int
+	var lastBody string
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		code, _, body, err := doChatRequest(t, ctx, client, gwAddr, "Bearer "+testGatewayAPIKey, strings.NewReader(probeBody), false)
+		cancel()
+		if err == nil && code != http.StatusServiceUnavailable {
+			return
+		}
+		lastStatus = code
+		lastBody = string(body)
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("gateway local pool %q did not become ready within %v (last status=%d body=%s)", modelAlias, timeout, lastStatus, lastBody)
 }
 
 func doChatRequest(
