@@ -179,17 +179,6 @@ func (p *Prober) Stop() {
 	p.wg.Wait()
 }
 
-// IsAvailable 返回指定实例当前的本地探测可用状态（用于测试与诊断）。
-func (p *Prober) IsAvailable(instanceID string) bool {
-	st, ok := p.instances[instanceID]
-	if !ok {
-		return false
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.available
-}
-
 // ReportFailure 在推理 RPC 出现真实可用性故障（Unavailable / GPU_GUARD / GPU_STALE）时同步隔离实例。
 //
 // 关键保证：
@@ -218,15 +207,6 @@ func (p *Prober) ReportFailure(instanceID string, reason HealthReason) {
 		Available: false,
 		Reason:    reason,
 	})
-}
-
-// ProbeOnce 对指定实例执行单轮完整探测（标准 Health + GetStatus），供后台循环与确定性单测共用。
-func (p *Prober) ProbeOnce(ctx context.Context, instanceID string) {
-	st, ok := p.instances[instanceID]
-	if !ok {
-		return
-	}
-	p.probeInstance(ctx, st)
 }
 
 func (p *Prober) runInstanceLoop(ctx context.Context, st *instanceProbeState) {

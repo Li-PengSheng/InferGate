@@ -51,7 +51,7 @@ func (r *recordingHealthReporter) ReportFailure(instanceID string, reason schedu
 	}{id: instanceID, reason: reason})
 	r.mu.Unlock()
 	if r.sched != nil {
-		r.sched.SetInstanceAvailable(instanceID, false, reason)
+		r.sched.UpdateInstanceHealth(instanceID, scheduler.InstanceHealthUpdate{Available: false, Reason: reason})
 	}
 }
 
@@ -278,8 +278,8 @@ func TestGatewayD2RoutesUnaryAndStreamToReservedInstanceWithoutReplay(t *testing
 	// 5. 恢复 worker-a 后测试 Stream 中途 Recv Unavailable：已发首帧 -> 发 SSE error、无 [DONE]、不切换 worker-b、隔离 worker-a。
 	failUnaryA.Store(false)
 	failMidRecvA.Store(true)
-	sched.SetInstanceAvailable("worker-a", true, scheduler.UnavailableReasonNone)
-	sched.SetInstanceAvailable("worker-b", false, scheduler.UnavailableReasonUnavailable)
+	sched.UpdateInstanceHealth("worker-a", scheduler.InstanceHealthUpdate{Available: true})
+	sched.UpdateInstanceHealth("worker-b", scheduler.InstanceHealthUpdate{Available: false, Reason: scheduler.UnavailableReasonUnavailable})
 
 	beforeB = hitsB.Load()
 	rmid, bmid := sendReq(true)

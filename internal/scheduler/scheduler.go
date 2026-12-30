@@ -596,14 +596,6 @@ func (s *Scheduler) UpdateInstanceHealth(instanceID string, update InstanceHealt
 	return true
 }
 
-// SetInstanceAvailable 在运行时无版本地更新指定静态实例的可派发状态（供简单测试直接调用）。
-func (s *Scheduler) SetInstanceAvailable(instanceID string, available bool, reason UnavailableReason) bool {
-	return s.UpdateInstanceHealth(instanceID, InstanceHealthUpdate{
-		Available: available,
-		Reason:    reason,
-	})
-}
-
 // InstanceSnapshot 返回指定推理实例的 Gateway 本地预留账目快照。
 func (s *Scheduler) InstanceSnapshot(instanceID string) (InstanceSnapshot, bool) {
 	if s == nil {
