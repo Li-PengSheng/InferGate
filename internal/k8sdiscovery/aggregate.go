@@ -12,18 +12,26 @@ import (
 
 // collectInstances 将 EndpointSlice 集合聚合为期望实例列表。
 //
-// 保守策略：
-//   - 只接受 AddressType 为 IPv4、目标命名端口存在、targetRef 为同 namespace 的 Pod 且 UID 非空的端点；
-//   - Ready 缺失或为 false、Serving 显式为 false、Terminating 为 true 的端点都不参与调度
-//     （上游约定 nil Ready 等价 true，但这里选择把未知状态视为未就绪，避免向状态不明的端点派发）；
-//   - 同一 Pod UID 出现多个不同地址或端口时视为冲突，整个 UID 被跳过，绝不按 IP 生成虚假身份；
-//   - 相同 UID 的重复端点去重，多个切片合并后按 UID 升序返回，保证 Reconcile 输入确定。
+// 聚合优先级（结果与切片遍历顺序无关）：
+//   - 只处理目标 namespace/service 的 IPv4 切片；其他 Service/Namespace 及 IPv6/FQDN 切片不参与 UID 聚合，
+//     因此不会用其他服务的数据阻断目标服务实例；
+//   - 同一 Pod UID 只要出现任意 terminating、未就绪（Ready nil/false）、Serving 显式 false 或无法解析的
+//     地址/端口端点，整个 UID 即被阻断，后续切片中的 ready 条目不能恢复它；
+//   - 同一 UID 出现多个不同地址或端口时视为冲突并阻断；同 UID 同地址的重复端点只保留一个；
+//   - 两个不同的可派发 UID 同时声明相同 IP:port 时，视为无法区分真实身份的异常数据，相关 UID 全部阻断，
+//     避免按实例重复核算容量；已阻断（如 terminating）UID 的地址不参与该判断，保留正常 IP 复用恢复路径。
+//   - 阻断只针对当前缓存快照；冲突切片移除后，下一次聚合即可恢复该 UID。
 //
 // 第二个返回值为被跳过的端点数量，仅用于诊断日志。
 func collectInstances(slices []*discoveryv1.EndpointSlice, namespace, service, portName string, capacity int) ([]workerregistry.Instance, int) {
-	addresses := make(map[string]string) // Pod UID -> host:port
-	conflicts := make(map[string]struct{})
+	addresses := make(map[string]string) // 可派发 Pod UID -> host:port
+	blocked := make(map[string]struct{})
 	skipped := 0
+
+	block := func(uid string) {
+		delete(addresses, uid)
+		blocked[uid] = struct{}{}
+	}
 
 	for _, slice := range slices {
 		if slice == nil {
@@ -40,34 +48,62 @@ func collectInstances(slices []*discoveryv1.EndpointSlice, namespace, service, p
 		}
 		port, ok := namedPort(slice.Ports, portName)
 		if !ok {
-			skipped += len(slice.Endpoints)
+			// 端口元数据异常时，对可归属 UID 也记录阻断，避免另一合法切片把同一 UID 重新变成可派发。
+			for i := range slice.Endpoints {
+				if uid, ok := endpointUID(&slice.Endpoints[i], namespace); ok {
+					block(uid)
+				}
+				skipped++
+			}
 			continue
 		}
 		for i := range slice.Endpoints {
 			ep := &slice.Endpoints[i]
-			if !endpointReady(ep) {
-				skipped++
-				continue
-			}
-			uid, addr, ok := endpointInstance(ep, namespace, port)
+			uid, ok := endpointUID(ep, namespace)
 			if !ok {
 				skipped++
 				continue
 			}
-			if _, conflicted := conflicts[uid]; conflicted {
+			if _, isBlocked := blocked[uid]; isBlocked {
+				skipped++
+				continue
+			}
+			if !endpointReady(ep) {
+				block(uid)
+				skipped++
+				continue
+			}
+			addr, ok := endpointAddr(ep, port)
+			if !ok {
+				block(uid)
 				skipped++
 				continue
 			}
 			if existing, exists := addresses[uid]; exists {
 				if existing != addr {
-					delete(addresses, uid)
-					conflicts[uid] = struct{}{}
+					block(uid)
 					skipped++
 				}
 				continue
 			}
 			addresses[uid] = addr
 		}
+	}
+
+	// 仅对已经可派的候选检查跨 UID 的相同 IP:port；全部排除，避免重复容量核算。
+	byAddr := make(map[string][]string)
+	for uid, addr := range addresses {
+		byAddr[addr] = append(byAddr[addr], uid)
+	}
+	for _, uids := range byAddr {
+		if len(uids) < 2 {
+			continue
+		}
+		for _, uid := range uids {
+			delete(addresses, uid)
+			blocked[uid] = struct{}{}
+		}
+		skipped += len(uids)
 	}
 
 	instances := make([]workerregistry.Instance, 0, len(addresses))
@@ -106,6 +142,22 @@ func namedPort(ports []discoveryv1.EndpointPort, name string) (int, bool) {
 	return selected, found
 }
 
+// endpointUID 提取可归属的 Pod UID；targetRef 缺失、非 Pod、UID 为空或 namespace 不匹配时返回 false。
+// 该步骤先于就绪判断，保证同一 UID 的非可派发状态能够进入冲突判断。
+func endpointUID(ep *discoveryv1.Endpoint, namespace string) (string, bool) {
+	if ep == nil || ep.TargetRef == nil {
+		return "", false
+	}
+	ref := ep.TargetRef
+	if ref.Kind != "Pod" || ref.UID == "" {
+		return "", false
+	}
+	if ref.Namespace != "" && ref.Namespace != namespace {
+		return "", false
+	}
+	return string(ref.UID), true
+}
+
 // endpointReady 判断端点是否可参与调度；nil Ready 按未知处理为不可用。
 func endpointReady(ep *discoveryv1.Endpoint) bool {
 	c := ep.Conditions
@@ -121,23 +173,15 @@ func endpointReady(ep *discoveryv1.Endpoint) bool {
 	return true
 }
 
-// endpointInstance 从端点提取稳定身份与拨号地址。
-// 只接受单个规范 IPv4 地址与 Pod 的 targetRef UID；缺失或异常字段直接跳过，不用 IP 兜底。
-func endpointInstance(ep *discoveryv1.Endpoint, namespace string, port int) (string, string, bool) {
-	if len(ep.Addresses) != 1 || ep.TargetRef == nil {
-		return "", "", false
-	}
-	ref := ep.TargetRef
-	if ref.Kind != "Pod" || ref.UID == "" {
-		return "", "", false
-	}
-	if ref.Namespace != "" && ref.Namespace != namespace {
-		return "", "", false
+// endpointAddr 从端点提取单个规范 IPv4 地址并构造 host:port；缺失或异常字段返回 false。
+func endpointAddr(ep *discoveryv1.Endpoint, port int) (string, bool) {
+	if ep == nil || len(ep.Addresses) != 1 {
+		return "", false
 	}
 	addr := ep.Addresses[0]
 	ip := net.ParseIP(addr)
 	if ip == nil || ip.To4() == nil || ip.String() != addr {
-		return "", "", false
+		return "", false
 	}
-	return string(ref.UID), net.JoinHostPort(addr, strconv.Itoa(port)), true
+	return net.JoinHostPort(addr, strconv.Itoa(port)), true
 }

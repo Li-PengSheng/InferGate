@@ -272,6 +272,106 @@ func TestCollectInstancesRejectsConflictingUIDAddresses(t *testing.T) {
 	}
 }
 
+func TestCollectInstancesNonDispatchableUIDStateWinsRegardlessOfOrder(t *testing.T) {
+	// 同一 Pod UID 在 ready 与 terminating/未就绪切片同时出现时，非可派发状态必须阻止派发，
+	// 结果不能依赖切片遍历顺序；移除冲突切片后必须恢复。
+	mutations := []struct {
+		name   string
+		mutate func(*discoveryv1.Endpoint)
+	}{
+		{"Terminating", func(ep *discoveryv1.Endpoint) { ep.Conditions.Terminating = boolPtr(true) }},
+		{"Ready false", func(ep *discoveryv1.Endpoint) { ep.Conditions.Ready = boolPtr(false) }},
+		{"Ready nil", func(ep *discoveryv1.Endpoint) { ep.Conditions.Ready = nil }},
+		{"Serving false", func(ep *discoveryv1.Endpoint) { ep.Conditions.Serving = boolPtr(false) }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			readySlice := testSlice("slice-ready", testNamespace, testService, testEndpoint("uid-a", "10.0.0.1"))
+			badSlice := testSlice("slice-bad", testNamespace, testService, testEndpoint("uid-a", "10.0.0.1"))
+			tc.mutate(&badSlice.Endpoints[0])
+			for _, order := range [][]*discoveryv1.EndpointSlice{{readySlice, badSlice}, {badSlice, readySlice}} {
+				got, _ := collectInstances(order, testNamespace, testService, testPortName, testCapacity)
+				if len(got) != 0 {
+					t.Fatalf("collectInstances(order) = %+v, want no instance", got)
+				}
+			}
+			got, _ := collectInstances([]*discoveryv1.EndpointSlice{readySlice}, testNamespace, testService, testPortName, testCapacity)
+			want := []workerregistry.Instance{{ID: "uid-a", Addr: "10.0.0.1:50051", Capacity: testCapacity}}
+			if !sameInstances(got, want) {
+				t.Fatalf("collectInstances(after conflict removed) = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestCollectInstancesMalformedEndpointOrPortBlocksSameUID(t *testing.T) {
+	// 无法解析的地址/端口同属该 UID 的异常状态；不能因另一片 ready 切片而恢复派发。
+	cases := []struct {
+		name   string
+		mutate func(*discoveryv1.EndpointSlice)
+	}{
+		{"切片缺少命名端口", func(s *discoveryv1.EndpointSlice) {
+			s.Ports = []discoveryv1.EndpointPort{{Name: strPtr("http"), Port: int32Ptr(8080), Protocol: protocolPtr(corev1.ProtocolTCP)}}
+		}},
+		{"端点地址非法", func(s *discoveryv1.EndpointSlice) { s.Endpoints[0].Addresses = []string{"not-an-ip"} }},
+		{"端点含多个地址", func(s *discoveryv1.EndpointSlice) { s.Endpoints[0].Addresses = []string{"10.0.0.1", "10.0.0.2"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			readySlice := testSlice("slice-ready", testNamespace, testService, testEndpoint("uid-a", "10.0.0.1"))
+			badSlice := testSlice("slice-bad", testNamespace, testService, testEndpoint("uid-a", "10.0.0.1"))
+			tc.mutate(badSlice)
+			for _, order := range [][]*discoveryv1.EndpointSlice{{readySlice, badSlice}, {badSlice, readySlice}} {
+				got, _ := collectInstances(order, testNamespace, testService, testPortName, testCapacity)
+				if len(got) != 0 {
+					t.Fatalf("collectInstances(order) = %+v, want no instance", got)
+				}
+			}
+		})
+	}
+}
+
+func TestCollectInstancesRejectsDuplicateAddressAcrossDifferentUIDs(t *testing.T) {
+	// 两个可派发 UID 同时声明相同 IP:port 时，无法区分真实身份；两者都跳过，避免按实例重复核算容量。
+	for _, order := range [][]*discoveryv1.EndpointSlice{
+		{testSlice("slice-a", testNamespace, testService, testEndpoint("uid-a", "10.0.0.1")), testSlice("slice-b", testNamespace, testService, testEndpoint("uid-b", "10.0.0.1"))},
+		{testSlice("slice-b", testNamespace, testService, testEndpoint("uid-b", "10.0.0.1")), testSlice("slice-a", testNamespace, testService, testEndpoint("uid-a", "10.0.0.1"))},
+	} {
+		got, _ := collectInstances(order, testNamespace, testService, testPortName, testCapacity)
+		if len(got) != 0 {
+			t.Fatalf("collectInstances(duplicate address) = %+v, want no instance", got)
+		}
+	}
+
+	// 旧 UID 已 terminating 时其地址不参与冲突判断；新 UID 复用同一 IP:port 必须恢复接流。
+	oldEndpoint := testEndpoint("uid-old", "10.0.0.1")
+	oldEndpoint.Conditions.Terminating = boolPtr(true)
+	for _, order := range [][]*discoveryv1.EndpointSlice{
+		{testSlice("slice-old", testNamespace, testService, oldEndpoint), testSlice("slice-new", testNamespace, testService, testEndpoint("uid-new", "10.0.0.1"))},
+		{testSlice("slice-new", testNamespace, testService, testEndpoint("uid-new", "10.0.0.1")), testSlice("slice-old", testNamespace, testService, oldEndpoint)},
+	} {
+		got, _ := collectInstances(order, testNamespace, testService, testPortName, testCapacity)
+		want := []workerregistry.Instance{{ID: "uid-new", Addr: "10.0.0.1:50051", Capacity: testCapacity}}
+		if !sameInstances(got, want) {
+			t.Fatalf("collectInstances(reused address) = %+v, want %+v", got, want)
+		}
+	}
+}
+
+func TestCollectInstancesBlockedUIDIsolatedByServiceAndNamespace(t *testing.T) {
+	otherService := testSlice("slice-other-service", testNamespace, "other-service", testEndpoint("uid-shared", "10.0.0.1"))
+	otherService.Endpoints[0].Conditions.Terminating = boolPtr(true)
+	otherNamespace := testSlice("slice-other-namespace", "other-ns", testService, testEndpoint("uid-shared", "10.0.0.1"))
+	otherNamespace.Endpoints[0].Conditions.Ready = boolPtr(false)
+	target := testSlice("slice-target", testNamespace, testService, testEndpoint("uid-shared", "10.0.0.1"))
+	got, _ := collectInstances([]*discoveryv1.EndpointSlice{otherService, otherNamespace, target},
+		testNamespace, testService, testPortName, testCapacity)
+	want := []workerregistry.Instance{{ID: "uid-shared", Addr: "10.0.0.1:50051", Capacity: testCapacity}}
+	if !sameInstances(got, want) {
+		t.Fatalf("collectInstances(isolation) = %+v, want %+v", got, want)
+	}
+}
+
 func TestCollectInstancesNilAndEmpty(t *testing.T) {
 	for _, slices := range [][]*discoveryv1.EndpointSlice{nil, {}} {
 		got, skipped := collectInstances(slices, testNamespace, testService, testPortName, testCapacity)
