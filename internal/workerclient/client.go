@@ -44,9 +44,8 @@ type Client struct {
 	rpc    inferencev1.InferenceServiceClient
 	health healthpb.HealthClient
 
-	closeOnce   sync.Once
-	closeErr    error
-	onCloseHook func() // 仅包内测试验证连接释放顺序使用，生产路径始终为 nil。
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // New 为配置的 Worker gRPC 目标地址创建一个可复用的 Client。
@@ -146,10 +145,6 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closeOnce.Do(func() {
-		if c.onCloseHook != nil {
-			c.onCloseHook()
-			return
-		}
 		c.closeErr = c.conn.Close()
 	})
 	return c.closeErr

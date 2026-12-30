@@ -617,3 +617,114 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 		t.Fatalf("workerClient.Close() call count = %d, want 1", got)
 	}
 }
+
+func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testing.T) {
+	// P1-03 / D2-T03：直接在生产装配路径 runWithDeps 与 staticWorkerResolver 上验证：
+	//   1. 第一条连接创建成功、第二条创建失败时，第一条必须关闭恰好一次；
+	//   2. 未知实例 ID 在 staticWorkerResolver.Resolve 中绝不回退默认 Worker；
+	//   3. 双实例正常启动、按实例复用客户端并在停机后全部关闭恰好一次。
+	t.Run("部分初始化失败立即关闭已建连接恰好一次", func(t *testing.T) {
+		clientA := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+		cfg := testGatewayConfig("127.0.0.1:18080")
+		cfg.Workers = []config.WorkerInstanceConfig{
+			{ID: "worker-a", Addr: "127.0.0.1:50051", Capacity: 2},
+			{ID: "worker-b", Addr: "127.0.0.1:50052", Capacity: 2},
+		}
+		wantErr := errors.New("dial worker-b failed")
+
+		err := runWithDeps(
+			context.Background(),
+			cfg,
+			func(target string) (closableWorkerClient, error) {
+				if target == "127.0.0.1:50051" {
+					return clientA, nil
+				}
+				return nil, wantErr
+			},
+			func(string, string) (net.Listener, error) {
+				t.Fatal("listen must not be called when worker client init fails")
+				return nil, nil
+			},
+			discardLogger(),
+			time.Second,
+		)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("runWithDeps() err = %v, want %v", err, wantErr)
+		}
+		if got := clientA.closeCount.Load(); got != 1 {
+			t.Fatalf("clientA.Close() count = %d, want 1", got)
+		}
+	})
+
+	t.Run("staticWorkerResolver 未知 ID 不回退默认 Worker", func(t *testing.T) {
+		clientA := &orderTrackingWorkerClient{}
+		resolver := staticWorkerResolver{
+			clients: map[string]readonlyWorkerClient{
+				"worker-a": clientA,
+			},
+		}
+		if u, s, ok := resolver.Resolve("worker-a"); !ok || u != clientA || s != clientA {
+			t.Fatalf("Resolve(worker-a) = (%v, %v, %v), want clientA", u, s, ok)
+		}
+		if u, s, ok := resolver.Resolve("unknown-worker"); ok || u != nil || s != nil {
+			t.Fatalf("Resolve(unknown-worker) = (%v, %v, %v), must not fallback", u, s, ok)
+		}
+	})
+
+	t.Run("多实例正常初始化、复用与停机各关闭恰好一次", func(t *testing.T) {
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tcp: %v", err)
+		}
+		clientA := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
+		clientB := &orderTrackingWorkerClient{closeCh: make(chan struct{}), probedCh: make(chan struct{})}
+
+		var dialCount atomic.Int32
+		cfg := testGatewayConfig(rawLn.Addr().String())
+		cfg.Workers = []config.WorkerInstanceConfig{
+			{ID: "worker-a", Addr: "127.0.0.1:50051", Capacity: 2},
+			{ID: "worker-b", Addr: "127.0.0.1:50052", Capacity: 2},
+		}
+
+		srvCtx, cancelSrv := context.WithCancel(context.Background())
+		serveErrCh := make(chan error, 1)
+		go func() {
+			serveErrCh <- runWithDeps(
+				srvCtx,
+				cfg,
+				func(target string) (closableWorkerClient, error) {
+					dialCount.Add(1)
+					if target == "127.0.0.1:50051" {
+						return clientA, nil
+					}
+					return clientB, nil
+				},
+				func(string, string) (net.Listener, error) { return rawLn, nil },
+				discardLogger(),
+				2*time.Second,
+				workerclient.WithProbeInterval(5*time.Millisecond),
+			)
+		}()
+
+		clientA.waitReady(t)
+		clientB.waitReady(t)
+
+		if dialCount.Load() != 2 {
+			t.Fatalf("dialCount = %d, want exactly 2 (one per static instance)", dialCount.Load())
+		}
+
+		cancelSrv()
+		select {
+		case err := <-serveErrCh:
+			if err != nil {
+				t.Fatalf("runWithDeps() shutdown err = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWithDeps() did not exit on cancel")
+		}
+
+		if clientA.closeCount.Load() != 1 || clientB.closeCount.Load() != 1 {
+			t.Fatalf("closeCounts = (%d, %d), want (1, 1)", clientA.closeCount.Load(), clientB.closeCount.Load())
+		}
+	})
+}

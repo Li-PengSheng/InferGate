@@ -55,57 +55,20 @@ func healthyStatus(workerID string, now time.Time) *inferencev1.StatusResponse {
 	}
 }
 
-func TestPoolReuseNoFallbackAndPartialInitCleanup(t *testing.T) {
-	// D2-T03：验证每实例连接复用、未知 ID 绝不回退默认节点，以及初始化中途失败释放此前已建连接。
-	pool, err := NewPool([]InstanceSpec{
-		{ID: "worker-a", Addr: "127.0.0.1:50051"},
-		{ID: "worker-b", Addr: "127.0.0.1:50052"},
-	})
+func TestClientSingleConnReusedAcrossRPCAndHealth(t *testing.T) {
+	// D2-T03：验证单个 workerclient.Client 对 Generate / GenerateStream / CheckHealth / GetStatus 复用同一 ClientConn 且 Close 幂等。
+	c, err := New("127.0.0.1:50051")
 	if err != nil {
-		t.Fatalf("NewPool() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
-	defer func() { _ = pool.Close() }()
-
-	cA1, ok := pool.Get("worker-a")
-	if !ok || cA1 == nil || cA1.Target() != "127.0.0.1:50051" {
-		t.Fatalf("Get(worker-a) = (%v, %v)", cA1, ok)
+	if c.Target() != "127.0.0.1:50051" || c.conn == nil || c.rpc == nil || c.health == nil {
+		t.Fatalf("client not properly initialized with shared conn/rpc/health: %+v", c)
 	}
-	cA2, _ := pool.Get("worker-a")
-	if cA1 != cA2 {
-		t.Fatal("Get(worker-a) did not reuse the same ClientConn instance")
+	if err := c.Close(); err != nil {
+		t.Fatalf("first Close() error = %v", err)
 	}
-	if _, ok := pool.Get("unknown-worker"); ok {
-		t.Fatal("Get(unknown-worker) must not fall back to default worker")
-	}
-
-	// 初始化第 2 个实例失败时，必须立即关闭第 1 个已创建的连接。
-	var closedCount atomic.Int32
-	_, err = newPoolWithFactory(
-		[]InstanceSpec{
-			{ID: "worker-a", Addr: "127.0.0.1:50051"},
-			{ID: "worker-b", Addr: "127.0.0.1:50052"},
-		},
-		func(target string) (*Client, error) {
-			if target == "127.0.0.1:50052" {
-				return nil, errors.New("dial setup failed")
-			}
-			c, err := New(target)
-			if err != nil {
-				return nil, err
-			}
-			orig := c.conn
-			c.onCloseHook = func() {
-				closedCount.Add(1)
-				_ = orig.Close()
-			}
-			return c, nil
-		},
-	)
-	if err == nil {
-		t.Fatal("expected partial init failure")
-	}
-	if closedCount.Load() != 1 {
-		t.Fatalf("closedCount = %d, want 1", closedCount.Load())
+	if err := c.Close(); err != nil {
+		t.Fatalf("second idempotent Close() error = %v", err)
 	}
 }
 
