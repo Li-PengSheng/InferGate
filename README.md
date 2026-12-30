@@ -4,7 +4,7 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验）
+## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1 已验收）
 
 ### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`）
 
@@ -22,11 +22,13 @@
 
 - **可靠性合并回归与测试效率优化（C2/C4 已验收）**：复用 B3/C1/D2 与停机测试完成 `C2-01`–`C2-10`、`C4-01`–`C4-10` 合并可靠性回归，收敛 `RouterConfig.WorkerResolver`（关闭 `D2-05`）并移除仅测试使用的生产导出方法，新增可选日常开发目标 `make race-fast`（默认 `make check` 与 CI 保持不变）。验收映射与耗时对照见 [docs/verification/C2-C4.md](docs/verification/C2-C4.md)。
 
+- **隔离 Mock 下的背压对照实验（E1 已验收）**：固定执行容量与到达轨迹，对比 A 直接并发（QueueCapacity=0，429 `capacity_full`）、B 仅限制等待时间（256，突发出现 429 `queue_full`）、B′ 补充对照（512，独立三轮正式实验与一轮诊断）与 C 完整背压（16）；区分 HTTP 429 主动拒绝与 HTTP 504 排队超时，记录成功吞吐、拒绝/超时率、成功延迟、排队 P95 桶估算、两端采样观测峰值、IdleStableTime（含 1s 稳定确认窗口）与事后 OverloadRecoveryTime；原始数据持久化于仓库外（未提交）。详见 [docs/verification/E1.md](docs/verification/E1.md)。
+
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
-- Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；D3.1 本地 pprof 已通过最终复审与验收并合并 main（详见 [docs/verification/D3.1.md](docs/verification/D3.1.md)），未提前进入 E1。
-- Sprint 3：验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
+- Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；D3.1 本地 pprof 已通过最终复审与验收并合并 main（详见 [docs/verification/D3.1.md](docs/verification/D3.1.md)）。
+- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1/F2/F3（节点发现、每 Pod Mock Worker 指标与 HPA）待后续实现。
 
 ## 目标架构
 
@@ -306,6 +308,7 @@ mise exec -- go test -count=10 ./tests/integration/...
 - [C1 调度器与队列验收记录](docs/verification/C1.md)：记录 Gateway 单层有界 FIFO 队列、原子 `local_reserved` 预留、跨池共享实例唤醒与三层背压恢复验收矩阵。
 - [D3 可观测性验收记录](docs/verification/D3.md)：记录指标契约、跨进程 OpenTelemetry Trace、Prometheus/Grafana/Jaeger 集成与五服务 Docker Compose 实验证据。
 - [D3.1 本地 pprof 验收记录](docs/verification/D3.1.md)：记录按需诊断端口契约、自动化测试、两轮真实本地 CPU/heap/goroutine 采样与 E1 可复用采集分析命令。
+- [E1 背压对照实验验收记录](docs/verification/E1.md)：记录 A/B/B′/C 的真实结果与证据边界、HTTP 429 主动拒绝与 HTTP 504 排队超时区分、恢复时间离线判据、原始数据持久化位置与复现命令。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
 - [开发路线](docs/ROADMAP.md)：春招版三个 Sprint 与历史验收记录。
