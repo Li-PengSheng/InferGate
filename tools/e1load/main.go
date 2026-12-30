@@ -31,7 +31,18 @@ func main() {
 	flag.DurationVar(&cfg.RecoveryWindow, "recovery-window", time.Second, "consecutive zero-metrics window required for recovery")
 	flag.StringVar(&cfg.OutDir, "out-dir", "", "output directory outside repository (required)")
 	flag.StringVar(&cfg.Pool, "pool", "mock-chat", "Gateway pool label for metrics")
+	analyzeDir := flag.String("analyze-dir", "", "offline analysis: read summary.json/requests.jsonl/samples.jsonl from this directory")
 	flag.Parse()
+
+	if *analyzeDir != "" {
+		path, err := runOfflineAnalysis(*analyzeDir, cfg.OutDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "e1load analyze: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(path)
+		return
+	}
 
 	if err := executeRun(cfg, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "e1load: %v\n", err)
