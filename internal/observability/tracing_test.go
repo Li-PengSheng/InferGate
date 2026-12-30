@@ -161,3 +161,33 @@ func TestTracingUnavailableBackendDoesNotBlockInferenceAndShutdownBounded(t *tes
 		t.Fatalf("tracing shutdown took %v, expected bounded exit", elapsed)
 	}
 }
+
+func TestInitTracingDisabledNoop(t *testing.T) {
+	// D3-T14：默认关闭时不连接收集器、不产生可记录 Span，返回的 shutdown 可安全调用且不报错。
+	prevProp := otel.GetTextMapPropagator()
+	t.Cleanup(func() { otel.SetTextMapPropagator(prevProp) })
+
+	shutdown, err := InitTracing(context.Background(), TracingConfig{
+		Enabled:      false,
+		OTLPEndpoint: "127.0.0.1:1",
+		ServiceName:  "infergate-disabled",
+		SampleRatio:  1.0,
+	})
+	if err != nil {
+		t.Fatalf("InitTracing(disabled) error = %v", err)
+	}
+	if shutdown == nil {
+		t.Fatal("InitTracing(disabled) returned nil shutdown")
+	}
+	if err := shutdown(context.Background()); err != nil {
+		t.Fatalf("disabled shutdown() error = %v", err)
+	}
+	_, span := Tracer().Start(context.Background(), "disabled.op")
+	if span.IsRecording() {
+		t.Fatal("disabled tracing must not create recording spans")
+	}
+	span.End()
+	if _, ok := otel.GetTextMapPropagator().(propagation.TraceContext); !ok {
+		t.Fatalf("propagator = %T, want propagation.TraceContext", otel.GetTextMapPropagator())
+	}
+}
