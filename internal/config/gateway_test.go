@@ -40,6 +40,10 @@ var allConfigEnvKeys = []string{
 	EnvGatewayMaxSSEEventBytes,
 	EnvGatewayLocalMaxConcurrency,
 	EnvGatewayWorkerCapacity,
+	EnvGatewayDiscoveryMode,
+	EnvGatewayK8sNamespace,
+	EnvGatewayK8sService,
+	EnvGatewayK8sPortName,
 	EnvGatewayLocalQueueCapacity,
 	EnvGatewayLocalMaxQueueWait,
 	EnvGatewayRemoteBaseURL,
@@ -323,6 +327,7 @@ func defaultGatewayConfigForTest() GatewayConfig {
 				Capacity: DefaultGatewayWorkerCapacity,
 			},
 		},
+		DiscoveryMode:      DiscoveryModeStatic,
 		LocalQueueCapacity: DefaultGatewayLocalQueueCapacity,
 		LocalMaxQueueWait:  DefaultGatewayLocalMaxQueueWait,
 		OTel: OTelConfig{
@@ -392,6 +397,7 @@ func TestLoadGatewayDefaultsAndOverrides(t *testing.T) {
 						Capacity: 8,
 					},
 				},
+				DiscoveryMode:      DiscoveryModeStatic,
 				LocalQueueCapacity: 0,
 				LocalMaxQueueWait:  1500 * time.Millisecond,
 				OTel: OTelConfig{
@@ -813,4 +819,133 @@ func TestLoadGatewayIgnoresWorkerEnvAndAvoidsConfigDump(t *testing.T) {
 	if strings.Contains(err.Error(), "41234") || strings.Contains(err.Error(), "super-secret-synthetic-key") {
 		t.Fatalf("error %q must not dump unrelated config values or API key", err.Error())
 	}
+}
+
+func TestLoadGatewayKubernetesDiscoveryMode(t *testing.T) {
+	t.Run("kubernetes 模式默认端口与容量且不生成静态实例", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+		t.Setenv(EnvGatewayDiscoveryMode, DiscoveryModeKubernetes)
+		t.Setenv(EnvGatewayK8sNamespace, "infergate")
+		t.Setenv(EnvGatewayK8sService, "mock-llm-worker")
+
+		got, err := LoadGateway()
+		if err != nil {
+			t.Fatalf("LoadGateway() error = %v", err)
+		}
+		if got.DiscoveryMode != DiscoveryModeKubernetes {
+			t.Fatalf("DiscoveryMode = %q, want %q", got.DiscoveryMode, DiscoveryModeKubernetes)
+		}
+		if len(got.Workers) != 0 || got.WorkerAddr != "" {
+			t.Fatalf("Workers = %+v, WorkerAddr = %q, want no static instance", got.Workers, got.WorkerAddr)
+		}
+		if got.WorkerCapacity != DefaultGatewayWorkerCapacity {
+			t.Fatalf("WorkerCapacity = %d, want %d", got.WorkerCapacity, DefaultGatewayWorkerCapacity)
+		}
+		want := &KubernetesDiscoveryConfig{
+			Namespace: "infergate",
+			Service:   "mock-llm-worker",
+			PortName:  DefaultGatewayK8sPortName,
+		}
+		if got.Kubernetes == nil || *got.Kubernetes != *want {
+			t.Fatalf("Kubernetes = %+v, want %+v", got.Kubernetes, want)
+		}
+	})
+
+	t.Run("kubernetes 模式允许覆盖命名端口与每实例容量", func(t *testing.T) {
+		clearEnvVars(t, allConfigEnvKeys...)
+		t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+		t.Setenv(EnvGatewayDiscoveryMode, DiscoveryModeKubernetes)
+		t.Setenv(EnvGatewayK8sNamespace, "ns-1")
+		t.Setenv(EnvGatewayK8sService, "worker-svc")
+		t.Setenv(EnvGatewayK8sPortName, "worker-grpc")
+		t.Setenv(EnvGatewayWorkerCapacity, "8")
+
+		got, err := LoadGateway()
+		if err != nil {
+			t.Fatalf("LoadGateway() error = %v", err)
+		}
+		if got.WorkerCapacity != 8 {
+			t.Fatalf("WorkerCapacity = %d, want 8", got.WorkerCapacity)
+		}
+		if got.Kubernetes == nil || got.Kubernetes.PortName != "worker-grpc" {
+			t.Fatalf("Kubernetes = %+v, want port name worker-grpc", got.Kubernetes)
+		}
+	})
+
+	t.Run("模式或字段非法时拒绝启动", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			env       map[string]string
+			wantField string
+		}{
+			{
+				name:      "未知发现模式",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: "consul"},
+				wantField: EnvGatewayDiscoveryMode,
+			},
+			{
+				name:      "kubernetes 模式缺少 namespace",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sService: "mock-llm-worker"},
+				wantField: EnvGatewayK8sNamespace,
+			},
+			{
+				name:      "kubernetes 模式缺少 service",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sNamespace: "infergate"},
+				wantField: EnvGatewayK8sService,
+			},
+			{
+				name:      "kubernetes 模式显式静态实例列表",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sNamespace: "infergate", EnvGatewayK8sService: "mock-llm-worker", EnvGatewayWorkers: `[{"id":"w","addr":"127.0.0.1:50051","capacity":1}]`},
+				wantField: EnvGatewayWorkers,
+			},
+			{
+				name:      "kubernetes 模式显式静态地址",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sNamespace: "infergate", EnvGatewayK8sService: "mock-llm-worker", EnvGatewayWorkerAddr: "127.0.0.1:50051"},
+				wantField: EnvGatewayWorkerAddr,
+			},
+			{
+				name:      "静态模式误设 kubernetes namespace",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayK8sNamespace: "infergate"},
+				wantField: EnvGatewayK8sNamespace,
+			},
+			{
+				name:      "静态模式误设 kubernetes 端口名",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayK8sPortName: "grpc"},
+				wantField: EnvGatewayK8sPortName,
+			},
+			{
+				name:      "非法 namespace",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sNamespace: "Bad_NS", EnvGatewayK8sService: "mock-llm-worker"},
+				wantField: EnvGatewayK8sNamespace,
+			},
+			{
+				name:      "非法 service",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sNamespace: "infergate", EnvGatewayK8sService: "Bad.Service"},
+				wantField: EnvGatewayK8sService,
+			},
+			{
+				name:      "非法端口名",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sNamespace: "infergate", EnvGatewayK8sService: "mock-llm-worker", EnvGatewayK8sPortName: "8000"},
+				wantField: EnvGatewayK8sPortName,
+			},
+			{
+				name:      "kubernetes 模式容量为 0",
+				env:       map[string]string{EnvGatewayAPIKey: testSyntheticAPIKey, EnvGatewayDiscoveryMode: DiscoveryModeKubernetes, EnvGatewayK8sNamespace: "infergate", EnvGatewayK8sService: "mock-llm-worker", EnvGatewayWorkerCapacity: "0"},
+				wantField: EnvGatewayWorkerCapacity,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnvVars(t, allConfigEnvKeys...)
+				for key, value := range tc.env {
+					t.Setenv(key, value)
+				}
+				_, err := LoadGateway()
+				if err == nil || !strings.Contains(err.Error(), tc.wantField) {
+					t.Fatalf("LoadGateway() error = %v, want mentioning %s", err, tc.wantField)
+				}
+			})
+		}
+	})
 }
