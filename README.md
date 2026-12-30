@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（A1–C1 已验收；Sprint 1 · D1 软件实现与离线验收通过，真机 NVIDIA GPU 待验）
+## 当前状态（A1–C1 与 D2 已验收；D1 软件与离线验收通过、真机 NVIDIA GPU 待验）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`；D1 软件与离线验收 `fd19509`）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `59ba402`）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -18,10 +18,11 @@
 - **真实双进程 TCP 验收**：通过编译真实 `cmd/gateway` 与 `cmd/worker` 二进制及 `-race` 集成测试，验证 Mock / Ollama / 远程兼容上游的 Unary 与 Streaming 文本及工具协议保真、池间隔离、Worker 离线时远程池可用、队列背压与快速拒绝、取消与超时回收及优雅停机端口释放。
 - **Gateway 单层有界 FIFO 队列与容量原子预留（C1）**：新增仅依赖 Go 标准库的 `internal/scheduler` 包，实现每模型池单层有界 FIFO 队列、单临界区不可分割的 `local_reserved` 原子预留与锁内时间/取消复核（`C1-01`）、跨池共享实例无分配唤醒、排队取消/超时与停机唤醒；接入 `internal/gateway` 与 `cmd/gateway` 统一管理本地与远程池的 Unary/SSE 生命周期，且等待路径无阻塞日志回调（`C1-02`）。三层验收矩阵与证据归属见 [docs/verification/C1.md](docs/verification/C1.md)。
 - **Worker GPU 显存保护与故障回退（D1 软件与离线验收通过，真机待验）**：新增 `internal/gpuguard` 包，基于官方 `github.com/NVIDIA/go-nvml v0.13.5-1`（`linux && cgo`）与同 UUID `nvidia-smi` 子进程组超时回退实现 90%/85% 双阈值迟滞保护、5 秒样本过期（含 `PAUSED → STALE → 88%` 迟滞记忆保持）与单所有者有界停机模型；接入 Worker `Admission`、Unary/Stream 准入（`GPU_GUARD`/`GPU_STALE` → HTTP 503）及 `GetStatus` optional 字段，Mock 与未启用保护的 CPU Ollama 路径及 `CGO_ENABLED=0` 均不依赖 NVIDIA 驱动。离线验收矩阵与真机复现步骤见 [docs/verification/D1.md](docs/verification/D1.md)（真实 NVIDIA GPU 实测待硬件环境补测）。
+- **静态多 Worker 路由与健康故障隔离（D2 已验收）**：支持 `INFERGATE_GATEWAY_WORKERS` JSON 静态实例列表并兼容旧单节点变量；每实例长期复用唯一 `grpc.ClientConn`，运行独立串行健康探测（1s 周期、连续 2 次成功开放、5s 状态与 GPU 样本独立过期、进程 `worker_id` 变更重确认）；Gateway 严格按 `Lease.InstanceID()` 派发 Unary/Stream 请求，遇真实可用性故障先于 `lease.Release()` 同步隔离并以单调版本号防止旧探测覆盖新故障（绝不重放或跨节点重试），远程兼容池在全部 Worker 离线时仍独立可用。验收矩阵与三进程复现实验见 [docs/verification/D2.md](docs/verification/D2.md)。
 
 ### 尚未实现（后续阶段）
 
-- Sprint 1：D1 真实 NVIDIA 硬件对照实验待补测；下一步独立推进 D2 静态多 Worker 路由，随后执行 C2 / C4 合并回归。
+- Sprint 1：D1 真实 NVIDIA 硬件对照实验待补测；下一步推进 C2 / C4 合并回归。
 - Sprint 2：补齐 Compose、Prometheus、Grafana、Jaeger 和按需开启的本地 pprof。
 - Sprint 3：验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
 

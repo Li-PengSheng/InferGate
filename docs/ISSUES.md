@@ -10,7 +10,7 @@
 
 ### D2-01 · P1 · 探测解锁后发布结果与推理故障隔离之间的乱序竞争
 
-**状态**　已实际运行期复现并修复（`42e871c`），待 GPT 第二轮复核。
+**状态**　已实际运行期复现、修复并通过 GPT 最终复核关闭（`42e871c`）。
 
 **触发与复现**　在 `55bec57` 上运行 `TestProberP1_01PublishRaceAfterEpochCheckDoesNotReopenFailedInstance`：第 2 次探测在 `st.mu` 内通过 `epoch` 校验并解锁后、进入 `onChange` 之前被同步屏障阻塞；期间推理故障调用 `ReportFailure` 先行写入 `available=false`，随后放行第 2 次探测的迟到通知，下游状态被错误重新开放为 `available=true`（`delayed probe 2 notify reopened failed instance in downstream sink after ReportFailure`）。
 
@@ -18,19 +18,19 @@
 
 ### D2-02 · P1 · 仅在探测期校验 5 秒新鲜度导致两轮探测间出现过期派发窗口
 
-**状态**　静态审查确认并修复（`42e871c`），待 GPT 第二轮复核。
+**状态**　已复现、修复并通过 GPT 最终复核关闭（`42e871c`、`59ba402`）。
 
 **根因与修复**　原实现仅在 `validateProbeResponse` 探测时判断 5 秒新鲜度，`Scheduler.tryReserveFor` 只检查 `inst.available`，若快照仅剩 `100ms` 有效期且后续未及时探测，推进时钟越过 5 秒边界后仍可派发；同时 `runInstanceLoop` 使用 `timer.Reset` 导致单轮探测耗时叠加到 1 秒周期中。`42e871c` 在 `HealthUpdate` 中传递 `StatusValidUntil` 与独立的 `GPUValidUntil`，由 `Scheduler` 在 `capMu` 派发临界区按最新时钟复核（保留 `gpu_stale` 语义）并复用池级唯一定时器在快照到期时及时唤醒排空等待队列，同时将探测循环改为 `time.NewTicker`。第二轮复审进一步发现：若 `dispatchFront` 与 `armTimer` 之间最后一个健康实例恰好过期，`nextAllUnavailableDeadline()` 返回零值会漏掉立即重检并使等待者误等至 `504`；后续补充修复为 `!hasAvailable` 时返回 `now`，触发池级 timer 立即重新调度并排空队列（无空转、保留 `direct` 池与无截止时间实例语义）。回归见 `TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch` 与 `TestSchedulerD2_02NextAllUnavailableDeadlineReturnsNowWhenAllExpired`。
 
 ### D2-03 · P1 · 重复连接管理导致生产未使用的 Pool 仅被测试覆盖
 
-**状态**　静态审查确认并清理（`7a89402`），待 GPT 第二轮复核。
+**状态**　已清理、补齐生产路径验证并通过 GPT 最终复核关闭（`7a89402`）。
 
 **根因与修复**　D2 初版新增的 `internal/workerclient/pool.go` 未被 [cmd/gateway/main.go](../cmd/gateway/main.go) 调用（`main.go` 自行维护 `clients` 映射与 `closeAllClients`），导致 `TestPoolReuseNoFallbackAndPartialInitCleanup` 仅验证了死代码路径。`7a89402` 删除 `pool.go` 与测试专用 `onCloseHook`，保留 `cmd/gateway/main.go` 作为唯一连接所有者，并将部分初始化失败回收、多实例复用关闭与 `staticWorkerResolver` 未知 ID 禁回退测试迁移至 [cmd/gateway/main_test.go](../cmd/gateway/main_test.go)（`TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback`）及 `TestClientSingleConnReusedAcrossRPCAndHealth`。
 
 ### D2-04 · 测试陷阱 · 三进程集成测试中 Gateway 早于 Worker 绑定端口发起首轮探测
 
-**状态**　在 `-race -count=3` 中实测复现并修复（`55bec57`）。
+**状态**　已在 `-race -count=3` 中实测复现、修复并通过 GPT 最终复核关闭（`55bec57`）。
 
 **触发与修复**　原三进程测试并发启动双 Worker 与 Gateway，`gateway-d2` 早于 `worker-a` 监听完成 `1.8ms` 即发起首轮探测导致 `worker-a` 首轮失败、`worker-b` 提前 1 秒就绪，并发双路请求全部落到 `worker-b`（`seenA=false seenB=true`）。`55bec57` 改为先确认双 Worker `Health SERVING` 再启动 Gateway，并在有界窗口内容错两独立探测协程的毫秒级错峰。
 
