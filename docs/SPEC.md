@@ -133,7 +133,7 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 
 ## 2. HTTP 与 gRPC 契约
 
-- POST /v1/chat/completions 接受 Bearer Key。静态配置将客户端 Key 映射到优先级，使用独立的上游凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。
+- POST /v1/chat/completions 接受 Bearer Key。上游使用独立凭据。只向预配置地址发送请求。缺失或无效凭据返回 401。
 - 支持 model、messages、tools、max_tokens、stream、stream_options.include_usage。model 必须存在，messages 非空，支持 system、user、assistant、tool，保留 tool_call_id、tool_calls、函数参数字符串和 assistant 的 null content。文本以 UTF-8 JSON 传输。v1 只支持单个候选、文本及函数工具。未支持的功能明确返回 400。限制请求体为 1 MiB，超限返回 413。
 - 非流式保留 choices[].message、finish_reason 和可用的 usage。上游使用实际模型名，对外使用配置别名。不得将缺失 usage 填成实测零值。
 - 流式按 SSE 事件边界处理 data 和 [DONE]，保留增量 tool_calls 与可选 usage 尾帧。首个合法事件之前检查上游状态并允许返回 JSON 错误。已提交响应后若上游出错，能写时发送 data 携带 error 对象并结束，禁止补发成功 [DONE]。意外 EOF 计入失败。禁止自动重试。逐事件 Flush，限制单事件大小及下游单次写等待时间。
@@ -194,9 +194,8 @@ Worker 先读取模型终止原因与可选 usage，再发送 final。Gateway �
     Running / Streaming → Failed / Cancelled / Expired
 
 - 队列长度 Q ≤ Qmax。每个实例运行数 Ri ≤ Ci。每池运行总数 ≤ min(池上限, 可派发实例容量之和)，该条件在每次新增派发时检查。摘除或降容后保留旧任务账目，禁止超额增派，不抢占执行中的请求。
-- 每池配置 `default_max_tokens` 和 `max_output_tokens`，启动时校验 0 < 默认值 ≤ 上限。默认值初设为 远程池 2048、普通本地聊天 1024、Mock 512。上限按目标模型设置。仅当客户端省略字段时使用默认值。显式值须为不超过池上限的正整数，否则返回 400，不静默截断。无论是否开启预算，Gateway 仅解析一次生效值，预留、RPC 和实际模型请求保持一致。
-- 开启预算后，运行任务预留之和 ≤ B。估算值 W = ceil(规范化 messages 与 tools 的 UTF-8 字节数 / 3) + max_tokens，其中 max_tokens 为最终生效值。正整数校验，W > B 直接拒绝。该公式仅作可复现的工作量估算，不承诺精确 Token 计数、显存预测或模型上下文校验。
-- A 组为 FIFO，仅限制并发。B 组在 A 上增加预算。C 组在 B 上启用普通和高优先级两队列。每队内部 FIFO，普通队首等待达到 2 秒后先于高优先级，选定队首若预算不足即等待。无插队填空，取消或过期任务即时清理。持续到达高优先级时测试已提升任务能获得下一次足够的空闲容量。
+- 每池配置 `default_max_tokens` 和 `max_output_tokens`，启动时校验 0 < 默认值 ≤ 上限。默认值初设为 远程池 2048、普通本地聊天 1024、Mock 512。上限按目标模型设置。仅当客户端省略字段时使用默认值。显式值须为不超过池上限的正整数，否则返回 400，不静默截断。Gateway 仅解析一次生效值，RPC 和实际模型请求保持一致。
+- 每池使用单层有界 FIFO。按池和实例的并发余量派发，排队时不占执行名额。
 - 请求预算从入口计时，取调用上下文和网关配置中较早的截止时间。远程池初值总超时 14 秒、最长排队 2 秒，其他池单独配置。HTTP 客户端超时不自动传递到服务端，须监听连接取消。
 - 取消和派发竞争时再次检查 ctx。排队取消不触发上游。执行取消关闭上游响应体，执行协程退出后统一归还容量。终态、指标结算、释放各一次。远端实际停止计算须另行观测。
 - SIGTERM 先置未就绪，拒绝新请求，未派发任务返回 503，在途任务限时排空，超时取消并等待退出。进程排空预算小于 Pod 终止宽限期。
@@ -209,7 +208,7 @@ Worker 先读取模型终止原因与可选 usage，再发送 final。Gateway �
 
 每个实例复用一个 grpc.ClientConn，关联稳定实例 ID，集群使用 Pod UID。连接建立后检查标准 gRPC Health 及 GetStatus，每秒刷新，连续两次正常后接流，超过 5 秒无有效状态则停派。
 
-**单网关调度规则**：每个 Worker 的占用只看 Gateway 的 `local_reserved`。按此值做最少在途排序，并在同一调度循环或临界区内检查实例上限、池上限与工作量预算并预留。多个池若共享同一实例，实例账目必须共享。释放后立即重新评估等待任务，无需等待下一次轮询。
+**单网关调度规则**：每个 Worker 的占用只看 Gateway 的 `local_reserved`。按此值做最少在途排序，并在同一调度循环或临界区内检查实例上限和池上限并预留。多个池若共享同一实例，实例账目必须共享。释放后立即重新评估等待任务，无需等待下一次轮询。
 
 - GetStatus 的 `max_concurrency` 提供实例上限。`active_requests` 仅用于监控与对账，禁止参与排序、扣减名额、覆盖本地计数或阻止派发。持续偏差结合采样时间、取消与执行退出记录排查，单个差值不能证明泄漏。
 - `accepting_requests` 只表示执行器就绪且未排空、未触发资源保护。瞬时满载时仍为 true，Health 和 readiness 保持正常。Worker 在执行前独立检查真实并发，竞争失败返回 CAPACITY_FULL，不隔离实例。
@@ -217,7 +216,7 @@ Worker 先读取模型终止原因与可选 usage，再发送 final。Gateway �
 
 满载仍然健康，不能因瞬时繁忙从服务发现中摘除。默认禁用主动空闲 ping，若调优则客户端间隔不得小于服务端允许的最小值，双方明确空闲许可。
  
-Ollama Worker 显式绑定 GPU UUID，使用 Go NVML Reader 和可注入的假 Reader。显存占比 ≥90% 暂停新派发，≤85% 恢复，中间保持原状态。每秒采样，启用保护后无首个有效样本或样本超过 5 秒视为不可用。Gateway 按状态快照做预筛，Worker 执行前按最新本地样本复核。远程和 Mock 池不读取宿主 GPU。保护只是准入策略，不能保证避免 OOM。
+启用保护的 Ollama Worker 显式绑定 GPU UUID。优先使用 NVML，支持 nvidia-smi 回退和对照测试。未开启时无需 GPU。采样失败不刷新有效时间。显存占比 ≥90% 暂停新派发，≤85% 恢复，中间保持原状态。每秒采样，启用保护后无首个有效样本或样本超过 5 秒视为不可用。Gateway 按状态快照做预筛，Worker 执行前按最新本地样本复核。远程和 Mock 池不读取宿主 GPU。暂停只阻止新推理，不中断已接收请求。保护不保证避免 OOM。
 
 ## 5. 可观测性
 
@@ -225,19 +224,25 @@ Prometheus 按配置中的池、操作、有限状态和原因分类。禁用请
 
 | 指标 | 口径 |
 |---|---|
-| queue_depth / inflight / reserved_work | 排队数、运行数、预留工作量 |
+| requests_total / rejected_total | 入口请求总数、按原因统计的拒绝数 |
+| queue_depth / inflight | 排队数、运行数 |
+| mock_worker_active_requests | 每个 Mock Worker 正在执行的请求数，空闲时为零 |
 | queue_wait_seconds | 入队至派发或出队，按结果区分 |
 | ttft_seconds | 入口至第一个非空文本增量，不含角色帧。纯工具流另记首工具增量 |
 | stream_outcomes_total | completed、cancelled、expired、failed，与 HTTP 状态分开 |
-| output_tokens_total | 仅累计上游提供的实际 usage |
-| tpot_seconds | 仅对有实际输出数 N>1 的成功纯文本流，用末内容与首内容时间差除以 N−1，注明为分块观测估计 |
 | gpu_memory_ratio / gpu_sample_age_seconds | 本地显存占比及样本年龄 |
  
 Gateway 与 Worker 使用 otelgrpc 和一致的 TraceContext 传播配置。分别统计 RPC 建流、首个有效内容和整个 Recv 生命周期，成功必须读到合法终帧和正常 EOF。Worker 暴露活跃执行数、过载拒绝、显存保护和执行耗时。验收时同一条 Trace 能串联入口、排队、gRPC Client、Server 与执行器。
 
+### 本地 pprof 诊断（D3.1，待实现）
+
+Gateway 与 Worker 独立开关，默认关闭。显式启用时只允许独立的回环地址监听器和专用 ServeMux，分别指定端口。业务 API、管理端口、Ingress 和 Service 不暴露 /debug/pprof/。进程停机时关闭诊断服务。验收需同时检查关闭状态、启用后的端口隔离和退出后端口释放。
+
+使用本地 Mock 与合成输入，记录进程、提交、负载和采样窗口。CPU 用于定位热点，heap 对比存活内存，goroutine 对比阻塞位置。原始 profile 留在本地，仓库只保留脱敏摘要。一次峰值不能证明泄漏，需比较重复负载和排空后状态。
+
 ## 6. Kubernetes 必验收
 
-kind + kube-prometheus-stack + ServiceMonitor + prometheus-adapter + autoscaling/v2。固定一个 Gateway，不配置 Gateway HPA。仅对 mock-llm-worker Deployment 扩缩。每 Pod 独立处理 4 个并发请求，网关池上限 16。HPA 实验关闭工作量预算，避免另一个限额掩盖容量变化。
+kind + kube-prometheus-stack + ServiceMonitor + prometheus-adapter + autoscaling/v2。固定一个 Gateway，不配置 Gateway HPA。仅对 mock-llm-worker Deployment 扩缩。每 Pod 独立处理 4 个并发请求，网关池上限 16。
 
 1. Prometheus 每 5 秒抓取一次。Adapter 按 namespace、pod 返回即时 Gauge，不用 rate 或 3 分钟聚合窗口。Worker 暴露 mock_worker_active_requests Gauge，空闲时仍输出 0。每个 Worker Pod 由 ServiceMonitor 单独抓取，Adapter 映射 namespace 和 pod，按 Pod 返回唯一值。用 custom.metrics.k8s.io 查询确认值与 Worker 日志一致。
 2. HPA 使用 Pods 类型指标 mock_worker_active_requests，AverageValue 为 3，最少 1、最多 4。指标来自被扩容的 Worker。Gateway 队列深度仅作对照。缩容稳定窗口设为 120 秒。

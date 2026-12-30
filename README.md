@@ -20,9 +20,9 @@
 
 ### 尚未实现（后续阶段）
 
-- `C2`–`C4`：深度停机压力专项、工作量预算与高低优先级老化策略、并发负载回归。
-- `D1`–`D3`：GPU 显存保护（NVML）、多 Worker 动态状态刷新与最少在途路由、Prometheus / OpenTelemetry / Jaeger 可观测性。
-- `E1`–`F3`：对照实验与 Kubernetes 扩缩容（kind + Prometheus Adapter + Worker HPA）验收。
+- Sprint 1 从 D1 显存保护开始，随后接入多 Worker 路由，合并验收取消、停机与并发回归。
+- Sprint 2 补齐 Compose、Prometheus、Grafana、Jaeger 和按需开启的本地 pprof。
+- Sprint 3 验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
 
 ## 目标架构
 
@@ -268,6 +268,6 @@ mise exec -- go test -count=10 ./tests/integration/...
 - [C1 调度器与队列验收记录](docs/verification/C1.md)：记录 Gateway 单层有界 FIFO 队列、原子 `local_reserved` 预留、跨池共享实例唤醒与三层背压恢复验收矩阵。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
-- [开发路线](docs/ROADMAP.md)：Phase 1–6 任务顺序与实时验收进度。
+- [开发路线](docs/ROADMAP.md)：春招版三个 Sprint 与历史验收记录。
 - [协作约定](AGENTS.md)：本地 Git 自动化提交、Go 中文注释规范、审查分级与完成标准。
 - [Gemini 入口](GEMINI.md)：主开发流程与交审格式。
