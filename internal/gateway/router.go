@@ -16,7 +16,10 @@ import (
 	"github.com/gin-gonic/gin"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
+	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -28,6 +31,10 @@ const (
 	ctxKeyEntryTime     = "infergate.entry_time"
 	ctxKeyEntryDeadline = "infergate.entry_deadline"
 	ctxKeyIdentity      = "infergate.client_identity"
+	ctxKeyMetricsPool   = "infergate.metrics_pool"
+	ctxKeyMetricsOp     = "infergate.metrics_op"
+	ctxKeyMetricsRoute  = "infergate.metrics_route"
+	ctxKeyMetricsObj    = "infergate.metrics_obj"
 )
 
 // ClientIdentity 描述静态 Bearer 鉴权后绑定的调用方身份与默认优先级。
@@ -84,8 +91,10 @@ type RouterConfig struct {
 	RemoteRequestTimeout time.Duration
 	RemoteClient         RemotePoolClient
 	// Now 可选时钟注入（默认 time.Now），供单元测试以可控时钟确定性验证截止时间边界。
-	Now    func() time.Time
-	Logger *slog.Logger
+	Now func() time.Time
+	// Metrics 可选 Gateway 独立 Prometheus 指标收集器（nil 时静默跳过，不阻塞任何路径）。
+	Metrics *observability.GatewayMetrics
+	Logger  *slog.Logger
 }
 
 var fallbackReqSeq atomic.Uint64
@@ -197,6 +206,9 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 	}
 
 	engine.Use(requestIDAndEntryDeadlineMiddleware(maxBodyTimeout, cfg.Now))
+	// 指标中间件必须位于 SafeRecovery 外层：panic 时由 Recovery 先写出 500 或保持已提交状态，
+	// 返回后指标 defer 才能读到真实最终状态，避免未提交 panic 被误记为默认 200。
+	engine.Use(inferenceMetricsMiddleware(cfg.Metrics))
 	engine.Use(safeRecoveryMiddleware(cfg.Logger))
 
 	engine.NoRoute(func(c *gin.Context) {
@@ -299,7 +311,9 @@ func staticBearerAuthMiddleware(expectedKey string, logger *slog.Logger) gin.Han
 				"path", c.FullPath(),
 			)
 			closeHTTP1ConnIfUnreadBody(c)
-			writeAPIError(c, *newUnauthorizedError("invalid or missing bearer api key"))
+			apiErr := *newUnauthorizedError("invalid or missing bearer api key")
+			writeAPIError(c, apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			c.Abort()
 			return
 		}
@@ -325,7 +339,9 @@ func entryHandlerLimitMiddleware(limiter *HandlerLimiter, logger *slog.Logger) g
 				"path", c.FullPath(),
 			)
 			closeHTTP1ConnIfUnreadBody(c)
-			writeAPIError(c, *newMaxHandlersError())
+			apiErr := *newMaxHandlersError()
+			writeAPIError(c, apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			c.Abort()
 			return
 		}
@@ -370,7 +386,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		// 防止 net/http 在 finishRequest 时尝试排空未读请求体（最多 256 KiB）导致被慢客户端阻塞。
 		if c.Request.ContentLength > MaxRequestBodyBytes {
 			closeHTTP1Conn(c)
-			writeAPIError(c, *newRequestTooLargeError())
+			apiErr := *newRequestTooLargeError()
+			writeAPIError(c, apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxRequestBodyBytes)
@@ -409,6 +427,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				// 防止 net/http 在 finishRequest 阶段尝试排空未读字节导致再次阻塞或破坏 Keep-Alive 帧边界。
 				closeHTTP1Conn(c)
 				writeAPIError(c, *apiErr)
+				if apiErr.Status == http.StatusRequestEntityTooLarge {
+					observeGatewayRejection(c, apiErr.Code)
+				}
 				return
 			}
 			if errors.Is(reqCtx.Err(), context.Canceled) {
@@ -420,10 +441,17 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				return
 			}
 			writeAPIError(c, *apiErr)
+			observeGatewayRejection(c, apiErr.Code)
 			return
 		}
 
 		// 阶段 3：按已选定目标池的端到端超时预算计算最终 effectiveDeadline（扣除请求体读取耗时）。
+		c.Set(ctxKeyMetricsPool, parsed.Pool.ModelAlias)
+		if parsed.Stream {
+			c.Set(ctxKeyMetricsOp, "stream")
+		} else {
+			c.Set(ctxKeyMetricsOp, "unary")
+		}
 		poolTimeout := parsed.Pool.RequestTimeout
 		if poolTimeout <= 0 {
 			poolTimeout = cfg.RequestTimeout
@@ -439,7 +467,18 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 
 		// 从 HTTP Request Context 派生上游调用 Context，绝不使用 context.Background 切断取消传播：
 		// 当 HTTP 客户端断开连接时，reqCtx 取消会立即传递到 rpcCtx，触发 Worker gRPC 或远程 HTTP 取消。
-		rpcCtx, cancel := context.WithDeadline(reqCtx, effectiveDeadline)
+		opName := "unary"
+		if parsed.Stream {
+			opName = "stream"
+		}
+		traceCtx, rootSpan := observability.Tracer().Start(reqCtx, "gateway.chat_completions")
+		rootSpan.SetAttributes(
+			attribute.String("pool", parsed.Pool.ModelAlias),
+			attribute.String("operation", opName),
+		)
+		defer rootSpan.End()
+
+		rpcCtx, cancel := context.WithDeadline(traceCtx, effectiveDeadline)
 		defer cancel()
 
 		if err := rpcCtx.Err(); err != nil {
@@ -459,7 +498,21 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		// 仅在取得 Lease 后才允许执行后端 RPC 或远程 HTTP；排队期间绝不提交 HTTP 200，
 		// 且端到端总截止时间 effectiveDeadline 始终从入口锚定，不在出队派发时重置。
 		// 排队等待路径不执行同步入队日志回调，避免慢日志阻塞 Lease 接收或取消归还。
-		lease, schedErr := cfg.Scheduler.Submit(rpcCtx, parsed.Pool.ModelAlias, effectiveDeadline)
+		waitCtx, waitSpan := observability.Tracer().Start(rpcCtx, "gateway.scheduler.wait")
+		lease, waitStats, schedErr := cfg.Scheduler.SubmitWithStats(waitCtx, parsed.Pool.ModelAlias, effectiveDeadline)
+		waitSpan.SetAttributes(
+			attribute.String("pool", parsed.Pool.ModelAlias),
+			attribute.Bool("queued", waitStats.Queued),
+		)
+		if schedErr != nil {
+			waitSpan.SetStatus(otelcodes.Error, queueWaitOutcome(schedErr))
+		} else if lease != nil && lease.InstanceID() != "" {
+			waitSpan.SetAttributes(attribute.String("instance_id", lease.InstanceID()))
+		}
+		waitSpan.End()
+		if waitStats.Queued {
+			cfg.Metrics.ObserveQueueWait(parsed.Pool.ModelAlias, queueWaitOutcome(schedErr), waitStats.WaitDuration)
+		}
 		if schedErr != nil {
 			mappedErr, clientCanceled := MapSchedulerError(parsed.Pool.Kind, reqCtx, rpcCtx, schedErr)
 			if clientCanceled {
@@ -477,6 +530,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				"error_code", mappedErr.Code,
 			)
 			writeAPIError(c, mappedErr)
+			if isSchedulerRejection(schedErr) {
+				observeGatewayRejection(c, mappedErr.Code)
+			}
 			return
 		}
 		// 唯一预留释放路径：覆盖整个本地 Unary/SSE 或远程 Unary/SSE 执行生命周期，
@@ -490,7 +546,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				openRemote := func(ctx context.Context) (GenerateChunkStream, error) {
 					return cfg.RemoteClient.GenerateStream(ctx, parsed.Generate, parsed.IncludeUsage)
 				}
-				serveStreamCompletion(c, cfg, openRemote, MapUpstreamError, nil, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+				serveStreamCompletion(c, cfg, openRemote, MapUpstreamError, nil, false, reqID, entryTime, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
 				return
 			}
 
@@ -557,7 +613,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 					return streamClient.GenerateStream(ctx, parsed.Generate)
 				}
 			}
-			serveStreamCompletion(c, cfg, openLocal, MapGRPCError, reportIfFault, reqID, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
+			serveStreamCompletion(c, cfg, openLocal, MapGRPCError, reportIfFault, true, reqID, entryTime, reqCtx, rpcCtx, cancel, effectiveDeadline, parsed)
 			return
 		}
 
@@ -581,6 +637,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				"grpc_code", status.Code(err).String(),
 			)
 			writeAPIError(c, mappedErr)
+			if reason, ok := workerRejectionReason(mappedErr, err); ok {
+				observeGatewayRejection(c, reason)
+			}
 			return
 		}
 
@@ -613,6 +672,103 @@ func extractBearerToken(header string) (string, bool) {
 
 func writeAPIError(c *gin.Context, apiErr APIError) {
 	c.JSON(apiErr.Status, apiErr.Response())
+}
+
+// observeGatewayRejection 记录一次已确认的入口校验/鉴权/限流、调度准入或 Worker 准入拒绝。
+// 仅由明确的拒绝判定分支调用：客户端取消、排队/请求超时、上游执行失败与内部错误不得计入，
+// 避免把所有 JSON 错误无条件当作拒绝。每个请求至多调用一次。
+func observeGatewayRejection(c *gin.Context, reason string) {
+	if !c.GetBool(ctxKeyMetricsRoute) {
+		return
+	}
+	v, ok := c.Get(ctxKeyMetricsObj)
+	if !ok {
+		return
+	}
+	gm, ok := v.(*observability.GatewayMetrics)
+	if !ok || gm == nil {
+		return
+	}
+	pool, _ := c.Get(ctxKeyMetricsPool)
+	poolStr, _ := pool.(string)
+	gm.ObserveRejection(poolStr, reason)
+}
+
+// isSchedulerRejection 判断调度器错误是否属于准入拒绝。
+// 队列满、容量满、无可用实例与停机停止准入属于拒绝；排队/请求超时是超时过期，
+// 未知调度错误属于内部错误，均不记入 rejected_total。
+func isSchedulerRejection(err error) bool {
+	switch {
+	case errors.Is(err, scheduler.ErrQueueFull),
+		errors.Is(err, scheduler.ErrCapacityFull),
+		errors.Is(err, scheduler.ErrNoAvailableBackend),
+		errors.Is(err, scheduler.ErrClosed):
+		return true
+	default:
+		return false
+	}
+}
+
+// inferenceMetricsMiddleware 作为全局中间件仅对推理业务路由 /v1/chat/completions 结算指标，
+// /healthz、404/405 与 /metrics 不纳入。它绝不包装 ResponseWriter
+// （完整保留底层 FlushError、Unwrap 与 SetWriteDeadline），且在 Recovery 外层退出时唯一结算一次 requests_total。
+func inferenceMetricsMiddleware(m *observability.GatewayMetrics) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.FullPath() != "/v1/chat/completions" {
+			c.Next()
+			return
+		}
+		c.Set(ctxKeyMetricsRoute, true)
+		c.Set(ctxKeyMetricsPool, "unknown")
+		c.Set(ctxKeyMetricsOp, "unknown")
+		if m != nil {
+			c.Set(ctxKeyMetricsObj, m)
+		}
+		defer func() {
+			if m == nil {
+				return
+			}
+			pool, _ := c.Get(ctxKeyMetricsPool)
+			poolStr, _ := pool.(string)
+			op, _ := c.Get(ctxKeyMetricsOp)
+			opStr, _ := op.(string)
+			statusClass := "unknown"
+			if !c.Writer.Written() && errors.Is(c.Request.Context().Err(), context.Canceled) {
+				statusClass = "cancelled"
+			} else {
+				code := c.Writer.Status()
+				switch {
+				case code >= 200 && code < 300:
+					statusClass = "2xx"
+				case code >= 400 && code < 500:
+					statusClass = "4xx"
+				case code >= 500:
+					statusClass = "5xx"
+				}
+			}
+			m.ObserveRequest(poolStr, opStr, statusClass)
+		}()
+		c.Next()
+	}
+}
+
+func queueWaitOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "dispatched"
+	case errors.Is(err, scheduler.ErrQueueTimeout):
+		return "queue_timeout"
+	case errors.Is(err, scheduler.ErrRequestTimeout):
+		return "request_timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, scheduler.ErrClosed):
+		return "shutting_down"
+	case errors.Is(err, scheduler.ErrNoAvailableBackend):
+		return "unavailable"
+	default:
+		return "error"
+	}
 }
 
 // closeHTTP1Conn 在 HTTP/1.x 连接上设置 Connection: close 并立即过期底层读截止时间，

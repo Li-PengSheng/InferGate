@@ -1,0 +1,132 @@
+{
+  "uid": "infergate-overview",
+  "title": "InferGate Observability Overview",
+  "tags": ["infergate", "gateway", "worker"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "QPS & HTTP Status Class",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (pool, status_class) (rate(requests_total[1m]))",
+          "legendFormat": "{{pool}} {{status_class}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Rejection Rate by Reason",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (pool, reason) (rate(rejected_total[1m]))",
+          "legendFormat": "{{pool}} {{reason}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Gateway Queue Depth & Inflight",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "queue_depth", "legendFormat": "queue_depth {{pool}}" },
+        { "expr": "inflight", "legendFormat": "inflight {{pool}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Worker Active Requests (Instant Gauge)",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "mock_worker_active_requests", "legendFormat": "mock_worker_active_requests {{instance}}" },
+        { "expr": "worker_active_requests", "legendFormat": "worker_active_requests {{instance}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Queue Wait Latency (P50 / P95 / P99)",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, pool) (rate(queue_wait_seconds_bucket[1m])))", "legendFormat": "p50 {{pool}}" },
+        { "expr": "histogram_quantile(0.95, sum by (le, pool) (rate(queue_wait_seconds_bucket[1m])))", "legendFormat": "p95 {{pool}}" },
+        { "expr": "histogram_quantile(0.99, sum by (le, pool) (rate(queue_wait_seconds_bucket[1m])))", "legendFormat": "p99 {{pool}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "TTFT Latency (P50 / P95 / P99)",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, pool, kind) (rate(ttft_seconds_bucket[1m])))", "legendFormat": "p50 {{pool}} {{kind}}" },
+        { "expr": "histogram_quantile(0.95, sum by (le, pool, kind) (rate(ttft_seconds_bucket[1m])))", "legendFormat": "p95 {{pool}} {{kind}}" },
+        { "expr": "histogram_quantile(0.99, sum by (le, pool, kind) (rate(ttft_seconds_bucket[1m])))", "legendFormat": "p99 {{pool}} {{kind}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Worker Execution Latency (P50 / P95)",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, operation) (rate(worker_execution_seconds_bucket[1m])))", "legendFormat": "p50 {{operation}}" },
+        { "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(worker_execution_seconds_bucket[1m])))", "legendFormat": "p95 {{operation}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Stream Outcomes (completed / cancelled / expired / failed)",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        { "expr": "sum by (pool, outcome) (increase(stream_outcomes_total[5m]))", "legendFormat": "{{pool}} {{outcome}}" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "GPU Memory Ratio, Sample Age & Guard State (No Data in Mock Mode)",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "targets": [
+        { "expr": "gpu_memory_ratio", "legendFormat": "gpu_memory_ratio {{instance}}" },
+        { "expr": "gpu_sample_age_seconds", "legendFormat": "gpu_sample_age_seconds {{instance}}" },
+        { "expr": "gpu_guard_state", "legendFormat": "state={{state}} {{instance}}" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "Prometheus Scrape Targets Health",
+      "datasource": { "type": "prometheus", "uid": "infergate-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "targets": [
+        { "expr": "up{job=~\"infergate-gateway|infergate-worker\"}", "legendFormat": "{{job}} ({{instance}})" }
+      ]
+    }
+  ]
+}

@@ -100,6 +100,8 @@ type WorkerConfig struct {
 	GPUUUID string
 	// GPUReader 为显存采样后端策略（"auto"、"nvml" 或 "nvidia-smi"，默认 "auto"）。
 	GPUReader string
+	// OTel 保存 Worker 进程级 OpenTelemetry Trace 配置（默认关闭，未启用时不依赖 Jaeger）。
+	OTel OTelConfig
 }
 
 // LoadWorker 从环境变量加载并校验 Worker 配置。
@@ -189,6 +191,11 @@ func LoadWorker() (WorkerConfig, error) {
 		return WorkerConfig{}, err
 	}
 
+	otelCfg, err := loadOTelConfig("infergate-worker")
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+
 	return WorkerConfig{
 		AdminAddr:       adminAddr,
 		GRPCAddr:        grpcAddr,
@@ -202,6 +209,7 @@ func LoadWorker() (WorkerConfig, error) {
 		GPUGuardEnabled: gpuGuardEnabled,
 		GPUUUID:         gpuUUID,
 		GPUReader:       gpuReader,
+		OTel:            otelCfg,
 	}, nil
 }
 

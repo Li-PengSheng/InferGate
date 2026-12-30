@@ -221,19 +221,42 @@ func (inst *instanceAccount) earliestExpiryLocked() time.Time {
 	}
 }
 
+// WaitStats 记录单次 SubmitWithStats 的真实排队元信息，供 Gateway 精准统计 queue_wait_seconds。
+// 仅当请求真实进入 FIFO 等待队列时 Queued == true；直接派发未入队时 Queued == false 且绝不计入排队耗时。
+type WaitStats struct {
+	Queued       bool
+	WaitDuration time.Duration
+}
+
 type acquireResult struct {
 	lease *Lease
+	stats WaitStats
 	err   error
 }
 
 type waiter struct {
 	ctx          context.Context
 	reqDeadline  time.Time
+	enqueuedAt   time.Time
 	waitDeadline time.Time
 	cappedByReq  bool
 	// resultCh 容量为 1，由所属 pool.runLoop 写入恰好一次，绝不阻塞调度循环；
 	// Submit 在正常返回或 ctx.Done() 取消分支均必须读出该唯一结果，防止已授予 Lease 泄漏。
 	resultCh chan acquireResult
+}
+
+func (w *waiter) waitStats(now time.Time) WaitStats {
+	if w.enqueuedAt.IsZero() {
+		return WaitStats{}
+	}
+	d := now.Sub(w.enqueuedAt)
+	if d < 0 {
+		d = 0
+	}
+	return WaitStats{
+		Queued:       true,
+		WaitDuration: d,
+	}
 }
 
 // preDispatchErr 检查提交前或已出队派发后（脱离排队阶段）的上下文取消与请求总截止时间。
@@ -425,26 +448,25 @@ func New(cfg Config) (*Scheduler, error) {
 }
 
 // Submit 向指定模型池提交一次推理执行申请，阻塞等待直至原子取得 Lease、被拒绝、排队超时、总超时、取消或调度器关闭。
-//
-// 生命周期与取消竞态保证：
-//   - 不为等待请求额外派生 goroutine，直接复用当前调用方 goroutine 等待调度结果；
-//   - reqDeadline 为从 HTTP 入口计算的端到端总截止时间，绝不在排队结束后重置；
-//   - waiter 一旦被 runLoop 接收，runLoop 承诺在派发、淘汰或停机排空时必定写入恰好一次 resultCh；
-//   - 等待路径不执行任何同步日志或外部回调，确保 ctx.Done() 与 resultCh 始终即时响应；
-//   - ctx.Done() 分支唤醒 runLoop 后必须等待 res := <-w.resultCh，若 runLoop 恰好已授予 Lease
-//     则在此立即调用 lease.Release() 归还容量，严禁非阻塞丢弃导致预留泄漏。
 func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline time.Time) (*Lease, error) {
+	lease, _, err := s.SubmitWithStats(ctx, poolName, reqDeadline)
+	return lease, err
+}
+
+// SubmitWithStats 在 Submit 基础上返回精确的真实排队元信息（WaitStats），
+// 无需引入入队同步回调或逐请求通知协程，在取消竞争与停机场景下亦保证每个真实排队请求恰好结算一次。
+func (s *Scheduler) SubmitWithStats(ctx context.Context, poolName string, reqDeadline time.Time) (*Lease, WaitStats, error) {
 	if s == nil {
-		return nil, ErrClosed
+		return nil, WaitStats{}, ErrClosed
 	}
 	p, ok := s.pools[poolName]
 	if !ok {
-		return nil, ErrPoolNotFound
+		return nil, WaitStats{}, ErrPoolNotFound
 	}
 
 	select {
 	case <-p.stopCh:
-		return nil, ErrClosed
+		return nil, WaitStats{}, ErrClosed
 	default:
 	}
 
@@ -454,16 +476,16 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 		resultCh:    make(chan acquireResult, 1),
 	}
 	if err := w.preDispatchErr(s.now()); err != nil {
-		return nil, err
+		return nil, WaitStats{}, err
 	}
 
 	// 阶段 1：同步移交给池调度循环（submitCh 无缓冲，杜绝隐式扩大等待队列）。
 	select {
 	case p.submitCh <- w:
 	case <-p.stopCh:
-		return nil, ErrClosed
+		return nil, WaitStats{}, ErrClosed
 	case <-ctx.Done():
-		return nil, w.preDispatchErr(s.now())
+		return nil, WaitStats{}, w.preDispatchErr(s.now())
 	}
 
 	// 阶段 2：等待调度循环写入唯一结果，或响应请求取消。
@@ -473,11 +495,11 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 			// 派发与取消/总超时边界复核：若调用方恰好已取消或总预算耗尽，立即归还名额，绝不进入后端。
 			if err := w.preDispatchErr(s.now()); err != nil {
 				res.lease.Release()
-				return nil, err
+				return nil, res.stats, err
 			}
-			return res.lease, nil
+			return res.lease, res.stats, nil
 		}
-		return nil, res.err
+		return nil, res.stats, res.err
 
 	case <-ctx.Done():
 		// 唤醒 runLoop 及时通过 ctx.Err() 将 w 移出队列，并回收唯一 resultCh 以防已授予的 Lease 泄漏。
@@ -485,15 +507,15 @@ func (s *Scheduler) Submit(ctx context.Context, poolName string, reqDeadline tim
 		res := <-w.resultCh
 		if res.lease != nil {
 			res.lease.Release()
-			return nil, w.preDispatchErr(s.now())
+			return nil, res.stats, w.preDispatchErr(s.now())
 		}
 		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, context.Canceled
+			return nil, res.stats, context.Canceled
 		}
 		if res.err != nil {
-			return nil, res.err
+			return nil, res.stats, res.err
 		}
-		return nil, w.preDispatchErr(s.now())
+		return nil, res.stats, w.preDispatchErr(s.now())
 	}
 }
 
@@ -519,6 +541,27 @@ func (s *Scheduler) Close() error {
 		s.wg.Wait()
 	})
 	return nil
+}
+
+// PoolNames 返回已注册的全部模型池名称（s.pools 初始化后只读，用于 Prometheus Collector 枚举）。
+func (s *Scheduler) PoolNames() []string {
+	if s == nil {
+		return nil
+	}
+	names := make([]string, 0, len(s.pools))
+	for name := range s.pools {
+		names = append(names, name)
+	}
+	return names
+}
+
+// PoolMetricsSnapshot 返回指定模型池的即时运行数与排队深度（直接满足 observability.PoolStateReader）。
+func (s *Scheduler) PoolMetricsSnapshot(poolName string) (running int, queued int, ok bool) {
+	snap, found := s.PoolSnapshot(poolName)
+	if !found {
+		return 0, 0, false
+	}
+	return snap.Running, snap.Queued, true
 }
 
 // PoolSnapshot 返回指定模型池的一致性容量快照。
@@ -925,6 +968,7 @@ func (p *poolState) handleSubmit(cmd *waiter) {
 		cmd.resultCh <- acquireResult{err: err}
 		return
 	}
+	cmd.enqueuedAt = enqNow
 	queueDeadline := enqNow.Add(p.maxQueueWait)
 	cmd.waitDeadline = queueDeadline
 	cmd.cappedByReq = false
@@ -944,8 +988,9 @@ func (p *poolState) evictInactive() (earliest time.Time, hasWaiters bool) {
 	}
 	kept := p.waiters[:0]
 	for _, w := range p.waiters {
-		if err := w.waitErr(p.sched.now()); err != nil {
-			w.resultCh <- acquireResult{err: err}
+		now := p.sched.now()
+		if err := w.waitErr(now); err != nil {
+			w.resultCh <- acquireResult{stats: w.waitStats(now), err: err}
 			continue
 		}
 		kept = append(kept, w)
@@ -974,7 +1019,7 @@ func (p *poolState) dispatchFront() {
 		lease, err := p.tryReserveFor(head, true)
 		if err != nil {
 			p.popHead()
-			head.resultCh <- acquireResult{err: err}
+			head.resultCh <- acquireResult{stats: head.waitStats(p.sched.now()), err: err}
 			continue
 		}
 		if lease == nil {
@@ -982,7 +1027,7 @@ func (p *poolState) dispatchFront() {
 			return
 		}
 		p.popHead()
-		head.resultCh <- acquireResult{lease: lease}
+		head.resultCh <- acquireResult{lease: lease, stats: head.waitStats(p.sched.now())}
 	}
 }
 
@@ -1004,8 +1049,9 @@ func (p *poolState) popHead() {
 }
 
 func (p *poolState) drainOnClose() {
+	now := p.sched.now()
 	for i, w := range p.waiters {
-		w.resultCh <- acquireResult{err: ErrClosed}
+		w.resultCh <- acquireResult{stats: w.waitStats(now), err: ErrClosed}
 		p.waiters[i] = nil
 	}
 	p.waiters = nil

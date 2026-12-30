@@ -29,6 +29,7 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
 	"github.com/Li-PengSheng/InferGate/internal/grpcserver"
 	"github.com/Li-PengSheng/InferGate/internal/httpserver"
+	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -88,6 +89,24 @@ func runWithConfig(
 	if forceReclaimTimeout <= 0 {
 		forceReclaimTimeout = defaultForceReclaimTimeout
 	}
+
+	// 阶段 1b：初始化可选 OpenTelemetry Trace（默认关闭，不依赖 Jaeger；停机时在业务排空后以独立有界超时关闭）。
+	shutdownTracing, err := observability.InitTracing(ctx, observability.TracingConfig{
+		Enabled:      cfg.OTel.Enabled,
+		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
+		ServiceName:  cfg.OTel.ServiceName,
+		SampleRatio:  cfg.OTel.SampleRatio,
+	})
+	if err != nil {
+		return fmt.Errorf("init worker tracing: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), observability.DefaultTracingShutdownTimeout)
+		defer cancel()
+		if shutErr := shutdownTracing(shutCtx); shutErr != nil {
+			logger.Warn("shutdown worker tracing failed", "err", shutErr)
+		}
+	}()
 
 	var (
 		admOpts    []worker.AdmissionOption
@@ -203,17 +222,25 @@ func runWithConfig(
 		gpuSampler.Start(samplerCtx)
 	}
 
+	workerMetrics, err := buildWorkerMetrics(cfg, adm)
+	if err != nil {
+		return fmt.Errorf("init worker metrics: %w", err)
+	}
+	adminMux := httpserver.NewHealthMux(serviceName)
+	adminMux.Handle("GET /metrics", workerMetrics.Handler())
+
 	// 阶段 4：同时运行管理 HTTP 与 gRPC 服务，并协调异常退出与优雅停机。
 	serveErr := serveDualWithConfig(
 		ctx,
 		adminLn,
 		grpcLn,
-		httpserver.NewHealthMux(serviceName),
+		adminMux,
 		cfg,
 		adm,
 		exec,
 		logger,
 		forceReclaimTimeout,
+		grpcserver.WithMetrics(workerMetrics),
 	)
 
 	// 阶段 5：双服务退出后取消采样协程并在有界预算内等待其退出及完成 Reader 关闭；
@@ -278,6 +305,7 @@ func serveDualWithConfig(
 	exec worker.UnaryExecutor,
 	logger *slog.Logger,
 	forceReclaimTimeout time.Duration,
+	serverOpts ...grpcserver.Option,
 ) error {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -300,17 +328,18 @@ func serveDualWithConfig(
 	forceStopCtx, cancelForceStop := context.WithCancel(context.Background())
 	defer cancelForceStop()
 
+	opts := append([]grpcserver.Option{grpcserver.WithForceStopContext(forceStopCtx)}, serverOpts...)
 	infSrv, err := grpcserver.NewInferenceServer(
 		cfg.WorkerID,
 		adm,
 		exec,
-		grpcserver.WithForceStopContext(forceStopCtx),
+		opts...,
 	)
 	if err != nil {
 		return fmt.Errorf("init inference grpc server: %w", err)
 	}
 
-	grpcSrv := grpc.NewServer()
+	grpcSrv := grpc.NewServer(grpc.StatsHandler(observability.GRPCServerStatsHandler()))
 	inferencev1.RegisterInferenceServiceServer(grpcSrv, infSrv)
 
 	healthSrv := health.NewServer()
@@ -525,5 +554,41 @@ func waitDone(ctx context.Context, done <-chan struct{}) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func buildWorkerMetrics(cfg config.WorkerConfig, adm *worker.Admission) (*observability.WorkerMetrics, error) {
+	isMock := cfg.Backend == config.WorkerBackendMock
+	return observability.NewWorkerMetrics(isMock, func() observability.WorkerSnapshot {
+		snap := adm.Snapshot()
+		out := observability.WorkerSnapshot{
+			ActiveRequests:  int(snap.ActiveRequests),
+			GPUGuardEnabled: snap.GPU.Enabled,
+			GPUGuardState:   gpuStateLabel(snap.GPU),
+		}
+		if snap.GPU.Enabled && snap.GPU.HasSample && snap.GPU.TotalBytes > 0 {
+			out.HasGPUSample = true
+			out.GPUMemoryRatio = float64(snap.GPU.UsedBytes) / float64(snap.GPU.TotalBytes)
+			if !snap.GPU.SampledAt.IsZero() {
+				out.GPUSampleAge = time.Since(snap.GPU.SampledAt)
+			}
+		}
+		return out
+	})
+}
+
+func gpuStateLabel(s gpuguard.Snapshot) string {
+	if !s.Enabled {
+		return "disabled"
+	}
+	switch s.State {
+	case gpuguard.StateOK:
+		return "ok"
+	case gpuguard.StatePaused:
+		return "paused"
+	case gpuguard.StateStale:
+		return "stale"
+	default:
+		return "disabled"
 	}
 }

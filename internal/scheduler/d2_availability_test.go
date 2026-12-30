@@ -506,3 +506,100 @@ func TestSchedulerD2_02NextAllUnavailableDeadlineReturnsNowWhenAllExpired(t *tes
 		t.Fatalf("after all instances expired nextAllUnavailableDeadline = %v, want now (%v)", gotAfter, getNow())
 	}
 }
+
+func TestSchedulerSubmitWithStatsDirectVsQueuedOutcomes(t *testing.T) {
+	// D3-T06 / D3-T07：直接派发 Queued==false 且不计排队耗时；实际入队成功、排队超时与取消各精确记录一次。
+	var clockMu sync.Mutex
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	sched, err := New(Config{
+		Now: getNow,
+		Instances: []InstanceConfig{
+			{ID: "w1", Capacity: 1},
+		},
+		Pools: []PoolConfig{
+			{
+				Name:          "local-chat",
+				Capacity:      1,
+				QueueCapacity: 2,
+				MaxQueueWait:  500 * time.Millisecond,
+				InstanceIDs:   []string{"w1"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	// 1. 直接派发：Queued 必须为 false，WaitDuration == 0。
+	l1, st1, err := sched.SubmitWithStats(context.Background(), "local-chat", getNow().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("direct SubmitWithStats error = %v", err)
+	}
+	if st1.Queued || st1.WaitDuration != 0 {
+		t.Fatalf("direct dispatch WaitStats = %+v, want {Queued:false, WaitDuration:0}", st1)
+	}
+
+	// 2. 实际入队后被唤醒派发：Queued == true，WaitDuration == 120ms。
+	type resWithStats struct {
+		lease *Lease
+		stats WaitStats
+		err   error
+	}
+	wCh := make(chan resWithStats, 1)
+	go func() {
+		l, st, e := sched.SubmitWithStats(context.Background(), "local-chat", getNow().Add(5*time.Second))
+		wCh <- resWithStats{lease: l, stats: st, err: e}
+	}()
+	waitUntilPoolQueued(t, sched, "local-chat", 1)
+
+	advance(120 * time.Millisecond)
+	l1.Release()
+
+	select {
+	case r := <-wCh:
+		if r.err != nil || r.lease == nil {
+			t.Fatalf("queued dispatch failed: %v", r.err)
+		}
+		if !r.stats.Queued || r.stats.WaitDuration != 120*time.Millisecond {
+			t.Fatalf("queued dispatch stats = %+v, want {Queued:true, WaitDuration:120ms}", r.stats)
+		}
+		defer r.lease.Release()
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter did not receive lease")
+	}
+
+	// 3. 排队期间取消：Queued == true，WaitDuration == 80ms。
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cCh := make(chan resWithStats, 1)
+	go func() {
+		l, st, e := sched.SubmitWithStats(cancelCtx, "local-chat", getNow().Add(5*time.Second))
+		cCh <- resWithStats{lease: l, stats: st, err: e}
+	}()
+	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	advance(80 * time.Millisecond)
+	cancel()
+
+	select {
+	case r := <-cCh:
+		if !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("canceled queued err = %v, want context.Canceled", r.err)
+		}
+		if !r.stats.Queued || r.stats.WaitDuration != 80*time.Millisecond {
+			t.Fatalf("canceled queued stats = %+v, want {Queued:true, WaitDuration:80ms}", r.stats)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled queued waiter did not exit")
+	}
+}

@@ -615,6 +615,9 @@ func TestGenerateErrorMappingDrainingInternalDeadlineAndUnimplemented(t *testing
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("Generate during drain code = %v, want Unavailable", status.Code(err))
 		}
+		if reason := extractErrorInfoReason(t, err); reason != ErrorReasonDraining {
+			t.Fatalf("Generate during drain ErrorInfo reason = %q, want %q", reason, ErrorReasonDraining)
+		}
 		if called.Load() != 0 {
 			t.Fatalf("executor called %d times during drain, want 0", called.Load())
 		}

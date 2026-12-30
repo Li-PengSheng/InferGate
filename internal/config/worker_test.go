@@ -169,6 +169,14 @@ func TestLoadWorkerDefaultsAndOverrides(t *testing.T) {
 			if tc.want.GPUReader == "" {
 				tc.want.GPUReader = DefaultWorkerGPUReader
 			}
+			if tc.want.OTel == (OTelConfig{}) {
+				tc.want.OTel = OTelConfig{
+					Enabled:      DefaultOTelEnabled,
+					OTLPEndpoint: DefaultOTelOTLPEndpoint,
+					ServiceName:  "infergate-worker",
+					SampleRatio:  DefaultOTelSampleRatio,
+				}
+			}
 			if got != tc.want {
 				t.Fatalf("LoadWorker() = %+v, want %+v", got, tc.want)
 			}

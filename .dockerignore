@@ -1,0 +1,13 @@
+.git
+.gitignore
+bin/
+study-export/
+InferGate-Spring.zip
+InferGate-Spring/
+docs/
+tests/
+*.env
+*.key
+*.pem
+*.md
+Makefile

@@ -25,7 +25,7 @@
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
-- Sprint 2：下一步推进 D3（Compose、Prometheus、Grafana、Jaeger 与跨进程 Trace）及 D3.1（按需开启的本地 pprof）。
+- Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；后续推进 D3.1（按需开启的本地 pprof）。
 - Sprint 3：验证背压、节点发现和 Mock Worker HPA，提交可复现实验报告。
 
 ## 目标架构
@@ -104,6 +104,11 @@ mise exec -- protoc-gen-go-grpc --version
 | 进程 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | Gateway | `INFERGATE_GATEWAY_HTTP_ADDR` | `:8080` | Gateway HTTP 监听地址（`host:port`） |
+| Gateway | `INFERGATE_GATEWAY_ADMIN_ADDR` | `127.0.0.1:9092` | Gateway 内部管理端口（仅暴露 `GET /metrics`，禁止与 `HTTP_ADDR` 相同） |
+| Gateway / Worker | `INFERGATE_OTEL_ENABLED` | `false` | 是否启用 OpenTelemetry OTLP gRPC Trace 导出（默认关闭，离线无外部依赖） |
+| Gateway / Worker | `INFERGATE_OTEL_EXPORTER_OTLP_ENDPOINT` | `127.0.0.1:4317` | OTLP gRPC 收集器地址（仅启用 OTel 时校验） |
+| Gateway / Worker | `INFERGATE_OTEL_SERVICE_NAME` | `infergate-gateway` / `infergate-worker` | OTel `service.name` 资源属性 |
+| Gateway / Worker | `INFERGATE_OTEL_SAMPLE_RATIO` | `1.0` | OTel 采样率（`[0.0, 1.0]`） |
 | Gateway | `INFERGATE_GATEWAY_MAX_HANDLERS` | `64` | 入口活跃业务 Handler 非阻塞并发上限 |
 | Gateway | `INFERGATE_GATEWAY_API_KEY` | **必填（无默认）** | 静态 Bearer 鉴权密钥（仅可见 ASCII、无空白/逗号/换行；请求须仅携带唯一 `Authorization` Header） |
 | Gateway | `INFERGATE_GATEWAY_WORKER_ADDR` | `127.0.0.1:50051` | 静态单 Worker gRPC 目标地址（明确 `host:port`，本地明文 gRPC；与 `INFERGATE_GATEWAY_WORKERS` 互斥） |
@@ -242,6 +247,26 @@ curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
 
 常见状态码：`400`（参数/JSON 非法或非流式携带 `stream_options`）、`401`（鉴权失败）、`404`（未知模型别名）、`413`（请求体超过 `1 MiB`）、`429`（入口 Handler 满载 `max_handlers_reached`、等待队列满 `queue_full`、禁用排队或 Worker 硬并发满载 `capacity_full`/`remote_capacity_full`）、`500`（内部错误）、`502`（上游响应/流式协议畸形或异常中断）、`503`（Worker 离线/无可用实例 `worker_unavailable`、资源保护或停机拒绝 `service_shutting_down`）、`504`（排队超时 `queue_timeout` 或请求总超时 `request_timeout`）。流式响应提交 `HTTP 200` 后若上游出错，则输出 `data: {"error":{...}}` 并立即终止（不补发 `[DONE]`）。
 
+### 4. 五服务本地观测栈（Docker Compose）
+
+仓库提供 [compose.yaml](compose.yaml) 一键启动 `gateway`、`worker`（Mock）、`prometheus`、`grafana` 与 `jaeger` 五个服务（内部 `/metrics` 端口仅在容器网络内抓取，不发布到宿主机；宿主机发布端口仅绑定 `127.0.0.1`）：
+
+```bash
+# 启动五服务栈
+docker compose up -d --build
+
+# 入口服务与观测界面：
+# - Gateway API:  http://127.0.0.1:8080/v1/chat/completions
+# - Prometheus:   http://127.0.0.1:9090
+# - Grafana:      http://127.0.0.1:3000（自动加载 InferGate Observability Overview 面板）
+# - Jaeger UI:    http://127.0.0.1:16686
+
+# 停止并清理本项目容器与网络
+docker compose down
+```
+
+本地演示凭据仅用于回环地址演示，禁止用于生产或对外共享环境：Gateway 使用合成 API Key `infergate-demo-synthetic-key-do-not-use-in-prod`；Grafana 管理员为 `admin` / `infergate-demo-admin`，并默认开启匿名 Viewer。
+
 ## Makefile 与测试命令
 
 在仓库根目录通过 `mise exec -- make <target>` 运行：
@@ -275,6 +300,7 @@ mise exec -- go test -count=10 ./tests/integration/...
 - [B2 真实模型验收记录](docs/verification/B2.md)：记录真实本地 Ollama、远程 DeepSeek 与 Worker 离线故障隔离的脱敏单次验收样本。
 - [B3 取消传播专项验收记录](docs/verification/B3.md)：记录本地与远程请求取消、截止时间传播、跨层资源回收矩阵及真实 Ollama 首帧后取消复测样本。
 - [C1 调度器与队列验收记录](docs/verification/C1.md)：记录 Gateway 单层有界 FIFO 队列、原子 `local_reserved` 预留、跨池共享实例唤醒与三层背压恢复验收矩阵。
+- [D3 可观测性验收记录](docs/verification/D3.md)：记录指标契约、跨进程 OpenTelemetry Trace、Prometheus/Grafana/Jaeger 集成与五服务 Docker Compose 实验证据。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–A4 契约、HTTP/gRPC 协议与调度规格。
 - [开发路线](docs/ROADMAP.md)：春招版三个 Sprint 与历史验收记录。
