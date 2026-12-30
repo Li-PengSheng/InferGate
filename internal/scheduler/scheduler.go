@@ -774,8 +774,13 @@ func (p *poolState) checkAvailableBackendErr() error {
 	return p.backendUnavailableErrLocked(now)
 }
 
-// nextAllUnavailableDeadline 返回当前所有可派发实例全部因快照过期而不可用的时刻（零值表示存在无截止时间的可用实例或当前已无可用实例）。
-// 复用池级唯一定时器，使队列中的等待任务在最后健康实例的样本过期时及时结束，无需为每个请求或样本新建协程。
+// nextAllUnavailableDeadline 返回当前池全部实例变为不可用的时刻，供已有等待者时复用池级唯一定时器：
+//   - direct 远程池或无绑定实例返回零值；
+//   - 若存在无显式有效截止时间的健康实例返回零值（不会因快照过期导致全池不可用）；
+//   - 若在 dispatchFront 与 armTimer 之间最后一个健康实例恰好已过期（!hasAvailable），
+//     返回当前时间 now，触发池级 timer 立即重新执行 dispatchFront 排空等待队列（避免等待者误等至 504），
+//     且队列排空后 hasWaiters 为 false，timer 随即停止，不会空转；
+//   - 否则返回最晚过期实例的 validUntil + 1ms（越过严格 now.After 边界）。
 func (p *poolState) nextAllUnavailableDeadline() time.Time {
 	if p.direct || len(p.instances) == 0 {
 		return time.Time{}
@@ -800,7 +805,7 @@ func (p *poolState) nextAllUnavailableDeadline() time.Time {
 		}
 	}
 	if !hasAvailable {
-		return time.Time{}
+		return now
 	}
 	// 加 1ms 越过严格 now.After(validUntil) 边界，避免定时器提前于 validUntil 触发导致空转。
 	return latest.Add(time.Millisecond)

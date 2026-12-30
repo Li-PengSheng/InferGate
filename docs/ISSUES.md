@@ -20,7 +20,7 @@
 
 **状态**　静态审查确认并修复（`42e871c`），待 GPT 第二轮复核。
 
-**根因与修复**　原实现仅在 `validateProbeResponse` 探测时判断 5 秒新鲜度，`Scheduler.tryReserveFor` 只检查 `inst.available`，若快照仅剩 `100ms` 有效期且后续未及时探测，推进时钟越过 5 秒边界后仍可派发；同时 `runInstanceLoop` 使用 `timer.Reset` 导致单轮探测耗时叠加到 1 秒周期中。`42e871c` 在 `HealthUpdate` 中传递 `StatusValidUntil` 与独立的 `GPUValidUntil`，由 `Scheduler` 在 `capMu` 派发临界区按最新时钟复核（保留 `gpu_stale` 语义）并复用池级唯一定时器在快照到期时及时唤醒排空等待队列，同时将探测循环改为 `time.NewTicker`。回归见 `TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch`。
+**根因与修复**　原实现仅在 `validateProbeResponse` 探测时判断 5 秒新鲜度，`Scheduler.tryReserveFor` 只检查 `inst.available`，若快照仅剩 `100ms` 有效期且后续未及时探测，推进时钟越过 5 秒边界后仍可派发；同时 `runInstanceLoop` 使用 `timer.Reset` 导致单轮探测耗时叠加到 1 秒周期中。`42e871c` 在 `HealthUpdate` 中传递 `StatusValidUntil` 与独立的 `GPUValidUntil`，由 `Scheduler` 在 `capMu` 派发临界区按最新时钟复核（保留 `gpu_stale` 语义）并复用池级唯一定时器在快照到期时及时唤醒排空等待队列，同时将探测循环改为 `time.NewTicker`。第二轮复审进一步发现：若 `dispatchFront` 与 `armTimer` 之间最后一个健康实例恰好过期，`nextAllUnavailableDeadline()` 返回零值会漏掉立即重检并使等待者误等至 `504`；后续补充修复为 `!hasAvailable` 时返回 `now`，触发池级 timer 立即重新调度并排空队列（无空转、保留 `direct` 池与无截止时间实例语义）。回归见 `TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch` 与 `TestSchedulerD2_02NextAllUnavailableDeadlineReturnsNowWhenAllExpired`。
 
 ### D2-03 · P1 · 重复连接管理导致生产未使用的 Pool 仅被测试覆盖
 

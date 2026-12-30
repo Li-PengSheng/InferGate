@@ -429,3 +429,80 @@ func TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch(t *testing.T)
 		t.Fatal("queued waiter did not wake promptly on GPU snapshot expiry (waited toward 10s queue_timeout)")
 	}
 }
+
+func TestSchedulerD2_02NextAllUnavailableDeadlineReturnsNowWhenAllExpired(t *testing.T) {
+	// D2-02 补充回归：验证 dispatchFront 与 armTimer 之间最后健康实例恰好过期时，
+	// nextAllUnavailableDeadline 返回当前时间 now（而非零值），确保复用池级 timer 立即重新检查并排空队列，
+	// 同时保持 direct 远程池与无截止时间健康实例返回零值的语义。
+	var clockMu sync.Mutex
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	sched, err := New(Config{
+		Now: getNow,
+		Instances: []InstanceConfig{
+			{ID: "worker-a", Capacity: 1, Unavailable: true},
+			{ID: "worker-b", Capacity: 1, Unavailable: true},
+		},
+		Pools: []PoolConfig{
+			{
+				Name:          "local-chat",
+				Capacity:      2,
+				QueueCapacity: 2,
+				MaxQueueWait:  10 * time.Second,
+				InstanceIDs:   []string{"worker-a", "worker-b"},
+			},
+			{
+				Name:          "remote-chat",
+				Capacity:      2,
+				QueueCapacity: 2,
+				MaxQueueWait:  10 * time.Second,
+				Direct:        true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	localPool := sched.pools["local-chat"]
+	remotePool := sched.pools["remote-chat"]
+
+	// 1. direct 远程池始终返回零值。
+	if got := remotePool.nextAllUnavailableDeadline(); !got.IsZero() {
+		t.Fatalf("direct pool nextAllUnavailableDeadline = %v, want zero", got)
+	}
+
+	// 2. 存在无截止时间健康实例时返回零值。
+	sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{Version: 1, Available: true})
+	if got := localPool.nextAllUnavailableDeadline(); !got.IsZero() {
+		t.Fatalf("unbounded healthy instance nextAllUnavailableDeadline = %v, want zero", got)
+	}
+
+	// 3. 仅有有限有效期实例时：未过期返回 validUntil+1ms；推进时钟越过 validUntil 后必须返回当前时间 now（非零值）。
+	exp := getNow().Add(100 * time.Millisecond)
+	sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{
+		Version:          2,
+		Available:        true,
+		StatusValidUntil: exp,
+	})
+	if got, want := localPool.nextAllUnavailableDeadline(), exp.Add(time.Millisecond); !got.Equal(want) {
+		t.Fatalf("before expiry nextAllUnavailableDeadline = %v, want %v", got, want)
+	}
+
+	advance(101 * time.Millisecond)
+	gotAfter := localPool.nextAllUnavailableDeadline()
+	if gotAfter.IsZero() || !gotAfter.Equal(getNow()) {
+		t.Fatalf("after all instances expired nextAllUnavailableDeadline = %v, want now (%v)", gotAfter, getNow())
+	}
+}
