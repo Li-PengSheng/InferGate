@@ -1,0 +1,56 @@
+# F2 Prometheus Adapter values：固定 Chart 5.5.0 与镜像 v0.12.0；只暴露 mock_worker_active_requests。
+fullnameOverride: infergate-adapter
+replicas: 1
+image:
+  repository: registry.k8s.io/prometheus-adapter/prometheus-adapter
+  tag: v0.12.0
+  pullPolicy: IfNotPresent
+prometheus:
+  url: http://infergate-monitoring-prometheus.monitoring.svc
+  port: 9090
+# 缩短指标名/资源发现的刷新周期；只查询最近 60 秒出现过的 series。
+metricsRelistInterval: 30s
+extraArguments:
+  - --metrics-max-age=60s
+rules:
+  # 关闭 Chart 自带的全部默认指标规则。
+  default: false
+  custom:
+    # 仅映射 Worker 的即时 Gauge；不聚合、不跨 Pod 求和、不使用 rate/increase/长窗口。
+    - seriesQuery: '{__name__="mock_worker_active_requests",namespace!="",pod!=""}'
+      resources:
+        overrides:
+          namespace:
+            resource: namespace
+          pod:
+            resource: pod
+      name:
+        matches: '^mock_worker_active_requests$'
+        as: mock_worker_active_requests
+      metricsQuery: <<.Series>>{<<.LabelMatchers>>}
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 256Mi
+# 官方 Chart 只注册 v1beta1.custom.metrics.k8s.io，但 Kubernetes 1.37 HPA v2 使用 v1beta2。
+# adapter 二进制实际同时提供两个版本；此处仅用 Chart 支持的 extraManifests 补充注册 v1beta2 后端。
+extraManifests:
+  - apiVersion: apiregistration.k8s.io/v1
+    kind: APIService
+    metadata:
+      name: v1beta2.custom.metrics.k8s.io
+      labels:
+        app.kubernetes.io/name: prometheus-adapter
+        app.kubernetes.io/instance: infergate-adapter
+    spec:
+      group: custom.metrics.k8s.io
+      groupPriorityMinimum: 100
+      version: v1beta2
+      versionPriority: 100
+      service:
+        name: infergate-adapter
+        namespace: monitoring
+      insecureSkipTLSVerify: true

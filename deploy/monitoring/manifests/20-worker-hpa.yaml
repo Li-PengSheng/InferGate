@@ -1,0 +1,26 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mock-llm-worker
+  namespace: infergate
+  labels:
+    app: mock-llm-worker
+    infergate.io/monitoring: f2
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mock-llm-worker
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: mock_worker_active_requests
+        target:
+          type: AverageValue
+          averageValue: "3"
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120
