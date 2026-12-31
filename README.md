@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1、F1、F2 已验收；F3 实验与文档已完成，待 GPT 审查与用户验收，ROADMAP 未勾选）
+## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1、F1、F2、F3 已验收）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`；F1、F2 已验收；F3 实验完成待审）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`；F1、F2、F3 已验收）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -27,13 +27,13 @@
 
 - **Kubernetes 自定义指标与 HPA（F2 已验收）**：新增 [deploy/monitoring](deploy/monitoring/) 轻量 kube-prometheus-stack（仅 Operator + 单副本 Prometheus，显式固定 Chart/镜像，关闭 Grafana、Alertmanager、node-exporter、kube-state-metrics 等）与 prometheus-adapter 5.5.0（只暴露 `mock_worker_active_requests` 即时 Gauge）values、ServiceMonitor（复用现有 Worker Service 的 `targetPort: 9091`，每 5s 抓取每个就绪 Pod 的 `/metrics`，不新增 metrics Service）、仅该指标的 Adapter 规则与 APIService 版本补充、独立 `autoscaling/v2` HPA（`mock-llm-worker`，min 1/max 4，Pods 指标 AverageValue 3，scaleDown 稳定窗口 120 秒）。[deploy/kind](deploy/kind/README.md) 增加 `monitoring-up.sh`/`monitoring-down.sh`；监控组件在独立 `monitoring` namespace，Service 仅 ClusterIP，Gateway ServiceAccount 保持不变，Worker 不挂载 token。已用真实 kind v1.37.0 完成逐 Pod 原始/Prometheus/Custom Metrics API 对照、2/4 副本、Pod 删除重建、传播延迟、HPA conditions/currentMetrics、Unary/Stream 回归与清理修复（F2-01）。详细数据、版本与限制见 [docs/verification/F2.md](docs/verification/F2.md)。已通过 GPT 第二轮复审与用户验收，按收尾流程合并至 main，ROADMAP F2 已勾选；未进入 F3。F2 的 HPA 验证仅覆盖 1→2→3 扩容与短时读数，未执行 F3 的 1→4→1 对照实验。
 
-- **固定单 Worker 与 Worker HPA 弹性扩缩对照实验（F3 实验完成，待审查验收）**：在独立 kind 集群以 14 RPS × 240s 合法 Unary 开放负载比较 A（固定单 Worker、无 HPA）与 B（F2 `mock_worker_active_requests` HPA，1–4 副本）。B 实际完成 1→2→3→4→1，每个新增 Pod 真实接流；A 全程 968 成功/2392 个 504 `queue_timeout`，B 全程 3171 成功/189 个 504（全部在过渡期），B 稳态 2607/2607 成功、14.009 成功/s（A 同窗口 744/2607、3.995/s）。原始数据与 SHA256SUMS 在 `/home/lmy/verification-data/InferGate/F3`，不提交 Git；时间线、逐 Pod 完成量、复现/清理命令与证据边界见 [docs/verification/F3.md](docs/verification/F3.md)。F3 尚未经审查验收，ROADMAP 未勾选。
+- **固定单 Worker 与 Worker HPA 弹性扩缩对照实验（F3 已验收）**：在独立 kind 集群以 14 RPS × 240s 合法 Unary 开放负载比较 A（固定单 Worker、无 HPA）与 B（F2 `mock_worker_active_requests` HPA，1–4 副本）。B 实际完成 1→2→3→4→1，每个新增 Pod 真实接流；A 全程 968 成功/2392 个 504 `queue_timeout`，B 全程 3171 成功/189 个 504（全部在过渡期），B 稳态 2607/2607 成功、14.009 成功/s（A 同窗口 744/2607、3.995/s）。原始数据与 SHA256SUMS 在 `/home/lmy/verification-data/InferGate/F3`，不提交 Git；时间线、逐 Pod 完成量、复现/清理命令与证据边界见 [docs/verification/F3.md](docs/verification/F3.md)。已通过 GPT 第二轮复审与用户验收，按收尾流程合并至 main，ROADMAP F3 已勾选。
 
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
 - Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；D3.1 本地 pprof 已通过最终复审与验收并合并 main（详见 [docs/verification/D3.1.md](docs/verification/D3.1.md)）。
-- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1 已通过 GPT 最终复审与验收并合并 main（详见 [docs/verification/F1.md](docs/verification/F1.md)）；F2 已通过 GPT 第二轮复审与用户验收并合并 main（详见 [docs/verification/F2.md](docs/verification/F2.md)）；F3 固定单 Worker 与 HPA 的 240 秒对照实验已完成正式实验、文档与清理，待 GPT 审查与用户验收（ROADMAP 未勾选，详见 [docs/verification/F3.md](docs/verification/F3.md)）。
+- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1 已通过 GPT 最终复审与验收并合并 main（详见 [docs/verification/F1.md](docs/verification/F1.md)）；F2 已通过 GPT 第二轮复审与用户验收并合并 main（详见 [docs/verification/F2.md](docs/verification/F2.md)）；F3 固定单 Worker 与 HPA 的 240 秒对照实验已通过 GPT 第二轮复审与用户验收并合并 main（详见 [docs/verification/F3.md](docs/verification/F3.md)）。
 
 ## 目标架构
 
