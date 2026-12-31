@@ -20,6 +20,7 @@ import (
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/status"
 )
 
@@ -484,12 +485,14 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		if err := rpcCtx.Err(); err != nil {
 			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
 			if clientCanceled {
+				markSpanTerminal(rootSpan, observability.StreamOutcomeCancelled, "")
 				cfg.Logger.Info("gateway request cancelled before upstream call",
 					"request_id", reqID,
 					"outcome", "cancelled",
 				)
 				return
 			}
+			markSpanAPIError(rootSpan, mappedErr)
 			writeAPIError(c, mappedErr)
 			return
 		}
@@ -516,6 +519,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		if schedErr != nil {
 			mappedErr, clientCanceled := MapSchedulerError(parsed.Pool.Kind, reqCtx, rpcCtx, schedErr)
 			if clientCanceled {
+				markSpanTerminal(rootSpan, observability.StreamOutcomeCancelled, "")
 				cfg.Logger.Info("gateway request cancelled while queued",
 					"request_id", reqID,
 					"model_alias", parsed.Pool.ModelAlias,
@@ -523,6 +527,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				)
 				return
 			}
+			markSpanAPIError(rootSpan, mappedErr)
 			cfg.Logger.Warn("gateway scheduler rejected request",
 				"request_id", reqID,
 				"model_alias", parsed.Pool.ModelAlias,
@@ -550,16 +555,23 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				return
 			}
 
-			pbResp, err := cfg.RemoteClient.Generate(rpcCtx, parsed.Generate)
+			remoteCtx, remoteSpan := observability.Tracer().Start(rpcCtx, "gateway.remote.generate")
+			pbResp, err := cfg.RemoteClient.Generate(remoteCtx, parsed.Generate)
 			if err != nil {
 				mappedErr, clientCanceled := MapUpstreamError(reqCtx, rpcCtx, err)
 				if clientCanceled {
+					markSpanTerminal(remoteSpan, observability.StreamOutcomeCancelled, "")
+					remoteSpan.End()
+					markSpanTerminal(rootSpan, observability.StreamOutcomeCancelled, "")
 					cfg.Logger.Info("gateway remote request cancelled",
 						"request_id", reqID,
 						"outcome", "cancelled",
 					)
 					return
 				}
+				markSpanAPIError(remoteSpan, mappedErr)
+				remoteSpan.End()
+				markSpanAPIError(rootSpan, mappedErr)
 				cfg.Logger.Warn("gateway remote upstream call failed",
 					"request_id", reqID,
 					"http_status", mappedErr.Status,
@@ -568,9 +580,13 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				writeAPIError(c, mappedErr)
 				return
 			}
+			// 上游调用结果已明确，先结束上游 Span，再执行响应转换与下游写入。
+			markSpanTerminal(remoteSpan, observability.StreamOutcomeCompleted, "")
+			remoteSpan.End()
 
 			httpResp, apiErr := FromGenerateResponse(reqID, parsed.Pool.ModelAlias, pbResp)
 			if apiErr != nil {
+				markSpanAPIError(rootSpan, *apiErr)
 				cfg.Logger.Warn("gateway invalid remote upstream response",
 					"request_id", reqID,
 					"error_code", apiErr.Code,
@@ -578,6 +594,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				writeAPIError(c, *apiErr)
 				return
 			}
+			markSpanTerminal(rootSpan, observability.StreamOutcomeCompleted, "")
 			c.JSON(http.StatusOK, httpResp)
 			return
 		}
@@ -587,11 +604,13 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		instanceID := lease.InstanceID()
 		unaryClient, streamClient, resolved := cfg.WorkerResolver.Resolve(instanceID)
 		if !resolved || unaryClient == nil {
+			apiErr := *newInternalError("worker_instance_not_found", "internal server error")
+			markSpanAPIError(rootSpan, apiErr)
 			cfg.Logger.Error("gateway resolved missing worker instance for lease",
 				"request_id", reqID,
 				"instance_id", instanceID,
 			)
-			writeAPIError(c, *newInternalError("worker_instance_not_found", "internal server error"))
+			writeAPIError(c, apiErr)
 			return
 		}
 
@@ -622,6 +641,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 			reportIfFault(err)
 			mappedErr, clientCanceled := MapGRPCError(reqCtx, rpcCtx, err)
 			if clientCanceled {
+				markSpanTerminal(rootSpan, observability.StreamOutcomeCancelled, "")
 				cfg.Logger.Info("gateway request cancelled during rpc",
 					"request_id", reqID,
 					"instance_id", instanceID,
@@ -629,6 +649,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				)
 				return
 			}
+			markSpanAPIError(rootSpan, mappedErr)
 			cfg.Logger.Warn("gateway worker rpc failed",
 				"request_id", reqID,
 				"instance_id", instanceID,
@@ -646,6 +667,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 		// 阶段 5：将内部 GenerateResponse 转换回对外 HTTP JSON 响应（恢复配置别名、null content 与可选 usage）。
 		httpResp, apiErr := FromGenerateResponse(reqID, parsed.Pool.ModelAlias, pbResp)
 		if apiErr != nil {
+			markSpanAPIError(rootSpan, *apiErr)
 			cfg.Logger.Warn("gateway invalid upstream response",
 				"request_id", reqID,
 				"error_code", apiErr.Code,
@@ -654,6 +676,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 			return
 		}
 
+		markSpanTerminal(rootSpan, observability.StreamOutcomeCompleted, "")
 		c.JSON(http.StatusOK, httpResp)
 	}
 }
@@ -750,6 +773,36 @@ func inferenceMetricsMiddleware(m *observability.GatewayMetrics) gin.HandlerFunc
 		}()
 		c.Next()
 	}
+}
+
+// markSpanTerminal 为 Span 记录受控终态与可选有限错误码，仅对非 completed 标记 Error Status。
+// 调用方只允许传入已定义 outcome 与 APIError.Code，禁止写入原始错误正文、请求内容或模型输出。
+func markSpanTerminal(span trace.Span, outcome, errorCode string) {
+	if span == nil {
+		return
+	}
+	attrs := []attribute.KeyValue{attribute.String("outcome", outcome)}
+	if errorCode != "" {
+		attrs = append(attrs, attribute.String("error_code", errorCode))
+	}
+	span.SetAttributes(attrs...)
+	if outcome == observability.StreamOutcomeCompleted {
+		return
+	}
+	desc := errorCode
+	if desc == "" {
+		desc = outcome
+	}
+	span.SetStatus(otelcodes.Error, desc)
+}
+
+// markSpanAPIError 将受控 APIError 映射为 Span 终态：504 归类 expired，其余失败归类 failed。
+func markSpanAPIError(span trace.Span, apiErr APIError) {
+	outcome := observability.StreamOutcomeFailed
+	if apiErr.Status == http.StatusGatewayTimeout {
+		outcome = observability.StreamOutcomeExpired
+	}
+	markSpanTerminal(span, outcome, apiErr.Code)
 }
 
 func queueWaitOutcome(err error) string {

@@ -143,14 +143,18 @@ func defaultWorkerDiscovery(cfg config.GatewayConfig, registry *workerregistry.R
 // newWorkerDiscovery 是装配层测试缝：生产固定为 defaultWorkerDiscovery，测试可注入桩以验证生命周期与失败清理。
 var newWorkerDiscovery = defaultWorkerDiscovery
 
-// runWithDeps 是共享 Worker 连接、健康探测与调度器的唯一生命周期所有者。
+// initTracing 是装配层测试缝：生产固定为 observability.InitTracing，测试可注入失败或可控关闭观测。
+var initTracing = observability.InitTracing
+
+// runWithDeps 是 Tracing、共享 Worker 连接、健康探测与调度器的唯一生命周期所有者。
 //
-// 三条路径的连接所有权与关闭顺序：
-//   - 启动失败：Registry.Reconcile 失败时先关闭本批已建连接；未移交的监听器由调用方关闭，随后按 defer 逆序回收
-//     远程客户端、Registry 与调度器，均不触碰未创建资源。
+// 三条路径的资源所有权与关闭顺序：
+//   - 启动失败：先初始化 Tracing（早于连接与 Listener，失败时无资源遗留）；后续 Registry.Reconcile、
+//     Listener 绑定或发现启动失败时，按 defer 逆序回收已创建的远程客户端、发现器、Registry 连接、调度器与 Tracing，
+//     未移交的监听器由对应失败分支立即关闭，均不触碰未创建资源。
 //   - 正常退出：停机信号先关闭调度器新准入并令 Registry.Stop 停止协调/探测；httpserver.Serve 在 shutdownTimeout
 //     内排空请求；返回后先释放远程客户端，再在 workerRegistryCloseTimeout 内调用 Registry.Close 等待最后 Lease
-//     并关闭全部 Worker ClientConn，最后关闭调度器。
+//     并关闭全部 Worker ClientConn，随后关闭调度器，最后在有界超时内关闭 Tracing。
 //   - 强停：httpserver.Serve 排空超时后取消请求上下文并强关连接；Registry.Close 仍使用独立有限预算，
 //     等到最后 Lease 才正常关闭；预算耗尽则强制断开并返回 ErrCloseTimeout。
 //
@@ -168,6 +172,28 @@ func runWithDeps(
 		// 手工装配测试与旧调用方未显式设置时按默认静态模式处理；LoadGateway 已显式写入 static。
 		cfg.DiscoveryMode = config.DiscoveryModeStatic
 	}
+	// 阶段 1：在创建任何 Worker ClientConn 之前初始化 Tracing。
+	// otelgrpc 的 StatsHandler 在构造时读取当前全局 TracerProvider 与传播器；先初始化可确保
+	// ClientConn 的 StatsHandler 直接使用本轮启动配置的全局 Provider（启用时为新建 SDK Provider，关闭时保持默认行为），
+	// 不依赖全局 Provider 的延迟委托时机。同时早于端口绑定，初始化失败时不会遗留 Listener。
+	// defer 最后执行，保证 HTTP 排空且连接关闭后再有界关闭 TracerProvider。
+	shutdownTracing, err := initTracing(ctx, observability.TracingConfig{
+		Enabled:      cfg.OTel.Enabled,
+		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
+		ServiceName:  cfg.OTel.ServiceName,
+		SampleRatio:  cfg.OTel.SampleRatio,
+	})
+	if err != nil {
+		return fmt.Errorf("init gateway tracing: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), observability.DefaultTracingShutdownTimeout)
+		defer cancel()
+		if shutErr := shutdownTracing(shutCtx); shutErr != nil {
+			logger.Warn("shutdown gateway tracing failed", "err", shutErr)
+		}
+	}()
+
 	workers := effectiveWorkers(cfg)
 
 	// 阶段 2：创建 Gateway 模型池单层有界 FIFO 调度器。本地池接受动态实例且初始零实例；
@@ -382,24 +408,6 @@ func serveGateway(
 		Metrics:            gwMetrics,
 		Logger:             logger,
 	}
-
-	// 阶段 1b：初始化可选 OpenTelemetry Trace（默认关闭，不依赖 Jaeger；停机时在 HTTP 排空后以独立有界超时关闭）。
-	shutdownTracing, err := observability.InitTracing(ctx, observability.TracingConfig{
-		Enabled:      cfg.OTel.Enabled,
-		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
-		ServiceName:  cfg.OTel.ServiceName,
-		SampleRatio:  cfg.OTel.SampleRatio,
-	})
-	if err != nil {
-		return fmt.Errorf("init gateway tracing: %w", err)
-	}
-	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), observability.DefaultTracingShutdownTimeout)
-		defer cancel()
-		if shutErr := shutdownTracing(shutCtx); shutErr != nil {
-			logger.Warn("shutdown gateway tracing failed", "err", shutErr)
-		}
-	}()
 
 	workers := effectiveWorkers(cfg)
 	logFields := []any{

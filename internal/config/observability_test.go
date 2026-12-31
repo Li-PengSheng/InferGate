@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -58,6 +59,45 @@ func TestLoadGatewayAdminAndOTelValidation(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), testSyntheticAPIKey) {
 				t.Fatalf("error %q must not leak API key", err.Error())
+			}
+		})
+	}
+}
+
+func TestOTelSampleRatioBoundariesForGatewayAndWorker(t *testing.T) {
+	// Gateway 与 Worker 共用同一 OTel 配置加载契约：[0, 1] 内有限浮点接受，NaN/Inf 与越界拒绝。
+	valid := []string{"0", "0.5", "1"}
+	for _, raw := range valid {
+		t.Run("accept_"+raw, func(t *testing.T) {
+			clearEnvVars(t, allConfigEnvKeys...)
+			t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+			t.Setenv(EnvOTelSampleRatio, raw)
+			gw, err := LoadGateway()
+			if err != nil {
+				t.Fatalf("LoadGateway() error = %v for ratio %q", err, raw)
+			}
+			wk, err := LoadWorker()
+			if err != nil {
+				t.Fatalf("LoadWorker() error = %v for ratio %q", err, raw)
+			}
+			want, _ := strconv.ParseFloat(raw, 64)
+			if gw.OTel.SampleRatio != want || wk.OTel.SampleRatio != want {
+				t.Fatalf("ratios = (%v, %v), want %v", gw.OTel.SampleRatio, wk.OTel.SampleRatio, want)
+			}
+		})
+	}
+
+	invalid := []string{"-0.1", "1.5", "NaN", "+Inf", "-Inf"}
+	for _, raw := range invalid {
+		t.Run("reject_"+raw, func(t *testing.T) {
+			clearEnvVars(t, allConfigEnvKeys...)
+			t.Setenv(EnvGatewayAPIKey, testSyntheticAPIKey)
+			t.Setenv(EnvOTelSampleRatio, raw)
+			if _, err := LoadGateway(); err == nil || !strings.Contains(err.Error(), EnvOTelSampleRatio) {
+				t.Fatalf("LoadGateway() err = %v, want field %s error for ratio %q", err, EnvOTelSampleRatio, raw)
+			}
+			if _, err := LoadWorker(); err == nil || !strings.Contains(err.Error(), EnvOTelSampleRatio) {
+				t.Fatalf("LoadWorker() err = %v, want field %s error for ratio %q", err, EnvOTelSampleRatio, raw)
 			}
 		})
 	}

@@ -4,7 +4,57 @@
 
 ## 待处理
 
-暂无。
+- R1-05（P2）：Gateway 根 Span 仍在请求解析与入口拒绝之后创建，HTTP 入口阶段覆盖不足；本轮确认契约缺口但涉及中间件/根 Trace 结构调整，未扩大实现范围，详见下方 R1 记录。
+
+## R1 · 工程正确性收尾
+
+### R1-01 · P1 · OTel SampleRatio 接受 NaN 违反 [0,1] 配置契约
+
+**状态**　已实际复现并修复（`798c367`）。
+
+**触发与复现**　在 [observability_test.go](../internal/config/observability_test.go) 的现有表驱动用例补充 `NaN` 并运行 `mise exec -- go test ./internal/config -run 'TestLoadGatewayAdminAndOTelValidation/OTel_采样比例NaN|TestOTelSampleRatioBoundariesForGatewayAndWorker/reject_NaN'`：修复前 `NaN` 被 `strconv.ParseFloat` 解析后绕过 `ratio < 0 || ratio > 1` 比较，`LoadGateway` 返回 `nil` 错误。
+
+**根因与修复**　[observability.go](../internal/config/observability.go) 的区间判断无法命中 NaN。`798c367` 增加 `math.IsNaN(ratio)` 拒绝条件，保持错误格式、默认值与其他校验不变；`TestOTelSampleRatioBoundariesForGatewayAndWorker` 覆盖 `0`/`0.5`/`1` 与 `-0.1`/`1.5`/`NaN`/`+Inf`/`-Inf`，并同时验证 Gateway 与 Worker 共用的 `loadOTelConfig` 路径。
+
+### R1-02 · P1 · Gateway Tracing 初始化晚于 ClientConn 创建且失败路径未回收资源
+
+**状态**　已静态确认真实顺序缺陷并通过定向测试修复（`4aa5cfc`）；后续按 OTel 实际行为修正了问题描述（不改变初始化顺序与回收实现）。
+
+**触发与影响**　`otelgrpc`（版本见 [go.mod](../go.mod)）的 `NewClientHandler` 在构造时读取 `otel.GetTracerProvider()` 与传播器；[main.go](../cmd/gateway/main.go) 原在 `runWithDeps` 中先执行 `registry.Reconcile` 创建静态 Worker `ClientConn`，后在 `serveGateway` 才调用 `InitTracing`，使 StatsHandler 的构造早于本轮 Tracing 配置；同时原 `InitTracing` 失败发生在 HTTP/admin/pprof Listener 已绑定之后且未关闭它们。核查 OTel Go v1.48 源码可知默认全局 `TracerProvider` 为委托式实现，首次 `SetTracerProvider` 会把先创建的 Tracer 委托到新 Provider，因此不能断言旧实现必然“永久绑定 noop”或必然丢失客户端 Span；顺序调整的目的是确保 StatsHandler 构造时即取得本轮配置的 Provider，并消除初始化失败时的 Listener 遗留。`InitTracing` 对配置校验通过的 `host:port` 使用 lazy `grpc.NewClient`，常规启动不能稳定触发失败，因此通过装配层 `initTracing` 测试缝验证失败与关闭路径。
+
+**修复与回归**　将 `InitTracing` 移至 `runWithDeps` 最前（早于 ClientConn、探测/发现与 Listener），以 defer 逆序保证正常停机在 HTTP 排空、Worker ClientConn 与调度器关闭之后再有界关闭 TracerProvider；删除 `serveGateway` 内重复初始化。新增测试覆盖：初始化失败时未创建客户端、未启动发现、未绑定 Listener；Tracing 早于客户端创建；后续 client/pprof Listener 绑定失败时已建 Listener、ClientConn 与 Tracing 均恰好回收一次；正常排空后 Tracing 在 Listener 与 ClientConn 关闭之后关闭。相关用例 `-race -count=3` 通过。
+
+### R1-03 · P1 · Gateway 请求根 Span 失败终态不完整且远程 HTTP 调用缺少上游 Span
+
+**状态**　已通过失败测试复现并修复（`4c83721`）。
+
+**触发与复现**　新增 [tracing_r1_test.go](../internal/gateway/tracing_r1_test.go) 使用 OTel `SpanRecorder` 覆盖 Unary/SSE：修复前正常 Unary、调度拒绝、实例查找失败、本地/远程后端失败、响应转换失败与请求超时均只有根 Span 基础属性，`outcome`/`error_code` 为空且状态未标记 Error；远程 Unary/SSE 无独立上游 Span。核实 `trace.SpanFromContext(rpcCtx)` 实际返回根 Span（`rpcCtx` 由 `traceCtx` 派生），SSE 既有 `settleOutcome` 已维持唯一结算路径。
+
+**修复与回归**　仅在非流式路径使用受控枚举 `outcome`/`error_code` 与 Error Status（504 归类 `expired`），客户端取消记录 `cancelled` 与系统故障区分；流式继续由 `serveStreamCompletion` 的 `settleOutcome` 唯一结算根 Span。远程 Unary 增加 `gateway.remote.generate`，远程 SSE 增加 `gateway.remote.stream` 且覆盖建连、响应头等待、全部 `Recv` 与关闭生命周期，不在收到响应头后提前结束。Span 只写既有池别名、操作、实例 ID、有限 outcome/error_code 与首内容事件，不写原始错误正文、API Key、提示词或模型输出；回归测试用敏感标记覆盖全部路径。相关用例 `-race -count=3` 通过。远程上游 Span 与下游交付终态的进一步分离见 R1-06。
+
+### R1-06 · P1 · 远程上游 Span 耗时与终态错误绑定下游交付
+
+**状态**　已通过失败测试复现并修复（`f68ef02`）。
+
+**触发与复现**　[router.go](../internal/gateway/router.go) 原对 `gateway.remote.generate` 使用 `defer remoteSpan.End()`，响应转换、JSON 编码与下游写入均计入上游 Span；[stream.go](../internal/gateway/stream.go) 原让 `gateway.remote.stream` 复用 `settleOutcome` 的下游交付终态，上游合法 final + EOF 后若 `[DONE]` 写入失败会把上游 Span 记为 `failed`，上游建流/Recv 错误也缺少 `error_code`。失败测试见 [tracing_r1_test.go](../internal/gateway/tracing_r1_test.go) `TestGatewayTracingRemoteUpstreamSpanLifecycle`：修复前分别报远程 Span 未在阻塞写前结束、`gateway.remote.stream outcome = failed, want completed`、上游错误 `error_code` 为空。
+
+**修复与回归**　远程 Unary 在调用返回并确定结果后立即结束上游 Span，再执行响应转换与写出；远程 SSE 增加独立 `finishUpstream`/`finishUpstreamAPIError` 生命周期，仅在上游建流、`Recv`、final + EOF 或协议错误边界结算，并保留 defer 兜底仅用于异常提前退出。合法 final + 正常 EOF 立即确认上游 `completed`，其后下游写入失败只影响根 Span；上游未完成时的客户端取消或下游写入失败记为 `cancelled`（预算耗尽为 `expired`），不误判为上游故障。Gateway 根 Span 仍仅由 `settleOutcome` 结算，Lease 释放、RPC context/deadline 与业务成功条件不变。新增测试覆盖阻塞下游写时上游 Span 已结束、DONE 写失败、远程建流/Recv 错误、下游提前失败与客户端取消。
+
+### R1-07 · P1 · 追踪测试阻塞点异常退出时泄漏 Handler goroutine 与 Lease
+
+**状态**　已确认测试缺陷并修复（`18693e5`）。
+
+**触发与复现**　[tracing_r1_test.go](../internal/gateway/tracing_r1_test.go) 原远程 SSE 生命周期测试在 `scriptedChunkStream` hook 中永久阻塞 `<-release`，若主测试在释放前 `t.Fatal`，Handler goroutine 不会退出并继续持有 Scheduler Lease；Unary/SSE 客户端取消测试也缺少异常路径的 Context 取消与 goroutine 等待。请求截止时间测试原使用 `30ms` 真实计时，慢调度或 `-race` 下可能在到达 Worker 前提前超时。
+
+**修复与回归**　阻塞 hook 同时响应显式放行与请求 Context 取消，并使用 `sync.Once` 防止重复 close；取消/阻塞用例注册 `t.Cleanup` 取消 Context、放行阻塞点并等待 Handler 有界退出，Cleanup 注册晚于 OTel Recorder 恢复，保证请求退出后才恢复全局 `TracerProvider`；`ctxBlockingStream` 使用 `sync.Once` 关闭进入信号。请求截止时间改用同步确认进入 Worker 后触发的手动 deadline 上下文，不再依赖短计时。相关用例 `-race -count=3` 通过。
+
+### R1-05 · P2 · Gateway 根 Span 仍在请求解析之后创建（保留风险）
+
+**状态**　静态审查与现有测试结构确认；本轮按范围记录，未修改中间件与根 Trace 结构。
+
+**触发与影响**　`gateway.chat_completions` 根 Span 在 `DecodeAndParseRequestWithPools`、早期超时检查、鉴权与入口限流之后创建。因此 401/429/400/404/413/读体超时/客户端读体取消等早期返回不产生根 Span；成功请求的根 Span 起始时间也晚于 HTTP 入口，未完整满足 SPEC 第 5 节“OTel 从 HTTP 入口覆盖调度等待、上游请求、首内容事件及结束”。
+
+**最小修复方向与成本**　需在既有 `requestIDAndEntryDeadlineMiddleware` 或新增局部入口阶段启动根 Span，将 Trace Context 写入请求上下文，并统一在请求结束时按现有有限错误码/outcome 结算早期拒绝与取消；同时保留 `/healthz`、404/405 与健康探测过滤。该改动会调整全局根 Span 生命周期和所有早期返回的终态归属，属于中间件/根 Trace 结构调整，后续独立任务评估。
 
 ## F2 · Kubernetes 自定义指标与 HPA
 
