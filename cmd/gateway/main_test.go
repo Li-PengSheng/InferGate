@@ -16,6 +16,7 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/config"
 	"github.com/Li-PengSheng/InferGate/internal/gateway"
+	"github.com/Li-PengSheng/InferGate/internal/observability"
 	"github.com/Li-PengSheng/InferGate/internal/scheduler"
 	"github.com/Li-PengSheng/InferGate/internal/workerclient"
 	"github.com/Li-PengSheng/InferGate/internal/workerregistry"
@@ -24,6 +25,13 @@ import (
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func stubTracing(t *testing.T, fn func(context.Context, observability.TracingConfig) (func(context.Context) error, error)) {
+	t.Helper()
+	orig := initTracing
+	initTracing = fn
+	t.Cleanup(func() { initTracing = orig })
 }
 
 func testGatewayConfig(addr string) config.GatewayConfig {
@@ -212,6 +220,20 @@ func TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce(t *testing.T
 	}
 
 	cfg := testGatewayConfig(rawLn.Addr().String())
+	var tracingShutdowns atomic.Int32
+	var shutdownAfterListenerClose, shutdownAfterClientClose atomic.Bool
+	stubTracing(t, func(context.Context, observability.TracingConfig) (func(context.Context) error, error) {
+		return func(context.Context) error {
+			tracingShutdowns.Add(1)
+			select {
+			case <-ln.closedCh:
+				shutdownAfterListenerClose.Store(true)
+			default:
+			}
+			shutdownAfterClientClose.Store(client.closeCount.Load() > 0)
+			return nil
+		}, nil
+	})
 	srvCtx, cancelSrv := context.WithCancel(context.Background())
 	serveErrCh := make(chan error, 1)
 	go func() {
@@ -300,6 +322,13 @@ func TestRunWithDepsDrainsInFlightThenClosesWorkerClientExactlyOnce(t *testing.T
 	}
 	if got := client.closeCount.Load(); got != 1 {
 		t.Fatalf("workerClient.Close() call count = %d, want exactly 1", got)
+	}
+	if got := tracingShutdowns.Load(); got != 1 {
+		t.Fatalf("tracing shutdown count = %d, want exactly 1", got)
+	}
+	if !shutdownAfterListenerClose.Load() || !shutdownAfterClientClose.Load() {
+		t.Fatalf("tracing shutdown must follow listener close (%v) and worker client close (%v)",
+			shutdownAfterListenerClose.Load(), shutdownAfterClientClose.Load())
 	}
 }
 
@@ -1021,5 +1050,145 @@ func TestRunWithDepsKubernetesDiscoveryStartFailureClosesListener(t *testing.T) 
 	}
 	if disc == nil || disc.startCount.Load() != 1 || disc.stopCount.Load() != 1 {
 		t.Fatalf("discovery lifecycle = %+v, want Start once and Stop once", disc)
+	}
+}
+
+func TestRunWithDepsTracingInitFailureSkipsAllResources(t *testing.T) {
+	// 触发条件：Tracing 初始化失败。
+	// 可观察结果：在创建 ClientConn、探测/发现任务与绑定任何 Listener 之前返回错误。
+	wantErr := errors.New("simulated tracing init failure")
+	var listenCalls, clientCalls, discoveryCalls atomic.Int32
+
+	origDiscovery := newWorkerDiscovery
+	t.Cleanup(func() { newWorkerDiscovery = origDiscovery })
+	stubTracing(t, func(context.Context, observability.TracingConfig) (func(context.Context) error, error) {
+		return nil, wantErr
+	})
+	newWorkerDiscovery = func(config.GatewayConfig, *workerregistry.Registry, *slog.Logger) (workerDiscovery, error) {
+		discoveryCalls.Add(1)
+		return &fakeWorkerDiscovery{}, nil
+	}
+
+	cfg := kubernetesTestGatewayConfig("127.0.0.1:18080")
+	err := runWithDeps(
+		context.Background(),
+		cfg,
+		func(string) (closableWorkerClient, error) {
+			clientCalls.Add(1)
+			return &orderTrackingWorkerClient{}, nil
+		},
+		func(string, string) (net.Listener, error) {
+			listenCalls.Add(1)
+			return nil, errors.New("listen must not be called after tracing init failure")
+		},
+		discardLogger(),
+		time.Second,
+	)
+	if !errors.Is(err, wantErr) || !strings.Contains(err.Error(), "init gateway tracing") {
+		t.Fatalf("runWithDeps() err = %v, want wrapped tracing init failure", err)
+	}
+	if listenCalls.Load() != 0 || clientCalls.Load() != 0 || discoveryCalls.Load() != 0 {
+		t.Fatalf("resources started after tracing failure: listen=%d client=%d discovery=%d",
+			listenCalls.Load(), clientCalls.Load(), discoveryCalls.Load())
+	}
+}
+
+func TestRunWithDepsTracingPrecedesClientCreationAndShutsDownOnFailure(t *testing.T) {
+	// 触发条件：Tracing 初始化成功后，后续 ClientConn 创建失败。
+	// 可观察结果：Tracing 早于 ClientConn 创建，且失败退出时 Tracing shutdown 恰好调用一次。
+	var tracingReady, clientSawTracing atomic.Bool
+	var shutdownCalls atomic.Int32
+	wantErr := errors.New("simulated client factory failure")
+
+	stubTracing(t, func(context.Context, observability.TracingConfig) (func(context.Context) error, error) {
+		tracingReady.Store(true)
+		return func(context.Context) error {
+			shutdownCalls.Add(1)
+			return nil
+		}, nil
+	})
+
+	err := runWithDeps(
+		context.Background(),
+		testGatewayConfig("127.0.0.1:18080"),
+		func(string) (closableWorkerClient, error) {
+			clientSawTracing.Store(tracingReady.Load())
+			return nil, wantErr
+		},
+		func(string, string) (net.Listener, error) {
+			t.Fatal("listen must not be called when client creation fails")
+			return nil, nil
+		},
+		discardLogger(),
+		time.Second,
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("runWithDeps() err = %v, want %v", err, wantErr)
+	}
+	if !clientSawTracing.Load() {
+		t.Fatal("Worker ClientConn created before tracing initialization")
+	}
+	if got := shutdownCalls.Load(); got != 1 {
+		t.Fatalf("tracing shutdown count = %d, want exactly 1", got)
+	}
+}
+
+func TestRunWithDepsTracingShutdownOnPProfListenFailureClosesSiblings(t *testing.T) {
+	// 触发条件：HTTP 与 admin Listener 已绑定，pprof Listener 绑定失败。
+	// 可观察结果：已绑定 Listener 与已建 Worker ClientConn 全部关闭，且 Tracing shutdown 恰好调用一次。
+	wantErr := errors.New("simulated pprof bind failure")
+	var listenCalls atomic.Int32
+	var listeners []*closeNotifyListener
+	client := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
+	var shutdownCalls atomic.Int32
+
+	stubTracing(t, func(context.Context, observability.TracingConfig) (func(context.Context) error, error) {
+		return func(context.Context) error {
+			shutdownCalls.Add(1)
+			return nil
+		}, nil
+	})
+
+	cfg := testGatewayConfig("127.0.0.1:18080")
+	cfg.AdminAddr = "127.0.0.1:18081"
+	cfg.PProf = config.PProfConfig{Enabled: true, Addr: "127.0.0.1:6060"}
+	err := runWithDeps(
+		context.Background(),
+		cfg,
+		func(string) (closableWorkerClient, error) { return client, nil },
+		func(_, _ string) (net.Listener, error) {
+			if listenCalls.Add(1) == 3 {
+				return nil, wantErr
+			}
+			raw, listenErr := net.Listen("tcp", "127.0.0.1:0")
+			if listenErr != nil {
+				t.Fatalf("listen tcp: %v", listenErr)
+			}
+			l := &closeNotifyListener{Listener: raw, closedCh: make(chan struct{})}
+			listeners = append(listeners, l)
+			t.Cleanup(func() { _ = l.Close() })
+			return l, nil
+		},
+		discardLogger(),
+		time.Second,
+	)
+	if !errors.Is(err, wantErr) || !strings.Contains(err.Error(), "listen gateway pprof http") {
+		t.Fatalf("runWithDeps() err = %v, want wrapped pprof listen failure", err)
+	}
+	if len(listeners) != 2 {
+		t.Fatalf("bound listeners = %d, want 2 before pprof failure", len(listeners))
+	}
+	for i, l := range listeners {
+		select {
+		case <-l.closedCh:
+		default:
+			t.Fatalf("listener %d was not closed after pprof bind failure", i)
+		}
+	}
+	if got := client.closeCount.Load(); got != 1 {
+		t.Fatalf("workerClient.Close() count = %d, want 1", got)
+	}
+	if got := shutdownCalls.Load(); got != 1 {
+		t.Fatalf("tracing shutdown count = %d, want exactly 1", got)
 	}
 }
