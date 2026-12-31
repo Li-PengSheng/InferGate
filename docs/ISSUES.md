@@ -48,22 +48,6 @@
 
 **修复与回归**　阻塞 hook 同时响应显式放行与请求 Context 取消，并使用 `sync.Once` 防止重复 close；取消/阻塞用例注册 `t.Cleanup` 取消 Context、放行阻塞点并等待 Handler 有界退出，Cleanup 注册晚于 OTel Recorder 恢复，保证请求退出后才恢复全局 `TracerProvider`；`ctxBlockingStream` 使用 `sync.Once` 关闭进入信号。请求截止时间改用同步确认进入 Worker 后触发的手动 deadline 上下文，不再依赖短计时。相关用例 `-race -count=3` 通过。
 
-### R1-06 · P1 · 远程上游 Span 耗时与终态错误绑定下游交付
-
-**状态**　已通过失败测试复现并修复（`f68ef02`）。
-
-**触发与复现**　[router.go](../internal/gateway/router.go) 原对 `gateway.remote.generate` 使用 `defer remoteSpan.End()`，响应转换、JSON 编码与下游写入均计入上游 Span；[stream.go](../internal/gateway/stream.go) 原让 `gateway.remote.stream` 复用 `settleOutcome` 的下游交付终态，上游合法 final + EOF 后若 `[DONE]` 写入失败会把上游 Span 记为 `failed`，上游建流/Recv 错误也缺少 `error_code`。失败测试见 [tracing_r1_test.go](../internal/gateway/tracing_r1_test.go) `TestGatewayTracingRemoteUpstreamSpanLifecycle`：修复前分别报远程 Span 未在阻塞写前结束、`gateway.remote.stream outcome = failed, want completed`、上游错误 `error_code` 为空。
-
-**修复与回归**　远程 Unary 在调用返回并确定结果后立即结束上游 Span，再执行响应转换与写出；远程 SSE 增加独立 `finishUpstream`/`finishUpstreamAPIError` 生命周期，仅在上游建流、`Recv`、final + EOF 或协议错误边界结算，并保留 defer 兜底仅用于异常提前退出。合法 final + 正常 EOF 立即确认上游 `completed`，其后下游写入失败只影响根 Span；上游未完成时的客户端取消或下游写入失败记为 `cancelled`（预算耗尽为 `expired`），不误判为上游故障。Gateway 根 Span 仍仅由 `settleOutcome` 结算，Lease 释放、RPC context/deadline 与业务成功条件不变。新增测试覆盖阻塞下游写时上游 Span 已结束、DONE 写失败、远程建流/Recv 错误、下游提前失败与客户端取消。
-
-### R1-07 · P1 · 追踪测试阻塞点异常退出时泄漏 Handler goroutine 与 Lease
-
-**状态**　已确认测试缺陷并修复（`18693e5`）。
-
-**触发与复现**　[tracing_r1_test.go](../internal/gateway/tracing_r1_test.go) 原远程 SSE 生命周期测试在 `scriptedChunkStream` hook 中永久阻塞 `<-release`，若主测试在释放前 `t.Fatal`，Handler goroutine 不会退出并继续持有 Scheduler Lease；Unary/SSE 客户端取消测试也缺少异常路径的 Context 取消与 goroutine 等待。请求截止时间测试原使用 `30ms` 真实计时，慢调度或 `-race` 下可能在到达 Worker 前提前超时。
-
-**修复与回归**　阻塞 hook 同时响应显式放行与请求 Context 取消，并使用 `sync.Once` 防止重复 close；取消/阻塞用例注册 `t.Cleanup` 取消 Context、放行阻塞点并等待 Handler 有界退出，Cleanup 注册晚于 OTel Recorder 恢复，保证请求退出后才恢复全局 `TracerProvider`；`ctxBlockingStream` 使用 `sync.Once` 关闭进入信号。请求截止时间改用同步确认进入 Worker 后触发的手动 deadline 上下文，不再依赖短计时。相关用例 `-race -count=3` 通过。
-
 ### R1-05 · P2 · Gateway 根 Span 仍在请求解析之后创建（保留风险）
 
 **状态**　静态审查与现有测试结构确认；本轮按范围记录，未修改中间件与根 Trace 结构。
