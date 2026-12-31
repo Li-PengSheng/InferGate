@@ -325,7 +325,10 @@ func serveStreamCompletion(
 	if modelAlias == "" {
 		modelAlias = cfg.Pool.ModelAlias
 	}
-	var outcomeSettled bool
+	var (
+		outcomeSettled bool
+		upstreamSpan   trace.Span
+	)
 	settleOutcome := func(outcome string) {
 		if outcomeSettled {
 			return
@@ -338,6 +341,9 @@ func serveStreamCompletion(
 				sp.SetStatus(otelcodes.Error, outcome)
 			}
 		}
+		if upstreamSpan != nil {
+			markSpanTerminal(upstreamSpan, outcome, "")
+		}
 	}
 	if openStream == nil {
 		settleOutcome(observability.StreamOutcomeFailed)
@@ -348,10 +354,18 @@ func serveStreamCompletion(
 		mapErr = MapGRPCError
 	}
 
+	// 远程 HTTP 调用没有 otelgrpc 自动埋点，由本协程持有独立上游 Span 覆盖建连、头部等待与完整 Recv 生命周期；
+	// 本地 gRPC 的上游 Span 由 otelgrpc StatsHandler 生成，不能在此重复创建。
+	streamCtx := rpcCtx
+	if !isLocalGRPC {
+		streamCtx, upstreamSpan = observability.Tracer().Start(rpcCtx, "gateway.remote.stream")
+		defer upstreamSpan.End()
+	}
+
 	// 重要边界：建流返回 err == nil 仅表示客户端建流成功，绝不提前提交 HTTP 200，
 	// 也不计作推理成功；上游参数校验、满载、排空或流内协议错误往往在首次 Recv() 才到达。
 	openStart := cfg.Now()
-	stream, err := openStream(rpcCtx)
+	stream, err := openStream(streamCtx)
 	if isLocalGRPC {
 		openOutcome := "ok"
 		if err != nil {
