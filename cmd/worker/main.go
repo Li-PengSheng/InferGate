@@ -1,15 +1,17 @@
 // Command worker 启动 InferGate 的 Worker 独立进程。
 //
-// A3 阶段职责边界：
-//   - 加载并校验 Worker 配置（管理 HTTP 地址、gRPC 地址、最大并发、Mock 时延、实例 ID 与停机预算）。
+// 职责边界：
+//   - 加载并校验 Worker 配置（管理 HTTP 地址、gRPC 地址、最大并发、Mock 时延、后端与 Ollama 选项、
+//     可选 GPU 显存保护、OTel、本地 pprof、实例 ID 与停机预算）。
 //   - 同时运行管理 HTTP（GET /healthz、/readyz、/metrics 与仅接受回环 RemoteAddr 的幂等 GET /drain，
-//     默认 :9091）与内部 gRPC 服务（Generate、GetStatus 及标准
+//     默认 :9091）与内部 gRPC 服务（Generate、GenerateStream、GetStatus 及标准
 //     grpc.health.v1.Health，默认 :50051）；仅做非阻塞本地并发准入，绝不维护第二层等待队列。
 //   - `worker drain` 子命令供 Kubernetes exec preStop 在容器内通过回环管理端口触发排空并立即退出。
 //   - 监听 SIGINT / SIGTERM 或任一服务运行期故障：先停新准入并置 gRPC Health 为 NOT_SERVING，
-//     在共享优雅排空预算内并发排空管理 HTTP 与 gRPC；超时进入有限的强制回收预算（取消执行器并
-//     调用 grpc.Server.Stop），保证完整停机过程严格受 ShutdownTimeout + forceReclaimTimeout
-//     约束，绝不进入无期限等待。
+//     在共享优雅排空预算（ShutdownTimeout）内并发排空管理 HTTP 与 gRPC；超时进入有限的强制回收预算
+//     （forceReclaimTimeout，取消执行器并调用 grpc.Server.Stop）。这两阶段预算只约束管理 HTTP 与
+//     内部 gRPC 服务停机；pprof 服务退出等待、GPU Sampler 等待与 Tracing 关闭各有独立预算，
+//     不承诺整个 Worker 进程在固定总时长内退出。
 package main
 
 import (
@@ -40,8 +42,10 @@ import (
 
 const (
 	serviceName = "worker"
-	// defaultForceReclaimTimeout 是优雅排空超时后触发强停、等待执行器响应取消与服务协程回收的最终预算。
-	// 完整停机最坏总时长严格有界：cfg.ShutdownTimeout + defaultForceReclaimTimeout（默认 5s + 2s = 7s）。
+	// defaultForceReclaimTimeout 是管理 HTTP 与内部 gRPC 优雅排空超时后触发强停、
+	// 等待执行器响应取消与服务协程回收的强制回收预算；与 cfg.ShutdownTimeout 分别约束这两个服务停机的两个阶段。
+	// 进程退出还包含 pprof 服务退出等待、GPU Sampler 独立等待与 Tracing 独立关闭预算，
+	// 不能把这些阶段之和视为整个进程严格固定的退出上界。
 	defaultForceReclaimTimeout = 2 * time.Second
 )
 
@@ -293,8 +297,8 @@ func runWithConfig(
 		}
 	}
 
-	// 阶段 5：双服务退出后取消采样协程并在有界预算内等待其退出及完成 Reader 关闭；
-	// 若超时则直接返回错误退出，不再同步调用 Reader.Close()，保证停机总时长严格有界。
+	// 阶段 5：双服务退出后取消采样协程并在独立有界预算内等待其退出及完成 Reader 关闭；
+	// 若超时则直接返回错误退出，不再同步调用 Reader.Close()，避免重新进入无界阻塞。
 	var samplerStopErr error
 	if gpuSampler != nil {
 		cancelSampler()
@@ -518,7 +522,8 @@ gracefulLoop:
 
 	// 停机步骤 4：阶段 B —— 有界强制回收与收尾（共享一个 forceCtx，时长为 forceReclaimTimeout）。
 	//   - 若阶段 A 两端均已在优雅预算内正常退出，此处仅作为 serveErrCh 回收的兜底上界（正常路径立即就绪）；
-	//   - 若优雅预算耗尽仍有服务未完成，则进入强制回收，总停机上界严格受 cfg.ShutdownTimeout + forceReclaimTimeout 约束。
+	//   - 若优雅预算耗尽仍有服务未完成，则进入强制回收；本函数内管理 HTTP 与内部 gRPC 的两阶段停机
+	//     受 cfg.ShutdownTimeout + forceReclaimTimeout 约束，不包含进程其他资源的独立关闭预算。
 	forceCtx, cancelForce := context.WithTimeout(context.Background(), forceReclaimTimeout)
 	defer cancelForce()
 

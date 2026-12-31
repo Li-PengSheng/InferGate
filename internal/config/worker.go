@@ -61,9 +61,9 @@ const (
 	DefaultWorkerMockDelay = time.Second
 	// DefaultWorkerShutdownTimeout 是 Worker 优雅停机的默认共享排空预算（默认 5s）。
 	DefaultWorkerShutdownTimeout = 5 * time.Second
-	// DefaultWorkerBackend 是 Worker 默认执行器模式（保留 A1–B1 默认离线可运行行为）。
+	// DefaultWorkerBackend 是 Worker 默认执行器模式（默认路径离线可运行，无需外部 Ollama 或 GPU）。
 	DefaultWorkerBackend = WorkerBackendMock
-	// DefaultWorkerOllamaBaseURL 是 Ollama 本地服务的默认 HTTP 地址（B2 工程初值）。
+	// DefaultWorkerOllamaBaseURL 是 Ollama 本地服务的默认 HTTP 地址。
 	DefaultWorkerOllamaBaseURL = "http://127.0.0.1:11434"
 	// DefaultWorkerGPUGuardEnabled 默认关闭显存保护，确保 Mock 与 CPU Ollama 无需 GPU 即可运行。
 	DefaultWorkerGPUGuardEnabled = false
@@ -84,7 +84,9 @@ type WorkerConfig struct {
 	MaxConcurrency int
 	// MockDelay 为 Mock 执行器模拟单次推理耗时的时长（默认 1s，必须 >= 0，零值表示立即返回）。
 	MockDelay time.Duration
-	// WorkerID 为当前 Worker 实例生命周期内固定不变的标识（未来 K8s 环境可由 Downward API 注入 Pod UID）。
+	// WorkerID 为当前 Worker 进程生命周期内固定不变的业务标识（GetStatus.worker_id）。
+	// 当前 kind 部署清单通过 Downward API 注入 metadata.name（Pod 名称），不保证跨 Pod 重建唯一；
+	// 它与 EndpointSlice 发现及实验对账使用的 Pod UID 属于不同标识，不能按跨重建唯一身份假设。
 	WorkerID string
 	// ShutdownTimeout 为收到停机信号后排空 HTTP 与 gRPC 在途请求的共享时间上限（默认 5s，必须 > 0）。
 	ShutdownTimeout time.Duration
@@ -229,7 +231,7 @@ func LoadWorker() (WorkerConfig, error) {
 	}, nil
 }
 
-// loadWorkerGPUGuardConfig 解析并校验 D1 GPU 显存保护配置。
+// loadWorkerGPUGuardConfig 解析并校验 GPU 显存保护配置。
 // 规则：
 //   - 默认关闭，Mock 与未启用保护的 CPU Ollama 路径完全不要求 GPU；
 //   - 启用保护时禁止与 mock 后端组合（SPEC 第 4 节：Mock 池不读取宿主 GPU），且必须显式提供 GPU UUID；

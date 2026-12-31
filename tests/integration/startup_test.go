@@ -1,5 +1,6 @@
 // Package integration 通过编译并启动真实的 Gateway 与 Worker 二进制，
-// 在真实 TCP 环回端口与操作系统信号上验证 A1 阶段的双进程启动、健康检查和优雅停机行为。
+// 在真实 TCP 环回端口与操作系统信号上验证两个进程的独立启动、环境变量隔离、配置校验失败、
+// 健康检查、端口占用失败与优雅停机行为。
 package integration
 
 import (

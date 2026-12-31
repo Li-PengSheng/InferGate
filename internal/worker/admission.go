@@ -62,10 +62,11 @@ func WithGPUGuard(guard *gpuguard.Guard) AdmissionOption {
 //   - 使用整型计数器仅占 O(1) 内存，即使配置大至 math.MaxInt32 也不会预分配等比例内存；
 //   - 锁内仅做内存状态读写，严禁在持锁期间执行 Mock、网络 I/O 或 RPC 调用。
 //
-// 状态组合语义（为后续 D1 GPU 显存保护预留清晰边界，不提前建立空框架）：
-//   - draining=false, accepting=true  ：正常运行，可接收新请求（瞬时满载时仍维持该组合）。
-//   - draining=false, accepting=false ：保留给 D1 资源保护暂停/样本过期状态（未停机但暂不接新流）。
-//   - draining=true,  accepting=false ：已进入停机排空，不可逆地停止接收新请求，等待在途归零。
+// 状态组合语义（accepting_requests 由 !draining 与 GPU Guard 状态共同决定）：
+//   - draining=false, accepting=true  ：正常运行，可接收新请求；普通并发满载时仍维持该组合。
+//   - draining=false, accepting=false ：未停机但 GPU Guard 处于 PAUSED 或 STALE 等资源保护状态，拒绝新请求。
+//   - draining=true,  accepting=false ：已进入停机排空，不可逆地停止接收新请求，等待在途归零；
+//     即使后续 GPU 样本恢复也不得重新变为 accepting=true。
 //   - draining=true,  accepting=true  ：非法组合，任何状态变更方法均不得产生此状态。
 type Admission struct {
 	mu             sync.Mutex

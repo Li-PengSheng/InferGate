@@ -43,7 +43,7 @@ type StreamEmitter func(chunk *inferencev1.GenerateChunk) error
 
 // StreamExecutor 定义 Worker 侧最小流式推理执行器接口，与 UnaryExecutor 解耦。
 //
-// 边界说明：不耦合 grpc.ServerStreamingServer，便于离线单测与后续 B2 Ollama 流式实现复用；
+// 边界说明：不耦合 grpc.ServerStreamingServer，便于离线单测与 Mock、Ollama 等流式执行器复用；
 // 执行器必须串行调用 emit 推送若干 DeltaChunk 与唯一 FinalChunk，仅当全部帧送出成功后返回 nil。
 type StreamExecutor interface {
 	GenerateStream(ctx context.Context, req *inferencev1.GenerateRequest, emit StreamEmitter) error
