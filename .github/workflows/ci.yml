@@ -7,6 +7,8 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
 
 permissions:
@@ -50,5 +52,36 @@ jobs:
           test "${mise_go}" = "${mod_go}"
           test "${mise_go}" = "${actual_go}"
 
+      # 在已验证的工具链环境中解析实际缓存目录；两个目录可能尚未创建。
+      - name: Resolve Go cache paths
+        id: go_cache
+        run: |
+          set -eu
+          go_version="$(go env GOVERSION)"
+          gomodcache="$(go env GOMODCACHE)"
+          gocache="$(go env GOCACHE)"
+          test -n "${go_version}"
+          mkdir -p "${gomodcache}" "${gocache}"
+          {
+            echo "go_version=${go_version}"
+            echo "gomodcache=${gomodcache}"
+            echo "gocache=${gocache}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # 只缓存 go env 返回的模块缓存与构建缓存；key 包含 runner.os、runner.arch、Go 版本与 go.mod/go.sum 哈希。
+      # restore-keys 只放宽依赖哈希，不跨操作系统、架构或 Go 版本恢复；不缓存 bin、源码、临时测试文件或凭据。
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.go_cache.outputs.gomodcache }}
+            ${{ steps.go_cache.outputs.gocache }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.go_version }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.go_version }}-
+
+      # 仅 CI 关闭 race 退出等待，减少多进程集成测试的固定退出时间；不修改 Makefile 的默认 make check/race。
       - name: Run repository checks
+        env:
+          GORACE: "atexit_sleep_ms=0"
         run: make check
