@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -70,7 +71,7 @@ func loadOTelConfig(defaultServiceName string) (OTelConfig, error) {
 		return OTelConfig{}, fmt.Errorf("%s: must be a float in [0.0, 1.0]", EnvOTelSampleRatio)
 	}
 	ratio, err := strconv.ParseFloat(ratioRaw, 64)
-	if err != nil || ratio < 0.0 || ratio > 1.0 {
+	if err != nil || math.IsNaN(ratio) || ratio < 0.0 || ratio > 1.0 {
 		return OTelConfig{}, fmt.Errorf("%s: must be a float in [0.0, 1.0]", EnvOTelSampleRatio)
 	}
 
