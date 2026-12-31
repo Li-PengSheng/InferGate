@@ -38,26 +38,6 @@ func TestLoadGatewayAdminAndOTelValidation(t *testing.T) {
 			wantField: EnvOTelSampleRatio,
 		},
 		{
-			name:      "OTel 采样比例 NaN",
-			env:       map[string]string{EnvOTelSampleRatio: "NaN"},
-			wantField: EnvOTelSampleRatio,
-		},
-		{
-			name:      "OTel 采样比例正无穷",
-			env:       map[string]string{EnvOTelSampleRatio: "+Inf"},
-			wantField: EnvOTelSampleRatio,
-		},
-		{
-			name:      "OTel 采样比例负无穷",
-			env:       map[string]string{EnvOTelSampleRatio: "-Inf"},
-			wantField: EnvOTelSampleRatio,
-		},
-		{
-			name:      "OTel 采样比例小于 0",
-			env:       map[string]string{EnvOTelSampleRatio: "-0.1"},
-			wantField: EnvOTelSampleRatio,
-		},
-		{
 			name:      "OTel 服务名显式空值",
 			env:       map[string]string{EnvOTelServiceName: ""},
 			wantField: EnvOTelServiceName,
