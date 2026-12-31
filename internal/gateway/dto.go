@@ -455,7 +455,7 @@ func validateAndConvertDTO(dto *ChatCompletionRequest, requestID string, pools m
 	}
 
 	// 按 SPEC 约定，在确定目标模型池之后一次性解析最终生效的 max_tokens，
-	// 后续工作量预算（C3）、RPC/HTTP 传输与后端执行共用该唯一值，不静默截断也不重复计算。
+	// RPC/HTTP 传输与后端执行共用该唯一值，不静默截断也不重复计算。
 	effectiveMaxTokens, apiErr := resolveMaxTokens(dto.MaxTokens, matchedPool.StaticPoolConfig)
 	if apiErr != nil {
 		return ParsedRequest{}, apiErr

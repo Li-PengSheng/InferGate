@@ -38,8 +38,8 @@ const (
 	ctxKeyMetricsObj    = "infergate.metrics_obj"
 )
 
-// ClientIdentity 描述静态 Bearer 鉴权后绑定的调用方身份与默认优先级。
-// A4 仅实现单个静态密钥到普通优先级的映射，为后续 C 阶段多密钥优先级调度保留演进边界。
+// ClientIdentity 描述静态 Bearer 鉴权后绑定的调用方身份与优先级。
+// 当前唯一静态密钥映射为普通优先级；Priority 字段尚未被调度策略消费，不承诺多密钥优先级调度。
 type ClientIdentity struct {
 	ID       string
 	Priority string
@@ -84,7 +84,7 @@ type RouterConfig struct {
 	// HealthReporter 可选；在本地 Worker RPC 返回真实可用性故障时先于 Lease.Release 同步隔离实例。
 	HealthReporter InstanceHealthReporter
 	// Scheduler 负责所有已注册模型池的单层有界 FIFO 排队、池并发上限与实例 local_reserved 原子预留。
-	// 由调用方（cmd/gateway）持有其完整生命周期并在停机时关闭；取代旧 B2 独立的 RemoteLimiter，杜绝双重容量控制。
+	// 本地与远程池共用这一容量控制来源，不另设独立的远程入口限流器；由调用方（cmd/gateway）持有其完整生命周期并在停机时关闭。
 	Scheduler *scheduler.Scheduler
 	// RemotePool 可选远程 OpenAI 兼容池配置；非 nil 时必须同时提供 RemoteClient，
 	// 且 RemotePool.ModelAlias 必须在 Scheduler 中注册并不得与本地 Pool.ModelAlias 冲突。
@@ -231,8 +231,9 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		})
 	})
 
-	// /healthz 仅表示进程存活（与 A1 契约一致），不校验 Bearer，也不消耗业务入口 Handler 名额。
-	// C1 暂不提供 /readyz（D1 实现动态实例健康就绪检查后再接入）。
+	// /healthz 仅表示进程存活，不校验 Bearer，也不消耗业务入口 Handler 名额。
+	// Gateway 当前未注册 SPEC 契约中的调度就绪接口 /readyz，仅提供存活检查；
+	// 该缺口不能视为已满足契约，不能用 /healthz 冒充调度就绪。
 	engine.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "ok",

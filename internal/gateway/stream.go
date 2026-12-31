@@ -301,7 +301,8 @@ func (w *sseStreamWriter) clearWriteDeadlineOnCleanExit() {
 // 本地 gRPC Worker 流与远程 OpenAI 兼容 HTTP 流共用同一状态机与错误/背压/写超时保护。
 //
 // 生命周期与资源归属：
-//   - 外层 entryHandlerLimitMiddleware（及远程池的 RemoteLimiter）持有并发名额直到本函数返回；
+//   - 外层 entryHandlerLimitMiddleware 持有入口 Handler 名额直到本函数返回；调度器 Lease 由请求 Handler 持有，
+//     在本函数及调用方错误处理/响应写出全部返回后通过唯一 defer 释放；
 //   - 若 openStream 返回的流实现了 io.Closer（如远程 HTTP 响应体封装），本函数通过 defer Close()
 //     确保正常结束、上游报错、下游写失败或客户端取消时均可靠关闭底层响应体；
 //   - 本函数通过调用方传入的 cancelRPC 在任一错误、协议违约或下游写失败时立即取消上游流，

@@ -1,14 +1,15 @@
 // Command gateway 启动 InferGate 的 Gateway 独立进程。
 //
-// 当前阶段职责边界：
+// 职责边界：
 //   - 从环境变量加载并校验 Gateway 启动配置（监听地址、入口 Handler 上限、静态 Bearer 密钥、
-//     静态初始 Worker 实例列表、静态模型别名映射、max_tokens 边界、请求总超时与 SSE 安全上限）。
+//     静态初始 Worker 实例列表、模型别名映射、max_tokens 边界、请求总超时、SSE 安全上限与远程池配置）。
 //   - 使用 gin.New() 挂载 GET /healthz（存活检查）与 POST /v1/chat/completions（非流式 Unary 与流式 SSE），
-//     复用 internal/httpserver.Serve 管理 HTTP 监听与优雅停机，不伪造 /readyz 就绪状态。
+//     复用 internal/httpserver.Serve 管理 HTTP 监听与优雅停机；当前未实现契约中的 /readyz。
 //   - 由 internal/workerregistry 为每个已注册 Worker 实例创建并复用唯一 grpc.ClientConn（同一连接承载
 //     Generate、GenerateStream、Health.Check 与 GetStatus），运行连续两次健康确认与 5 秒过期停派；
-//     runWithDeps 统一持有 Registry 生命周期：启动中途失败立即释放本批已建连接，正常停机按
-//     “停派 -> 停探测 -> 排空在途请求 -> 等待最后 Lease 并关闭 ClientConn”顺序收口，并为后续动态实例协调保留单一入口。
+//     静态配置与 Kubernetes EndpointSlice 动态发现共用同一 Registry 协调入口。
+//   - runWithDeps 统一持有 Registry 生命周期：启动中途失败立即释放本批已建连接，正常停机按
+//     “停派 -> 停探测 -> 排空在途请求 -> 等待最后 Lease 并关闭 ClientConn”顺序收口。
 package main
 
 import (
@@ -228,7 +229,7 @@ func runWithDeps(
 		}
 	}()
 
-	// 阶段 2b：创建动态实例协调器，它是全部 Worker ClientConn、健康探测与解析映射的唯一所有者。
+	// 创建实例协调器 Registry，它是全部 Worker ClientConn、健康探测与解析映射的唯一所有者。
 	registry, err := workerregistry.New(workerregistry.Config{
 		Scheduler:     sched,
 		NewClient:     newClient,
@@ -246,7 +247,7 @@ func runWithDeps(
 		}
 	}()
 
-	// 阶段 2c：同步启动时的静态 Worker 期望集合；后续动态发现复用同一 Reconcile 入口。
+	// 登记启动时的静态 Worker 期望集合；Kubernetes 动态发现复用同一 Reconcile 入口。
 	desired := make([]workerregistry.Instance, 0, len(workers))
 	for _, w := range workers {
 		desired = append(desired, workerregistry.Instance{ID: w.ID, Addr: w.Addr, Capacity: w.Capacity})
@@ -255,7 +256,7 @@ func runWithDeps(
 		return fmt.Errorf("init worker registry desired instances: %w", err)
 	}
 
-	// 阶段 2c2：kubernetes 发现仅创建对象；首次 informer 同步与协调在 Registry.Start 之后执行。
+	// Kubernetes 发现此处仅创建对象；首次 informer 同步与协调在 Registry.Start 之后执行。
 	// defer 顺序保证停机时先停发现器（等待协调循环退出），再由 Registry.Close 回收连接。
 	var discovery workerDiscovery
 	if cfg.DiscoveryMode == config.DiscoveryModeKubernetes {
@@ -267,7 +268,7 @@ func runWithDeps(
 		defer discovery.Stop()
 	}
 
-	// 阶段 2d：若配置了可选远程兼容池，创建复用的远程 HTTP 客户端并登记排空后唯一清理入口。
+	// 若配置了可选远程兼容池，创建复用的远程 HTTP 客户端并登记排空后唯一清理入口。
 	var remoteClient closableRemoteClient
 	if cfg.Remote != nil {
 		rc, err := backend.NewOpenAICompatClient(cfg.Remote.BaseURL, cfg.Remote.APIKey)
@@ -282,7 +283,7 @@ func runWithDeps(
 		}()
 	}
 
-	// 阶段 2e：创建 Gateway 独立 Prometheus Registry（queue_depth / inflight 直读 sched 快照）。
+	// 创建 Gateway 独立 Prometheus Registry（queue_depth / inflight 直读 sched 快照）。
 	gwMetrics, err := observability.NewGatewayMetrics(sched)
 	if err != nil {
 		return fmt.Errorf("init gateway metrics: %w", err)

@@ -261,7 +261,7 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 	// 覆盖 B3-T07（远程 Unary 取消）、B3-T08（远程 Stream 首帧前/后取消）、
 	// B3-T09（远程 Unary 超时）、B3-T10（远程 Stream 首帧前/后超时）：
 	// 全程使用真实 TCP Gateway + 真实 OpenAICompatClient + 受控 httptest 远程上游，
-	// Worker 保持离线桩，直接核对 HandlerLimiter 与 RemoteLimiter 双端名额精确归零。
+	// Worker 保持离线桩，直接核对入口 HandlerLimiter 与调度器远程池运行名额及 Lease 精确归零。
 	t.Run("B3-T07_B3-T08 远程 Unary 与 Stream 各阻塞阶段客户端主动取消", func(t *testing.T) {
 		cases := []struct {
 			name           string

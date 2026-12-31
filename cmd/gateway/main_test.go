@@ -761,9 +761,9 @@ func TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce(t *testing.T)
 }
 
 func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testing.T) {
-	// P1-03 / D2-T03：直接在生产装配路径 runWithDeps 与 staticWorkerResolver 上验证：
+	// P1-03 / D2-T03：直接在生产装配路径 runWithDeps 与 workerregistry.Registry 上验证：
 	//   1. 第一条连接创建成功、第二条创建失败时，第一条必须关闭恰好一次；
-	//   2. 未知实例 ID 在 staticWorkerResolver.Resolve 中绝不回退默认 Worker；
+	//   2. 未知实例 ID 在 workerregistry.Registry.Resolve 中绝不回退默认 Worker；
 	//   3. 双实例正常启动、按实例复用客户端并在停机后全部关闭恰好一次。
 	t.Run("部分初始化失败立即关闭已建连接恰好一次", func(t *testing.T) {
 		clientA := &orderTrackingWorkerClient{closeCh: make(chan struct{})}
