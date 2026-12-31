@@ -1,6 +1,6 @@
-# F1：kind 与 EndpointSlice 动态 Worker 验收
+# Kind 独立实验集群：F1 EndpointSlice 与 F2 监控
 
-本目录提供可重建的 kind 单节点集群、固定版本清单、受限 RBAC 与实验用清单。**只用于 F1 的人工验收**，不接入默认 CI，也不包含 F2 的 ServiceMonitor、Prometheus Adapter 或 HPA。
+本目录提供可重建的 kind 单节点集群、固定版本清单、受限 RBAC 与实验用清单，用于 F1 与 F2 的人工验收；F2 的 Helm values、ServiceMonitor、Adapter 规则/APIService 与 HPA 清单位于 [deploy/monitoring](../monitoring/)。不接入默认 CI；F3 尚未实现。
 
 ## 固定版本
 
@@ -12,8 +12,11 @@
 | client-go / api / apimachinery | `v0.37.0`（三条模块版本一致） |
 | 应用镜像 | `infergate:kind-f1-v1`（本地构建并 `kind load`） |
 | Gateway / Worker 并发 | Gateway 本地池 16；每个 Mock Worker 4 |
+| Helm | `v3.22.2`（linux-amd64，tarball SHA256 `ceb5ab7b…9ffd`） |
+| kube-prometheus-stack | Chart `96.14.0`（appVersion `v0.96.0`）；Prometheus `v3.17.0-distroless`、Operator/config-reloader `v0.96.0`（Chart tgz SHA256 `a4258567…d2f03`） |
+| prometheus-adapter | Chart `5.5.0`（appVersion `v0.12.0`）；镜像 `v0.12.0`（Chart tgz SHA256 `1d65b202…f4847df`） |
 
-完整值与官方下载地址在 [versions.env](versions.env)。镜像 digest 由 kind v0.33.0 发布说明提供。
+完整值与官方下载地址在 [versions.env](versions.env)；F2 的固定版本在 [deploy/monitoring/versions.env](../monitoring/versions.env) 与 values 文件中，验收记录见 [docs/verification/F2.md](../../docs/verification/F2.md)。镜像 digest 由 kind v0.33.0 发布说明提供。
 
 ## 安装固定版本用户级工具
 
@@ -31,6 +34,17 @@ install -m 0755 /tmp/kind ~/.local/bin/kind
 rm -f /tmp/kubectl /tmp/kind
 kubectl version --client
 kind version
+```
+
+Helm 不在 `mise` 管理中；F2 使用 `v3.22.2`，安装与校验如下（假设 `~/.local/bin` 已在 PATH）：
+
+```bash
+set -euo pipefail
+curl -fsSLo /tmp/helm-v3.22.2-linux-amd64.tar.gz https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz
+echo "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd  /tmp/helm-v3.22.2-linux-amd64.tar.gz" | sha256sum -c -
+tar -xzf /tmp/helm-v3.22.2-linux-amd64.tar.gz -C /tmp
+install -m 0755 /tmp/linux-amd64/helm ~/.local/bin/helm
+helm version --short
 ```
 
 ## 创建与清理
@@ -51,6 +65,18 @@ export KUBECONFIG="$HOME/.kube/infergate-f1.kubeconfig"
 export CTX=kind-infergate-f1
 kubectl --context "$CTX" -n infergate get pods -o wide
 ```
+
+F2 监控栈复用同一专用集群与 kubeconfig/context（不操作默认 kubeconfig）：`monitoring-up.sh` 安装/升级固定 Chart 并应用 Worker ServiceMonitor，**不启用 HPA**；`monitoring-down.sh` 卸载监控并删除 `monitoring` namespace，保留 cluster-scoped CRD，不自动删除 HPA。HPA 仅通过下面的独立清单启停：
+
+```bash
+./deploy/kind/monitoring-up.sh
+kubectl --context "$CTX" apply -f deploy/monitoring/manifests/20-worker-hpa.yaml
+kubectl --context "$CTX" delete -f deploy/monitoring/manifests/20-worker-hpa.yaml
+# 卸载监控；完整集群清理仍由 down.sh 执行：
+./deploy/kind/monitoring-down.sh
+```
+
+两个脚本均有显式超时与失败诊断；清理顺序与真实失败修复见 [docs/verification/F2.md](../../docs/verification/F2.md) 第 4.3 节。
 
 ## 实验访问方式
 
@@ -82,7 +108,14 @@ kubectl --context "$CTX" -n infergate port-forward pod/<worker-pod> 19091:9091
 curl -sS http://127.0.0.1:19091/metrics | grep -E 'mock_worker_(active_requests|requests)'
 ```
 
-完整实验步骤、原始证据位置与结论见 [docs/verification/F1.md](../../docs/verification/F1.md)。
+F2 监控链路可从 Prometheus 与 Custom Metrics API 读取（相关 Service 均为 ClusterIP，仅集群内或 API proxy/本地 port-forward 访问）：
+
+```bash
+kubectl --context "$CTX" get --raw '/api/v1/namespaces/monitoring/services/infergate-monitoring-prometheus:9090/proxy/api/v1/query?query=mock_worker_active_requests'
+kubectl --context "$CTX" get --raw '/apis/custom.metrics.k8s.io/v1beta2/namespaces/infergate/pods/*/mock_worker_active_requests'
+```
+
+完整实验步骤、原始证据位置与结论见 [docs/verification/F1.md](../../docs/verification/F1.md)；F2 见 [docs/verification/F2.md](../../docs/verification/F2.md)。
 
 ## 清单范围与边界
 
@@ -91,5 +124,10 @@ curl -sS http://127.0.0.1:19091/metrics | grep -E 'mock_worker_(active_requests|
 - `manifests/15-secret.yaml`：仅含本地演示用合成 API Key，不是真实凭据。
 - `manifests/20-worker.yaml`：Worker Deployment/Service、`/readyz` readiness、`/healthz` liveness、`preStop` 以 `exec` 执行 `/usr/local/bin/worker drain`（容器内回环触发幂等 `/drain`）、`terminationGracePeriodSeconds: 30` 与 10s 优雅排空预算；管理端口不进入 Service。`/drain` 仅接受回环 `RemoteAddr`，非本地请求即使伪造 `X-Forwarded-For` 也返回 403。
 - `manifests/30-gateway.yaml`：Gateway Deployment/Service、固定 1 副本、本地池 16、每实例容量 4、ServiceAccount/RoleBinding、独立探针；不配置 HPA。
+- [deploy/monitoring](../monitoring/)：`kube-prometheus-stack-values.yaml`（轻量 Operator + Prometheus，显式固定镜像标签）、`prometheus-adapter-values.yaml`（仅 `mock_worker_active_requests` 规则与 v1beta2 APIService 补充）、`manifests/00-namespace.yaml`、`manifests/10-worker-servicemonitor.yaml`（复用 Worker Service 的 `targetPort: 9091`）与 `manifests/20-worker-hpa.yaml`；完整固定版本在 `versions.env`。
+- `monitoring-up.sh` / `monitoring-down.sh`：沿用专用 kubeconfig/context，Chart 固定 `kube-prometheus-stack 96.14.0` 与 `prometheus-adapter 5.5.0`；监控只在 `monitoring` namespace 部署 Operator、Prometheus 与 Adapter，不部署 Grafana、Alertmanager、node-exporter 或 kube-state-metrics；所有监控 Service 为 ClusterIP，无 NodePort/LoadBalancer/Ingress，管理端口不经 Service/宿主机暴露。
+- F2 HPA 只针对 `mock-llm-worker` Deployment（`autoscaling/v2`、min 1、max 4、Pods 指标 `mock_worker_active_requests`、AverageValue 3、scaleDown 稳定窗口 120 秒）；无 Gateway HPA，无 CPU/内存指标。F3 的 Gateway 队列/拒绝指标 ServiceMonitor 尚未预配。
+- Gateway ServiceAccount 权限保持不变；Worker `automountServiceAccountToken: false`；监控准入不扩大应用侧权限。
+- F2 已实现并完成独立 kind 实机验收记录，但尚未审查/合并，ROADMAP 的 F2 未勾选；首次清理发现的 Prometheus CR finalizer 残留已在 `c3def50` 修复并有真实复测记录（见 `docs/verification/F2.md` 与 `docs/ISSUES.md` F2-01）。
 - Worker 发现限定 IPv4 与命名端口 `grpc`；IPv6、未就绪、terminating、缺少 targetRef/UID 或冲突端点的保守处理见实现与验证文档。
 - 单控制面 kind 集群用于验证生命周期；watch 断线重连仅由 fake client 测试覆盖，不等同于真实集群网络中断实验。

@@ -6,6 +6,34 @@
 
 暂无。
 
+## F2 · Kubernetes 自定义指标与 HPA
+
+### F2-01 · P2 · 监控卸载时 Prometheus CR finalizer 残留导致 Helm 卸载超时
+
+**状态**　已在独立 kind 实际复现、修复并验证（`c3def50`），待 GPT 审查。
+
+**触发与复现**　首次执行 [deploy/kind/monitoring-down.sh](../deploy/kind/monitoring-down.sh) 时，`helm uninstall infergate-monitoring --wait --timeout 5m` 返回 `uninstallation completed with 1 error(s): context deadline exceeded`；`monitoring` namespace、Prometheus CR、StatefulSet 与 Prometheus Pod 均保留。残留 Prometheus CR 已带 `deletionTimestamp`，finalizer 为 `monitoring.coreos.com/status-cleanup`，而 Operator Deployment 已不存在。记录见证据 `cleanup/monitoring-down.txt`、`cleanup/leftovers-after-timeout.txt`、`cleanup/stuck-prometheus-cr.yaml`。
+
+**根因与修复**　kube-prometheus-stack 卸载会同时删除 Operator 与 Prometheus CR；CR 的 finalizer 由 Operator 移除。Operator 先退出后 finalizer 无法清理，Helm `--wait` 超时并阻断后续 namespace 删除。`c3def50` 将 `monitoring-down.sh` 改为先删除 Prometheus CR 并等待其消失，再卸载 KPS；若重跑时 Operator 已缺失，先清空该 CR 的 finalizer 再删除，同时增加失败诊断 trap。cluster-scoped CRD 仍按既有约定保留，由 `deploy/kind/down.sh` 删除整个专用集群时清理。
+
+**验证**　对首次失败后的残留状态重跑修复脚本成功（清除 finalizer、删除 CR、卸载 release、删除 namespace，约 7 秒）；重新执行 `monitoring-up.sh` 后再走正常卸载顺序也成功。证据：`cleanup/monitoring-down-retry.txt`、`cleanup/monitoring-down-normal.txt`、`cleanup/monitoring-up-for-cleanup-test.txt`；完整验收见 [docs/verification/F2.md](verification/F2.md) 4.3。
+
+### F2-02 · 观察项 · HPA 通过 discovery 选择 `custom.metrics.k8s.io` 版本
+
+**状态**　已在真实 kind 实测确认；仅涉及部署配置（`97e8b5c`），未修改生产代码或依赖，待 GPT 审查。
+
+**触发与验证**　官方 prometheus-adapter Chart `5.5.0` 只创建 `v1beta1.custom.metrics.k8s.io`；F2 values 通过 Chart 支持的 `extraManifests` 额外创建 `v1beta2.custom.metrics.k8s.io`（后端仍为同一官方 adapter Service）。两个 APIService 均 Available，`/apis/custom.metrics.k8s.io` 的首选版本为 v1beta2，逐 Pod raw 查询正常。主验收后临时删除 v1beta2 APIService：API group 只剩 v1beta1，v1beta2 raw 查询返回 NotFound；此时创建临时 HPA 并等待 40 秒，状态仍为 `ScalingActive=True` 且 `currentMetrics` 存在（值 0），说明 Kubernetes 1.37 HPA 客户端按 discovery 选择 v1beta1 仍可工作。随后删除临时 HPA 并重跑 `monitoring-up.sh`，两个 APIService 恢复 Available。
+
+**结论**　补充 v1beta2 让 HPA 使用 `custom.metrics.k8s.io` 的首选版本；这不是修复 v1beta1-only 时必然失败的故障。若未来要缩小集群 API 面，可移除该 extraManifest，但必须重新验证 HPA 与逐 Pod 查询。证据：`hpa/v1beta2-gap/*`、`deploy/custom-metrics-api-group.json`、`deploy/custom-metrics-v1beta2-resources.json`、`deploy/t01-readiness.txt`。
+
+### F2-03 · 已知限制 · namespace 映射不聚合，已删除 Pod 的自定义指标短时仍可能返回
+
+**状态**　已在真实 kind 观测并记录；不修改产品代码；F3 使用逐 Pod 指标时需遵守该口径。
+
+**表现与边界**　Adapter 规则同时把 `namespace`、`pod` 映射到 Kubernetes 资源，但 `metricsQuery` 不做聚合。多 Pod 时 namespace 级自定义指标查询返回单个 namespace 对象值，未做跨 Pod 求和；HPA 只使用 `Pods` 资源，不使用 namespace 级值。删除 Pod 后，Prometheus 的 TSDB series index 仍保留旧序列元数据，逐 Pod 自定义指标路径在 Prometheus 序列失效前仍可能返回旧值（本次删除后约 8.2 秒报错）；Prometheus 即时查询约 7.8 秒内停止返回旧序列，Adapter 的 `pods/*` 列表约 1.6 秒内移除旧 Pod。HPA 的 `currentMetrics` 只包含当前 Pod 集合。
+
+**证据**　`metrics/namespace-level-probe.txt`、`metrics/t05-observe.jsonl`、`metrics/t05-analysis.json`、`metrics/t04-analysis.json`；完整结果见 [docs/verification/F2.md](verification/F2.md) 5.4、5.5 与第 6 节。
+
 ## F1 · 动态 Worker 实例生命周期
 
 ### F1-01 · P1 · 新增连接失败阻止已移除旧实例停派
