@@ -213,12 +213,45 @@ func (c *tracingRemoteClient) GenerateStream(ctx context.Context, req *inference
 	return c.streamFn(ctx, req, includeUsage)
 }
 
+type unaryTraceExpectation struct {
+	status    int
+	outcome   string
+	errorCode string
+	remote    bool
+	verify    func(t *testing.T, recorder *tracetest.SpanRecorder, root trace.ReadOnlySpan)
+	secrets   []string
+}
+
+// assertSynchronousUnaryTrace 统一同步 Unary 追踪用例的请求执行、响应状态、根/远程 Span 抽取与敏感内容校验；
+// 异步取消、截止时间及流式场景保持独立，避免把不同同步条件塞入通用测试框架。
+func assertSynchronousUnaryTrace(t *testing.T, router http.Handler, model string, want unaryTraceExpectation) {
+	t.Helper()
+	recorder := installTracingRecorder(t)
+	rec := newDeadlineRecorder()
+	router.ServeHTTP(rec, tracingChatRequest(context.Background(), model))
+	if rec.Code != want.status {
+		t.Fatalf("status = %d, want %d body=%s", rec.Code, want.status, rec.Body.String())
+	}
+	root := endedSpanByName(t, recorder, "gateway.chat_completions")
+	assertUnaryRootOutcome(t, root, want.outcome, want.errorCode)
+	if want.remote {
+		remoteSpan := endedSpanByName(t, recorder, "gateway.remote.generate")
+		assertUnaryRootOutcome(t, remoteSpan, want.outcome, want.errorCode)
+		if remoteSpan.Parent().SpanID() != root.SpanContext().SpanID() {
+			t.Fatal("gateway.remote.generate parent is not root span")
+		}
+	}
+	if want.verify != nil {
+		want.verify(t, recorder, root)
+	}
+	secrets := append([]string{tracingSecretPrompt, testRouterAPIKey}, want.secrets...)
+	assertNoSensitiveSpanContent(t, recorder, secrets...)
+}
+
 func TestGatewayTracingUnaryTerminalOutcomes(t *testing.T) {
 	const rootSpanName = "gateway.chat_completions"
 
 	t.Run("正常 Unary", func(t *testing.T) {
-		recorder := installTracingRecorder(t)
-		sched := newTestLocalScheduler(t, 4)
 		worker := &fnUnaryWorker{fn: func(_ context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 			out := tracingSecretOutput
 			return &inferencev1.GenerateResponse{
@@ -227,23 +260,21 @@ func TestGatewayTracingUnaryTerminalOutcomes(t *testing.T) {
 				FinishReason: "stop",
 			}, nil
 		}}
-		router := newTracingLocalRouter(t, sched, fixedWorkerResolver(worker, nil))
-		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(context.Background(), "mock-chat"))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200 body=%s", rec.Code, rec.Body.String())
-		}
-		root := endedSpanByName(t, recorder, rootSpanName)
-		assertUnaryRootOutcome(t, root, "completed", "")
-		wait := endedSpanByName(t, recorder, "gateway.scheduler.wait")
-		if wait.Parent().SpanID() != root.SpanContext().SpanID() {
-			t.Fatal("gateway.scheduler.wait parent is not root span")
-		}
-		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
+		router := newTracingLocalRouter(t, newTestLocalScheduler(t, 4), fixedWorkerResolver(worker, nil))
+		assertSynchronousUnaryTrace(t, router, "mock-chat", unaryTraceExpectation{
+			status:  http.StatusOK,
+			outcome: "completed",
+			verify: func(t *testing.T, recorder *tracetest.SpanRecorder, root trace.ReadOnlySpan) {
+				wait := endedSpanByName(t, recorder, "gateway.scheduler.wait")
+				if wait.Parent().SpanID() != root.SpanContext().SpanID() {
+					t.Fatal("gateway.scheduler.wait parent is not root span")
+				}
+			},
+			secrets: []string{tracingSecretOutput},
+		})
 	})
 
 	t.Run("调度失败", func(t *testing.T) {
-		recorder := installTracingRecorder(t)
 		sched, err := scheduler.New(scheduler.Config{
 			Pools: []scheduler.PoolConfig{{
 				Name:             "mock-chat",
@@ -258,64 +289,48 @@ func TestGatewayTracingUnaryTerminalOutcomes(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = sched.Close() })
 		router := newTracingLocalRouter(t, sched, fixedWorkerResolver(&stubWorkerClient{}, nil))
-		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(context.Background(), "mock-chat"))
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("status = %d, want 503 body=%s", rec.Code, rec.Body.String())
-		}
-		root := endedSpanByName(t, recorder, rootSpanName)
-		assertUnaryRootOutcome(t, root, "failed", "worker_unavailable")
-		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, testRouterAPIKey)
+		assertSynchronousUnaryTrace(t, router, "mock-chat", unaryTraceExpectation{
+			status:    http.StatusServiceUnavailable,
+			outcome:   "failed",
+			errorCode: "worker_unavailable",
+		})
 	})
 
 	t.Run("Worker 实例查找失败", func(t *testing.T) {
-		recorder := installTracingRecorder(t)
-		sched := newTestLocalScheduler(t, 4)
-		router := newTracingLocalRouter(t, sched, &mapWorkerResolver{workers: map[string]stubWorkerPair{}})
-		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(context.Background(), "mock-chat"))
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500 body=%s", rec.Code, rec.Body.String())
-		}
-		root := endedSpanByName(t, recorder, rootSpanName)
-		assertUnaryRootOutcome(t, root, "failed", "worker_instance_not_found")
+		router := newTracingLocalRouter(t, newTestLocalScheduler(t, 4), &mapWorkerResolver{workers: map[string]stubWorkerPair{}})
+		assertSynchronousUnaryTrace(t, router, "mock-chat", unaryTraceExpectation{
+			status:    http.StatusInternalServerError,
+			outcome:   "failed",
+			errorCode: "worker_instance_not_found",
+		})
 	})
 
 	t.Run("本地后端失败", func(t *testing.T) {
-		recorder := installTracingRecorder(t)
-		sched := newTestLocalScheduler(t, 4)
 		worker := &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 			return nil, status.Error(codes.Internal, tracingSecretError)
 		}}
-		router := newTracingLocalRouter(t, sched, fixedWorkerResolver(worker, nil))
-		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(context.Background(), "mock-chat"))
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500 body=%s", rec.Code, rec.Body.String())
-		}
-		root := endedSpanByName(t, recorder, rootSpanName)
-		assertUnaryRootOutcome(t, root, "failed", "worker_internal_error")
-		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretError, testRouterAPIKey)
+		router := newTracingLocalRouter(t, newTestLocalScheduler(t, 4), fixedWorkerResolver(worker, nil))
+		assertSynchronousUnaryTrace(t, router, "mock-chat", unaryTraceExpectation{
+			status:    http.StatusInternalServerError,
+			outcome:   "failed",
+			errorCode: "worker_internal_error",
+			secrets:   []string{tracingSecretError},
+		})
 	})
 
 	t.Run("响应转换失败", func(t *testing.T) {
-		recorder := installTracingRecorder(t)
-		sched := newTestLocalScheduler(t, 4)
 		worker := &fnUnaryWorker{fn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 			return &inferencev1.GenerateResponse{Model: "mock"}, nil
 		}}
-		router := newTracingLocalRouter(t, sched, fixedWorkerResolver(worker, nil))
-		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(context.Background(), "mock-chat"))
-		if rec.Code != http.StatusBadGateway {
-			t.Fatalf("status = %d, want 502 body=%s", rec.Code, rec.Body.String())
-		}
-		root := endedSpanByName(t, recorder, rootSpanName)
-		assertUnaryRootOutcome(t, root, "failed", "invalid_upstream_response")
+		router := newTracingLocalRouter(t, newTestLocalScheduler(t, 4), fixedWorkerResolver(worker, nil))
+		assertSynchronousUnaryTrace(t, router, "mock-chat", unaryTraceExpectation{
+			status:    http.StatusBadGateway,
+			outcome:   "failed",
+			errorCode: "invalid_upstream_response",
+		})
 	})
 
 	t.Run("远程后端失败", func(t *testing.T) {
-		recorder := installTracingRecorder(t)
 		remote := &tracingRemoteClient{
 			generateFn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable, Message: tracingSecretError}
@@ -325,23 +340,16 @@ func TestGatewayTracingUnaryTerminalOutcomes(t *testing.T) {
 			},
 		}
 		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
-		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(context.Background(), "remote-chat"))
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("status = %d, want 503 body=%s", rec.Code, rec.Body.String())
-		}
-		root := endedSpanByName(t, recorder, rootSpanName)
-		assertUnaryRootOutcome(t, root, "failed", "upstream_unavailable")
-		remoteSpan := endedSpanByName(t, recorder, "gateway.remote.generate")
-		assertUnaryRootOutcome(t, remoteSpan, "failed", "upstream_unavailable")
-		if remoteSpan.Parent().SpanID() != root.SpanContext().SpanID() {
-			t.Fatal("gateway.remote.generate parent is not root span")
-		}
-		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretError, testRouterAPIKey)
+		assertSynchronousUnaryTrace(t, router, "remote-chat", unaryTraceExpectation{
+			status:    http.StatusServiceUnavailable,
+			outcome:   "failed",
+			errorCode: "upstream_unavailable",
+			remote:    true,
+			secrets:   []string{tracingSecretError},
+		})
 	})
 
 	t.Run("远程 Unary 成功", func(t *testing.T) {
-		recorder := installTracingRecorder(t)
 		remote := &tracingRemoteClient{
 			generateFn: func(_ context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 				out := tracingSecretOutput
@@ -356,16 +364,12 @@ func TestGatewayTracingUnaryTerminalOutcomes(t *testing.T) {
 			},
 		}
 		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
-		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(context.Background(), "remote-chat"))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200 body=%s", rec.Code, rec.Body.String())
-		}
-		root := endedSpanByName(t, recorder, rootSpanName)
-		assertUnaryRootOutcome(t, root, "completed", "")
-		remoteSpan := endedSpanByName(t, recorder, "gateway.remote.generate")
-		assertUnaryRootOutcome(t, remoteSpan, "completed", "")
-		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
+		assertSynchronousUnaryTrace(t, router, "remote-chat", unaryTraceExpectation{
+			status:  http.StatusOK,
+			outcome: "completed",
+			remote:  true,
+			secrets: []string{tracingSecretOutput},
+		})
 	})
 
 	t.Run("请求截止时间耗尽", func(t *testing.T) {
