@@ -66,7 +66,7 @@ export CTX=kind-infergate-f1
 kubectl --context "$CTX" -n infergate get pods -o wide
 ```
 
-F2 监控栈复用同一专用集群与 kubeconfig/context（不操作默认 kubeconfig）：`monitoring-up.sh` 安装/升级固定 Chart 并应用 Worker ServiceMonitor，**不启用 HPA**；`monitoring-down.sh` 卸载监控并删除 `monitoring` namespace，保留 cluster-scoped CRD，不自动删除 HPA。HPA 仅通过下面的独立清单启停：
+F2 监控栈复用同一专用集群与 kubeconfig/context（不操作默认 kubeconfig）：`monitoring-up.sh` 仅在 `monitoring` namespace 不存在或已带 `infergate.io/monitoring=f2` 时安装/升级固定 Chart 并应用 Worker ServiceMonitor（非 F2 所有或归属查询异常时拒绝），**不启用 HPA**；`monitoring-down.sh` 先验证同一归属，再卸载监控并在验证后删除 F2 所有的 `monitoring` namespace，保留 cluster-scoped CRD，不自动删除 HPA；Operator 缺失/查询异常或 Prometheus CR 清理超时输出诊断并保留现场，不自动清空 finalizers。HPA 仅通过下面的独立清单启停：
 
 ```bash
 ./deploy/kind/monitoring-up.sh
@@ -76,7 +76,7 @@ kubectl --context "$CTX" delete -f deploy/monitoring/manifests/20-worker-hpa.yam
 ./deploy/kind/monitoring-down.sh
 ```
 
-两个脚本均有显式超时与失败诊断；清理顺序与真实失败修复见 [docs/verification/F2.md](../../docs/verification/F2.md) 第 4.3 节。
+两个脚本均有显式超时与失败诊断；清理顺序、真实失败修复与第一轮审查的归属/就绪修复见 [docs/verification/F2.md](../../docs/verification/F2.md) 第 4.3、4.5 节。
 
 ## 实验访问方式
 
@@ -128,6 +128,6 @@ kubectl --context "$CTX" get --raw '/apis/custom.metrics.k8s.io/v1beta2/namespac
 - `monitoring-up.sh` / `monitoring-down.sh`：沿用专用 kubeconfig/context，Chart 固定 `kube-prometheus-stack 96.14.0` 与 `prometheus-adapter 5.5.0`；监控只在 `monitoring` namespace 部署 Operator、Prometheus 与 Adapter，不部署 Grafana、Alertmanager、node-exporter 或 kube-state-metrics；所有监控 Service 为 ClusterIP，无 NodePort/LoadBalancer/Ingress，管理端口不经 Service/宿主机暴露。
 - F2 HPA 只针对 `mock-llm-worker` Deployment（`autoscaling/v2`、min 1、max 4、Pods 指标 `mock_worker_active_requests`、AverageValue 3、scaleDown 稳定窗口 120 秒）；无 Gateway HPA，无 CPU/内存指标。F3 的 Gateway 队列/拒绝指标 ServiceMonitor 尚未预配。
 - Gateway ServiceAccount 权限保持不变；Worker `automountServiceAccountToken: false`；监控准入不扩大应用侧权限。
-- F2 已实现并完成独立 kind 实机验收记录，但尚未审查/合并，ROADMAP 的 F2 未勾选；首次清理发现的 Prometheus CR finalizer 残留已在 `c3def50` 修复并有真实复测记录（见 `docs/verification/F2.md` 与 `docs/ISSUES.md` F2-01）。
+- F2 已实现并完成独立 kind 实机验收记录，但尚未审查/合并，ROADMAP 的 F2 未勾选；首次清理发现的 Prometheus CR finalizer 残留已在 `c3def50` 修复并有真实复测记录；第一轮审查修复 `1efe3e2` 增加 namespace 归属保护与就绪判定收紧（见 `docs/verification/F2.md` 4.5 与 `docs/ISSUES.md` F2-01/F2-04/F2-05）。
 - Worker 发现限定 IPv4 与命名端口 `grpc`；IPv6、未就绪、terminating、缺少 targetRef/UID 或冲突端点的保守处理见实现与验证文档。
 - 单控制面 kind 集群用于验证生命周期；watch 断线重连仅由 fake client 测试覆盖，不等同于真实集群网络中断实验。

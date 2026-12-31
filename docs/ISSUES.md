@@ -10,13 +10,13 @@
 
 ### F2-01 · P2 · 监控卸载时 Prometheus CR finalizer 残留导致 Helm 卸载超时
 
-**状态**　已在独立 kind 实际复现、修复并验证（`c3def50`），待 GPT 审查。
+**状态**　已在独立 kind 实际复现并修复（`c3def50`）；第一轮审查（`1efe3e2`）移除自动清空 finalizer 分支并补充失败处理，待 GPT 复审。
 
 **触发与复现**　首次执行 [deploy/kind/monitoring-down.sh](../deploy/kind/monitoring-down.sh) 时，`helm uninstall infergate-monitoring --wait --timeout 5m` 返回 `uninstallation completed with 1 error(s): context deadline exceeded`；`monitoring` namespace、Prometheus CR、StatefulSet 与 Prometheus Pod 均保留。残留 Prometheus CR 已带 `deletionTimestamp`，finalizer 为 `monitoring.coreos.com/status-cleanup`，而 Operator Deployment 已不存在。记录见证据 `cleanup/monitoring-down.txt`、`cleanup/leftovers-after-timeout.txt`、`cleanup/stuck-prometheus-cr.yaml`。
 
-**根因与修复**　kube-prometheus-stack 卸载会同时删除 Operator 与 Prometheus CR；CR 的 finalizer 由 Operator 移除。Operator 先退出后 finalizer 无法清理，Helm `--wait` 超时并阻断后续 namespace 删除。`c3def50` 将 `monitoring-down.sh` 改为先删除 Prometheus CR 并等待其消失，再卸载 KPS；若重跑时 Operator 已缺失，先清空该 CR 的 finalizer 再删除，同时增加失败诊断 trap。cluster-scoped CRD 仍按既有约定保留，由 `deploy/kind/down.sh` 删除整个专用集群时清理。
+**根因与修复**　kube-prometheus-stack 卸载会同时删除 Operator 与 Prometheus CR；CR 的 finalizer 由 Operator 移除。Operator 先退出后 finalizer 无法清理，Helm `--wait` 超时并阻断后续 namespace 删除。`c3def50` 将 `monitoring-down.sh` 改为先删除 Prometheus CR 并等待其消失，再卸载 KPS；若重跑时 Operator 已缺失，先清空该 CR 的 finalizer 再删除，同时增加失败诊断 trap。第一轮审查（`1efe3e2`）删除了该自动清空分支：Operator 缺失/查询异常或 CR 删除超时时输出诊断并保留现场，恢复 Operator 后重跑；详见 F2-04。cluster-scoped CRD 仍按既有约定保留，由 `deploy/kind/down.sh` 删除整个专用集群时清理。
 
-**验证**　对首次失败后的残留状态重跑修复脚本成功（清除 finalizer、删除 CR、卸载 release、删除 namespace，约 7 秒）；重新执行 `monitoring-up.sh` 后再走正常卸载顺序也成功。证据：`cleanup/monitoring-down-retry.txt`、`cleanup/monitoring-down-normal.txt`、`cleanup/monitoring-up-for-cleanup-test.txt`；完整验收见 [docs/verification/F2.md](verification/F2.md) 4.3。
+**验证**　对首次失败后的残留状态重跑修复脚本成功（清除 finalizer、删除 CR、卸载 release、删除 namespace，约 7 秒）；重新执行 `monitoring-up.sh` 后再走正常卸载顺序也成功。第一轮修复的新失败路径与正常流程复测见 `F2-review-fixes/cleanup/`、`retry/` 与 [docs/verification/F2.md](verification/F2.md) 4.3、4.5。证据：`cleanup/monitoring-down-retry.txt`、`cleanup/monitoring-down-normal.txt`、`cleanup/monitoring-up-for-cleanup-test.txt`；完整验收见 [docs/verification/F2.md](verification/F2.md) 4.3。
 
 ### F2-02 · 观察项 · HPA 通过 discovery 选择 `custom.metrics.k8s.io` 版本
 
@@ -33,6 +33,26 @@
 **表现与边界**　Adapter 规则同时把 `namespace`、`pod` 映射到 Kubernetes 资源，但 `metricsQuery` 不做聚合。多 Pod 时 namespace 级自定义指标查询返回单个 namespace 对象值，未做跨 Pod 求和；HPA 只使用 `Pods` 资源，不使用 namespace 级值。删除 Pod 后，Prometheus 的 TSDB series index 仍保留旧序列元数据，逐 Pod 自定义指标路径在 Prometheus 序列失效前仍可能返回旧值（本次删除后约 8.2 秒报错）；Prometheus 即时查询约 7.8 秒内停止返回旧序列，Adapter 的 `pods/*` 列表约 1.6 秒内移除旧 Pod。HPA 的 `currentMetrics` 只包含当前 Pod 集合。
 
 **证据**　`metrics/namespace-level-probe.txt`、`metrics/t05-observe.jsonl`、`metrics/t05-analysis.json`、`metrics/t04-analysis.json`；完整结果见 [docs/verification/F2.md](verification/F2.md) 5.4、5.5 与第 6 节。
+
+### F2-04 · P1 · 安装可能接管已有 monitoring namespace，卸载据此误删非项目资源
+
+**状态**　第一轮审查静态确认原脚本行为；修复（`1efe3e2`）后已在独立 kind 验证保护行为，待 GPT 复审。
+
+**触发与预期**　原 [monitoring-up.sh](../deploy/kind/monitoring-up.sh) 对已存在的 `monitoring` namespace 直接 `kubectl apply`，会把 `infergate.io/monitoring=f2` 加入标签；[monitoring-down.sh](../deploy/kind/monitoring-down.sh) 仅在最后按该标签决定是否删除 namespace。因此一个原本属于用户的同名 namespace 可能被加上项目标签，随后在卸载时被删除。此外卸载在 Operator 已缺失时会自动清空 Prometheus CR 的全部 finalizers，绕过该 CR 的清理保护。
+
+**修复**　`1efe3e2`：安装前区分 namespace 不存在、F2 所有、非 F2 所有和 API 查询异常：仅对不存在者 `create`，已带 F2 标签时复用，非 F2 或查询异常时输出错误并非零退出；卸载在任何删除前验证 namespace 归属，异常或非 F2 时拒绝，卸载结束时再次验证归属后才删除 namespace，namespace 不存在时安全退出 0；移除自动清空 Prometheus CR finalizers 的逻辑，保留先删 CR 再卸载 Operator 的正常顺序；Operator 缺失、Operator 查询异常、CR 删除超时均输出诊断并非零退出，保留 CR finalizer 与 namespace，恢复 Operator 后可重跑。
+
+**验证**　独立 kind v1.37.0 中：已有非项目 `monitoring` namespace（含 sentinel ConfigMap）时安装与卸载均退出 1，标签、sentinel、namespace 保持原样；namespace 归属查询异常注入时安装/卸载均退出 1 且未删除任何资源；Operator 缺失和 Operator 查询异常时退出 1 且 CR 无 `deletionTimestamp`、finalizer 保留；Operator 缩至 0 副本时 CR 删除 180s 超时（实测 181s）退出 1 并输出 finalizer/时间戳；恢复 Operator 后正常卸载退出 0。正常路径 CR 存在且 Operator 就绪时先删 CR 再卸载 KPS，退出 0。证据：`/home/lmy/verification-data/InferGate/F2-review-fixes/namespace/`、`retry/`、`cleanup/`；详见 [docs/verification/F2.md](verification/F2.md) 4.3、4.5。
+
+### F2-05 · P2 · 监控就绪判定可能被其他 infergate 抓取目标与 APIService 状态提前满足
+
+**状态**　第一轮审查静态确认原脚本行为；修复（`1efe3e2`）后已在独立 kind 验证就绪判定，待 GPT 复审。
+
+**触发与预期**　原 `monitoring-up.sh` 使用 `count(up{namespace="infergate"} == 1)` 等待抓取就绪，任何其他 infergate namespace 抓取目标（例如后续 Gateway）都能满足；两个 APIService Available 后也没有验证 Adapter 是否真的对当前 ready Worker 返回 `mock_worker_active_requests`，指标尚未可用时脚本可能报告就绪。
+
+**修复**　`1efe3e2`：Prometheus 等待查询改为 `count(mock_worker_active_requests{namespace="infergate",job="mock-llm-worker",service="mock-llm-worker"})`；APIService Available 后以 3s 间隔有界轮询 Custom Metrics API（总超时 180s），只从 EndpointSlice `conditions.ready=true` 的当前 Worker 选择 Pod，并按 Pod 查询 v1beta1/v1beta2；两个版本都返回该指标才完成，值为 0 是合法读数；不使用固定长 sleep，不引入新工具依赖。
+
+**验证**　从零安装耗时 197s 退出 0；当前就绪 Worker 的原始 `/metrics` 为 `mock_worker_active_requests 0`，Prometheus 查询 `count(...)` 返回 1，Custom Metrics API v1beta1 与 v1beta2 的 `MetricValueList` 均包含该 Pod 且 `value="0"`；唯一活跃抓取目标为 Worker 9091。证据：`/home/lmy/verification-data/InferGate/F2-review-fixes/readiness/` 与 `cleanup/monitoring-up-clean-cycle.txt`；详见 [docs/verification/F2.md](verification/F2.md) 4.1、4.5。
 
 ## F1 · 动态 Worker 实例生命周期
 
