@@ -54,7 +54,7 @@ flowchart TD
 
 需要 Docker Engine 与 Compose 插件；默认 Mock 路径无需 GPU、NVIDIA 驱动或远程 API Key。仓库的 [compose.yaml](compose.yaml) 会启动 Gateway、Mock Worker、Prometheus、Grafana 与 Jaeger，所有宿主机端口仅绑定 `127.0.0.1`。
 
-`GET /healthz` 只表示 Gateway 进程存活；本地推理请求需等待 Gateway 完成对 Worker 的初始健康探测（连续两次成功）后再发送。
+`GET /healthz` 只表示 Gateway 进程存活，`GET /readyz` 表示 Gateway 配置加载完毕、调度器已启动且未进入排空；两者都不代表 Worker 已完成初始健康探测，本地推理请求仍需等待 Gateway 完成对 Worker 的连续两次健康确认后再发送。
 
 ```bash
 docker compose up -d --build
@@ -99,7 +99,7 @@ INFERGATE_WORKER_MOCK_DELAY=100ms ./bin/worker
 INFERGATE_GATEWAY_API_KEY="infergate-demo-synthetic-key-do-not-use-in-prod" ./bin/gateway
 ```
 
-本地服务提供与上面相同的 `/healthz` 与 `/v1/chat/completions` 路径，并复用同一合成演示密钥；启动后同样需要等待 Worker 初始健康探测完成再发送推理请求。Kubernetes 动态 Worker、监控与 HPA 的部署及清理入口见 [deploy/kind/README.md](deploy/kind/README.md)；完整环境变量、校验规则与协议细节见 [docs/SPEC.md](docs/SPEC.md)。
+本地服务提供与上面相同的 `/healthz`、`/readyz` 与 `/v1/chat/completions` 路径，并复用同一合成演示密钥；`/readyz` 就绪不等同于 Worker 已可接流，启动后同样需要等待 Worker 初始健康探测完成再发送推理请求。Kubernetes 动态 Worker、监控与 HPA 的部署及清理入口见 [deploy/kind/README.md](deploy/kind/README.md)；完整环境变量、校验规则与协议细节见 [docs/SPEC.md](docs/SPEC.md)。
 
 ## 实验结果（历史记录）
 

@@ -712,6 +712,18 @@ func (s *Scheduler) Close() error {
 	return nil
 }
 
+// Ready 报告调度器是否仍接受新请求：New 成功返回后为 true，Close 开始关闭准入后立即为 false。
+// 与 Submit/Close 共享 capMu，仅读取内存关闭标志；不检查实例健康、池容量或队列状态，也不执行 I/O。
+func (s *Scheduler) Ready() bool {
+	if s == nil {
+		return false
+	}
+	s.capMu.Lock()
+	ready := !s.closed
+	s.capMu.Unlock()
+	return ready
+}
+
 // PoolNames 返回已注册的全部模型池名称（s.pools 初始化后只读，用于 Prometheus Collector 枚举）。
 func (s *Scheduler) PoolNames() []string {
 	if s == nil {

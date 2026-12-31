@@ -3,8 +3,8 @@
 // 职责边界：
 //   - 从环境变量加载并校验 Gateway 启动配置（监听地址、入口 Handler 上限、静态 Bearer 密钥、
 //     静态初始 Worker 实例列表、模型别名映射、max_tokens 边界、请求总超时、SSE 安全上限与远程池配置）。
-//   - 使用 gin.New() 挂载 GET /healthz（存活检查）与 POST /v1/chat/completions（非流式 Unary 与流式 SSE），
-//     复用 internal/httpserver.Serve 管理 HTTP 监听与优雅停机；当前未实现契约中的 /readyz。
+//   - 使用 gin.New() 挂载 GET /healthz（存活检查）、GET /readyz（调度器就绪检查）与
+//     POST /v1/chat/completions（非流式 Unary 与流式 SSE），复用 internal/httpserver.Serve 管理监听与优雅停机。
 //   - 由 internal/workerregistry 为每个已注册 Worker 实例创建并复用唯一 grpc.ClientConn（同一连接承载
 //     Generate、GenerateStream、Health.Check 与 GetStatus），运行连续两次健康确认与 5 秒过期停派；
 //     静态配置与 Kubernetes EndpointSlice 动态发现共用同一 Registry 协调入口。

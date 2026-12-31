@@ -4,8 +4,8 @@ InferGate 用 Go 实现推理网关 Gateway 与 gRPC Worker。本文说明系统
 
 ## 职责与边界
 
-- **Gateway**：对外暴露 `POST /v1/chat/completions` 与 `GET /healthz`，负责静态 Bearer 鉴权、请求体限制与解析、模型别名映射、每模型池单层有界 FIFO 排队、容量预留、远程 OpenAI 兼容 HTTP 直连、本地 Worker gRPC 调用与 SSE 输出；同时提供内部 `/metrics`、可选 OTel Trace 与按需 pprof。
-- **Worker**：提供 `Generate`、`GenerateStream`、`GetStatus` 与标准 gRPC Health，执行本地即时准入（不排队），运行 Mock 或 Ollama 执行器，并在显式启用时执行 GPU 显存保护；管理端口提供 `/healthz`、`/readyz`、`/metrics` 与仅接受回环请求的 `/drain`。
+- **Gateway**：对外暴露 `POST /v1/chat/completions`、`GET /healthz` 与 `GET /readyz`，负责静态 Bearer 鉴权、请求体限制与解析、模型别名映射、每模型池单层有界 FIFO 排队、容量预留、远程 OpenAI 兼容 HTTP 直连、本地 Worker gRPC 调用与 SSE 输出；同时提供内部 `/metrics`、可选 OTel Trace 与按需 pprof。`/healthz` 只表示进程存活，`/readyz` 表示配置加载完毕、调度器已启动且未进入排空，不依赖 Worker 健康或池容量。
+- **Worker**：提供 `Generate`、`GenerateStream`、`GetStatus` 与标准 gRPC Health，执行本地即时准入（不排队），运行 Mock 或 Ollama 执行器，并在显式启用时执行 GPU 显存保护；管理端口提供 `/healthz`、`/readyz`、`/metrics` 与仅接受回环请求的 `/drain`。Worker `/readyz` 依据本地 `accepting_requests`：瞬时满载仍为 200，排空、GPU 保护暂停或样本过期时为 503。
 - **单一排队点**：只有 Gateway 排队，Worker 立即接受或拒绝。远程池通过 HTTP 直连独立上游，不依赖 Worker 健康；本地池与 Mock 池通过 gRPC 访问 Worker。基准与分析工具（`tools/`）不是常驻服务。
 - **容量边界**：v1 为单 Gateway，不承诺多 Gateway 全局配额、高可用或跨提供方自动切换。
 
@@ -23,7 +23,7 @@ flowchart TD
     E --> H
 ```
 
-1. **HTTP 入口**：生成唯一 `X-Request-ID` 并锚定端到端截止时间；`/healthz` 免鉴权、免入口限流，业务请求依次经过静态 Bearer 鉴权、非阻塞入口 Handler 限流、`1 MiB` 请求体与读超时约束、UTF-8 与严格 JSON 解析、模型别名映射及每池 `max_tokens` 解析。
+1. **HTTP 入口**：生成唯一 `X-Request-ID` 并锚定端到端截止时间；`/healthz` 与 `/readyz` 免鉴权、免入口限流、不入调度队列，业务请求依次经过静态 Bearer 鉴权、非阻塞入口 Handler 限流、`1 MiB` 请求体与读超时约束、UTF-8 与严格 JSON 解析、模型别名映射及每池 `max_tokens` 解析。
 2. **调度等待**：请求提交到目标池的调度循环；池容量与实例 `local_reserved` 可在队列满或满载时快速拒绝。只有取得原子预留的 `Lease` 后才执行后端调用，等待期间不占执行名额。
 3. **后端执行**：远程池直接复用共享 HTTP 客户端与 Transport；本地池按 `Lease.InstanceID()` 解析对应实例的长期 `grpc.ClientConn` 并调用 Worker。Worker 在自己的硬并发上限内立即准入，再交给 Mock/Ollama 执行器；GPU Guard 启用时在准入前复核本地显存状态。
 4. **响应交付**：非流式响应转换为 OpenAI 兼容 JSON 信封；流式请求由 Gateway 唯一串行 SSE 状态机输出增量、终止帧、可选 usage 与 `[DONE]`，首帧前错误返回统一 JSON 错误，已提交后错误不补发成功 `[DONE]`。
@@ -51,7 +51,7 @@ flowchart TD
 - **故障隔离**：请求严格发送到调度器预留的实例；遇到真实可用性故障时先于 Lease 释放同步隔离该实例，当前失败请求不重放、不跨节点重试。`CAPACITY_FULL`、参数错误、客户端取消与超时不隔离实例。
 - **摘除与关闭**：从可选集合移除实例后保留其解析映射与 `local_reserved` 账目，等待在途 Lease 与旧探测退出后再关闭连接。Registry 持有全部连接生命周期，`Close(ctx)` 使用独立有限预算，预算耗尽时强制回收并返回可识别超时错误。
 - **动态发现**：Kubernetes 模式使用 EndpointSlice SharedInformer，等待缓存同步后由唯一协调循环读取全量缓存、按 Pod UID 聚合去重并幂等调用 Registry。回调只发送合并通知，不拨号；同一 UID 出现 terminating、未就绪、地址/端口冲突时保守阻断整个 UID，不同 UID 共享同一 `IP:port` 时也全部阻断。监听支持取消与自动恢复。
-- **停机顺序**：Gateway 收到信号后先停止调度器新准入并停止 Registry 探测/协调，在预算内排空 HTTP，再关闭远程客户端，等待最后 Lease 后关闭 Worker 连接、调度器与 Tracing。Worker 排空时 readiness 失败、Health 置为非服务并拒绝新 RPC，已有请求在共享预算内优雅完成；超时后进入有限强制回收。preStop 通过 `worker drain` 子命令经回环管理端口幂等触发排空。
+- **停机顺序**：Gateway 收到信号后先关闭调度器新准入（`/readyz` 的权威状态立即转为未就绪）并停止 Registry 探测/协调，在预算内排空 HTTP，再关闭远程客户端，等待最后 Lease 后关闭 Worker 连接、调度器与 Tracing；监听可能很快关闭，因此不保证外部一定观察到 503 窗口。Worker 排空时 readiness 失败、Health 置为非服务并拒绝新 RPC，已有请求在共享预算内优雅完成；超时后进入有限强制回收。preStop 通过 `worker drain` 子命令经回环管理端口幂等触发排空。
 
 ## 显存保护（GPU Guard）
 

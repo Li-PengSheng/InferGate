@@ -372,7 +372,9 @@ func assertHealthzOK(t *testing.T, addr, wantService string) {
 	assertHealthPayload(t, resp.Header.Get("Content-Type"), body, wantService)
 }
 
-func assertReadyzNotOK(t *testing.T, addr string) {
+// assertGatewayReadyzOK 验证真实 Gateway 进程的公开 /readyz：
+// 无需 Authorization 即返回 200 JSON status=ready，并沿用通用 X-Request-ID。
+func assertGatewayReadyzOK(t *testing.T, addr string) {
 	t.Helper()
 	client := &http.Client{
 		Timeout:   2 * time.Second,
@@ -385,8 +387,27 @@ func assertReadyzNotOK(t *testing.T, addr string) {
 		t.Fatalf("GET /readyz on %s failed: %v", addr, err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		t.Fatalf("GET /readyz unexpectedly returned 200; Gateway /readyz is not implemented in A1/A4")
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /readyz body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /readyz status = %d, want 200 (body=%q)", resp.StatusCode, string(body))
+	}
+	if resp.Header.Get("X-Request-ID") == "" {
+		t.Fatal("GET /readyz response missing X-Request-ID")
+	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("GET /readyz Content-Type = %q, want application/json", resp.Header.Get("Content-Type"))
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decode /readyz body %q: %v", string(body), err)
+	}
+	if payload.Status != "ready" {
+		t.Fatalf("GET /readyz payload = %+v, want status=ready", payload)
 	}
 }
 
@@ -439,7 +460,8 @@ const testGatewayAPIKey = "test-integration-gateway-key"
 
 func TestGatewayStandaloneStartupAndSIGTERM(t *testing.T) {
 	// 触发条件：单独启动真实 Gateway 二进制，不启动 Worker。
-	// 可观察结果：/healthz 返回 200 JSON，/readyz 不伪造成功，收到 SIGTERM 后退出码为 0 且端口可复用。
+	// 可观察结果：/healthz 返回 200 JSON，/readyz 在无 Worker 时仍返回 200 ready，
+	// 收到 SIGTERM 后退出码为 0 且端口可复用。
 	addr := reserveLoopbackAddr(t)
 	proc := startProcess(t, "gateway", gatewayBinPath, map[string]string{
 		config.EnvGatewayHTTPAddr:    addr,
@@ -448,7 +470,7 @@ func TestGatewayStandaloneStartupAndSIGTERM(t *testing.T) {
 	})
 
 	waitForHealthz(t, proc, addr, "gateway", 5*time.Second)
-	assertReadyzNotOK(t, addr)
+	assertGatewayReadyzOK(t, addr)
 
 	proc.signalTerminate(t)
 	if err := proc.waitExit(t, 5*time.Second); err != nil {
@@ -531,8 +553,8 @@ func TestWorkerStandaloneStartupAndSIGTERM(t *testing.T) {
 
 func TestDualProcessIndependentLifecycle(t *testing.T) {
 	// 触发条件：同时运行真实的 Gateway 与 Worker 进程，先向 Worker 发送 SIGTERM 使其退出。
-	// 可观察结果：两个进程均可响应 /healthz；Worker 退出后 Gateway 仍保持健康且 Worker 双端口释放；
-	// 随后 Gateway 也可正常停机并释放端口。
+	// 可观察结果：两个进程均可响应 /healthz 且 Gateway /readyz 就绪；Worker 退出后 Gateway 仍保持健康与就绪，
+	// Worker 双端口释放；随后 Gateway 也可正常停机并释放端口。
 	addrs := reserveLoopbackAddrs(t, 3)
 	gwAddr, workerAdminAddr, workerGRPCAddr := addrs[0], addrs[1], addrs[2]
 
@@ -550,6 +572,7 @@ func TestDualProcessIndependentLifecycle(t *testing.T) {
 	waitForHealthz(t, wk, workerAdminAddr, "worker", 5*time.Second)
 	wkConn := dialWorkerGRPC(t, workerGRPCAddr)
 	waitForGRPCHealth(t, wk, wkConn, 5*time.Second)
+	assertGatewayReadyzOK(t, gwAddr)
 
 	wk.signalTerminate(t)
 	if err := wk.waitExit(t, 5*time.Second); err != nil {
@@ -558,8 +581,9 @@ func TestDualProcessIndependentLifecycle(t *testing.T) {
 	assertPortReusable(t, workerAdminAddr)
 	assertPortReusable(t, workerGRPCAddr)
 
-	// Worker 退出不应影响 Gateway 存活。
+	// Worker 退出不应影响 Gateway 存活与调度就绪。
 	assertHealthzOK(t, gwAddr, "gateway")
+	assertGatewayReadyzOK(t, gwAddr)
 
 	gw.signalTerminate(t)
 	if err := gw.waitExit(t, 5*time.Second); err != nil {

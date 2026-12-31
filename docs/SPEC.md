@@ -178,7 +178,7 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 - 支持 model、messages、tools、max_tokens、stream、stream_options.include_usage。model 必须存在，messages 非空，支持 system、user、assistant、tool，保留 tool_call_id、tool_calls、函数参数字符串和 assistant 的 null content。文本以 UTF-8 JSON 传输。v1 只支持单个候选、文本及函数工具。未支持的功能明确返回 400。限制请求体为 1 MiB，超限返回 413。
 - 非流式保留 choices[].message、finish_reason 和可用的 usage。上游使用实际模型名，对外使用配置别名。不得将缺失 usage 填成实测零值。
 - 流式按 SSE 事件边界处理 data 和 [DONE]，保留增量 tool_calls 与可选 usage 尾帧。首个合法事件之前检查上游状态并允许返回 JSON 错误。已提交响应后若上游出错，能写时发送 data 携带 error 对象并结束，禁止补发成功 [DONE]。意外 EOF 计入失败。禁止自动重试。逐事件 Flush，限制单事件大小及下游单次写等待时间。
-- GET /healthz 返回进程存活。GET /readyz 表示配置加载完毕、调度器已启动且未进入排空。单池忙或暂时无后端不摘除整个网关。GET /metrics 仅内部开放。
+- GET /healthz 返回进程存活。GET /readyz 表示配置加载完毕、调度器已启动且未进入排空：就绪返回 200 JSON（如 `{"status":"ready"}`），调度器关闭或进入排空后返回 503 JSON（如 `{"status":"not_ready"}`）。两者不要求 Bearer 鉴权、不占入口 Handler 名额、不入调度队列、不取 Lease 也不调用后端，并沿用通用 `X-Request-ID`。Gateway 的 `/readyz` 只反映本进程调度生命周期，不因 Worker 尚未完成首次健康探测、暂时离线、瞬时满载、排队已满、正在排空或 GPU 保护暂停而失败；单池忙或暂时无后端不摘除整个网关。Worker 管理端口的 `/readyz` 依据本地 `accepting_requests` 返回 200/503。GET /metrics 仅内部开放。
 - 非流式错误形如 {"error":{"message":"queue full","type":"overload","code":"queue_full"}}。所有响应带 X-Request-ID，由网关生成唯一内部 ID。
 
 | 状态 | 原因 |

@@ -111,7 +111,7 @@ var fallbackReqSeq atomic.Uint64
 //     此处使用自定义 SafeRecovery 与脱敏结构化日志，杜绝凭据与用户提示词泄密。
 //  3. 中间件顺序与 Abort 后 return 的必要性：
 //     - 全局层：RequestID（锚定入口时间并设置 X-Request-ID）-> SafeRecovery（兜底 panic 返回 500 JSON）。
-//     - GET /healthz 注册在业务组之外，完全不受静态 Bearer 鉴权与入口 Handler 名额满载影响。
+//     - GET /healthz 与 GET /readyz 注册在业务组之外，完全不受静态 Bearer 鉴权与入口 Handler 名额满载影响。
 //     - 业务组（POST /v1/chat/completions）：BearerAuth -> EntryLimiter -> ChatHandler（含 1 MiB Body 限制）。
 //     鉴权或限流失败必须同时调用 c.Abort() 并立即 return，否则 Gin 会继续执行同一切片中的后续中间件和 Handler。
 func NewRouter(cfg RouterConfig) (http.Handler, error) {
@@ -231,14 +231,21 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		})
 	})
 
-	// /healthz 仅表示进程存活，不校验 Bearer，也不消耗业务入口 Handler 名额。
-	// Gateway 当前未注册 SPEC 契约中的调度就绪接口 /readyz，仅提供存活检查；
-	// 该缺口不能视为已满足契约，不能用 /healthz 冒充调度就绪。
+	// /healthz 仅表示进程存活，/readyz 表示配置加载完毕、调度器已启动且未进入关闭/排空。
+	// 两者均不校验 Bearer、不占业务入口 Handler 名额、不入调度队列、不取 Lease，也不调用 Worker/远程 API。
+	// /readyz 直接读取 Scheduler 的权威关闭状态，不把 Worker 健康、池容量或队列占用作为 Gateway 就绪条件。
 	engine.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "ok",
 			"service": cfg.ServiceName,
 		})
+	})
+	engine.GET("/readyz", func(c *gin.Context) {
+		if !cfg.Scheduler.Ready() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
 
 	v1 := engine.Group("/v1")
