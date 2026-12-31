@@ -10,8 +10,8 @@
 //   - 监听 SIGINT / SIGTERM 或任一服务运行期故障：先停新准入并置 gRPC Health 为 NOT_SERVING，
 //     在共享优雅排空预算（ShutdownTimeout）内并发排空管理 HTTP 与 gRPC；超时进入有限的强制回收预算
 //     （forceReclaimTimeout，取消执行器并调用 grpc.Server.Stop）。这两阶段预算只约束管理 HTTP 与
-//     内部 gRPC 服务停机；pprof 服务退出等待、GPU Sampler 等待与 Tracing 关闭各有独立预算，
-//     不承诺整个 Worker 进程在固定总时长内退出。
+//     内部 gRPC 服务停机；服务退出后还需等待 pprof 关闭，GPU 采样器与 Tracing
+//     分别使用独立的超时预算完成清理，不承诺整个 Worker 进程有严格固定的退出时间上界。
 package main
 
 import (
@@ -44,7 +44,7 @@ const (
 	serviceName = "worker"
 	// defaultForceReclaimTimeout 是管理 HTTP 与内部 gRPC 优雅排空超时后触发强停、
 	// 等待执行器响应取消与服务协程回收的强制回收预算；与 cfg.ShutdownTimeout 分别约束这两个服务停机的两个阶段。
-	// 进程退出还包含 pprof 服务退出等待、GPU Sampler 独立等待与 Tracing 独立关闭预算，
+	// 进程退出还包含等待 pprof 关闭，以及 GPU Sampler 与 Tracing 各自独立超时预算的清理；
 	// 不能把这些阶段之和视为整个进程严格固定的退出上界。
 	defaultForceReclaimTimeout = 2 * time.Second
 )
