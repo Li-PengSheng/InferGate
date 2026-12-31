@@ -307,7 +307,7 @@ kind + kube-prometheus-stack + ServiceMonitor + prometheus-adapter + autoscaling
 5. 按实际就绪与接流时间分段。1→2→3→4 为参考轨迹，记录实际变化，不要求固定轮数。扩容过渡期单列 429、504，不能从总失败率剔除。四副本均接流且前期积压消退后统计稳态，窗口不足则延长施压并记录原因。与同等时长单副本窗口比较成功吞吐及排队 P95，报告样本量。确定性流量下稳态拒绝率目标为零，非零时排查抖动、排队和容量，不把理论容量当作保证。停压后另计缩容时间，确认两端在途、队列与预留均归零。
 6. 提交可重建集群的脚本、固定版本清单、受限 RBAC、资源 requests/limits、探针、压测与清理命令。结论限定为模拟 Worker 水平扩缩，不外推到物理 GPU。
 
-F1 已通过最终复审与验收，固定版本、清单、最小权限 RBAC 与真实 kind 验收记录见 [docs/verification/F1.md](verification/F1.md)。F2 已通过 GPT 第二轮复审与用户验收并合并 main：轻量 kube-prometheus-stack 与 prometheus-adapter、复用 Worker Service 的 ServiceMonitor（每 5 秒抓取 Pod 9091）、仅 `mock_worker_active_requests` 的即时 Gauge 规则与 `autoscaling/v2` HPA（仅 mock-llm-worker，1–4 副本，AverageValue 3，缩容稳定窗口 120 秒）；Worker 层核对使用原始 `/metrics` 与 gRPC `GetStatus`（现有 Worker 日志没有逐请求活跃计数），记录见 [docs/verification/F2.md](verification/F2.md)。F2 的 HPA 验证仅观察到 1→2→3 扩容，未执行 F3 的 1→4→1 对照实验；F3 尚未实现。
+F1 已通过最终复审与验收，固定版本、清单、最小权限 RBAC 与真实 kind 验收记录见 [docs/verification/F1.md](verification/F1.md)。F2 已通过 GPT 第二轮复审与用户验收并合并 main：轻量 kube-prometheus-stack 与 prometheus-adapter、复用 Worker Service 的 ServiceMonitor（每 5 秒抓取 Pod 9091）、仅 `mock_worker_active_requests` 的即时 Gauge 规则与 `autoscaling/v2` HPA（仅 mock-llm-worker，1–4 副本，AverageValue 3，缩容稳定窗口 120 秒）；Worker 层核对使用原始 `/metrics` 与 gRPC `GetStatus`（现有 Worker 日志没有逐请求活跃计数），记录见 [docs/verification/F2.md](verification/F2.md)。F2 的 HPA 验证仅观察到 1→2→3 扩容，未执行 F3 的 1→4→1 对照实验；F3 已完成固定单 Worker 与 HPA 的 240 秒对照实验、证据与文档，已通过 GPT 第二轮复审（P1-01、P2-01、P2-02 全部关闭，无新增阻塞问题）与用户验收，按收尾流程合并至 main，[ROADMAP](ROADMAP.md) F3 已勾选（详见 [F3.md](verification/F3.md)）。
 
 ## 7. 明确排除
 
