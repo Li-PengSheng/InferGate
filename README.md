@@ -4,9 +4,9 @@
 
 **设计基线：v1.0.1。** 最新任务进度与验收状态见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1、F1、F2 已验收；F3 待后续实现）
+## 当前状态（Sprint 1 软件部分已完成：A1–C1、D2 与 C2/C4 已验收；D1 离线验收通过、真机 NVIDIA GPU 待验；Sprint 2 与 Sprint 3 · E1、F1、F2 已验收；F3 实验与文档已完成，待 GPT 审查与用户验收，ROADMAP 未勾选）
 
-### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`；F1、F2 已验收）
+### 已实现（A1 `568a4b1`、A2 `5b7c584`、A3 `109f6c4`、A4 `9bf65c7`、B1 `a2376a8`、B2 `a0e45ab`、B3 `cd2d07f`、C1 `53a16bd`、D1 离线 `8abd73a`、D2 `45f1b97`、C2/C4 `d7e4c0d`；F1、F2 已验收；F3 实验完成待审）
 
 - **单仓双进程与工程基础（A1/A2）**：单 Go Module（`github.com/Li-PengSheng/InferGate`，Go 1.27.5）、环境变量配置校验（`internal/config`）、HTTP `/healthz` 与优雅停机（`internal/httpserver`）、`inference.v1` Protobuf 契约与 Buf v2 离线代码生成（[api/proto/inference/v1/inference.proto](api/proto/inference/v1/inference.proto)、[gen/inference/v1/](gen/inference/v1/)）、`Makefile` 与 GitHub Actions CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。
 - **gRPC Worker 与 Mock Unary 推理（A3）**：基于 `sync.Mutex` + 计数器的非阻塞本地硬并发准入（`internal/worker`）、可取消确定性回显 Mock 执行器（`internal/backend`）、`Generate`/`GetStatus` gRPC 服务与结构化 `google.rpc.ErrorInfo`（`internal/grpcserver`），以及管理 HTTP + gRPC 双端口共享停机预算协调（`cmd/worker`）。
@@ -27,11 +27,13 @@
 
 - **Kubernetes 自定义指标与 HPA（F2 已验收）**：新增 [deploy/monitoring](deploy/monitoring/) 轻量 kube-prometheus-stack（仅 Operator + 单副本 Prometheus，显式固定 Chart/镜像，关闭 Grafana、Alertmanager、node-exporter、kube-state-metrics 等）与 prometheus-adapter 5.5.0（只暴露 `mock_worker_active_requests` 即时 Gauge）values、ServiceMonitor（复用现有 Worker Service 的 `targetPort: 9091`，每 5s 抓取每个就绪 Pod 的 `/metrics`，不新增 metrics Service）、仅该指标的 Adapter 规则与 APIService 版本补充、独立 `autoscaling/v2` HPA（`mock-llm-worker`，min 1/max 4，Pods 指标 AverageValue 3，scaleDown 稳定窗口 120 秒）。[deploy/kind](deploy/kind/README.md) 增加 `monitoring-up.sh`/`monitoring-down.sh`；监控组件在独立 `monitoring` namespace，Service 仅 ClusterIP，Gateway ServiceAccount 保持不变，Worker 不挂载 token。已用真实 kind v1.37.0 完成逐 Pod 原始/Prometheus/Custom Metrics API 对照、2/4 副本、Pod 删除重建、传播延迟、HPA conditions/currentMetrics、Unary/Stream 回归与清理修复（F2-01）。详细数据、版本与限制见 [docs/verification/F2.md](docs/verification/F2.md)。已通过 GPT 第二轮复审与用户验收，按收尾流程合并至 main，ROADMAP F2 已勾选；未进入 F3。F2 的 HPA 验证仅覆盖 1→2→3 扩容与短时读数，未执行 F3 的 1→4→1 对照实验。
 
+- **固定单 Worker 与 Worker HPA 弹性扩缩对照实验（F3 实验完成，待审查验收）**：在独立 kind 集群以 14 RPS × 240s 合法 Unary 开放负载比较 A（固定单 Worker、无 HPA）与 B（F2 `mock_worker_active_requests` HPA，1–4 副本）。B 实际完成 1→2→3→4→1，每个新增 Pod 真实接流；A 全程 968 成功/2392 个 504 `queue_timeout`，B 全程 3171 成功/189 个 504（全部在过渡期），B 稳态 2607/2607 成功、14.009 成功/s（A 同窗口 744/2607、3.995/s）。原始数据与 SHA256SUMS 在 `/home/lmy/verification-data/InferGate/F3`，不提交 Git；时间线、逐 Pod 完成量、复现/清理命令与证据边界见 [docs/verification/F3.md](docs/verification/F3.md)。F3 尚未经审查验收，ROADMAP 未勾选。
+
 ### 尚未实现（后续阶段）
 
 - Sprint 1：软件部分已完成；D1 真实 NVIDIA 硬件对照实验仍待硬件环境补测。
 - Sprint 2：D3（Prometheus、Grafana、OpenTelemetry、Jaeger 与 5 服务 Docker Compose 本地观测栈）已通过最终复审与验收并合并 main（详见 [docs/verification/D3.md](docs/verification/D3.md)）；D3.1 本地 pprof 已通过最终复审与验收并合并 main（详见 [docs/verification/D3.1.md](docs/verification/D3.1.md)）。
-- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1 已通过 GPT 最终复审与验收并合并 main（详见 [docs/verification/F1.md](docs/verification/F1.md)）；F2 已通过 GPT 第二轮复审与用户验收并合并 main（详见 [docs/verification/F2.md](docs/verification/F2.md)）；F3（固定副本与 HPA 的 240 秒对照实验）待后续实现。
+- Sprint 3：E1 隔离 Mock 背压对照实验已通过最终复审与验收并合并 main（详见 [docs/verification/E1.md](docs/verification/E1.md)）；F1 已通过 GPT 最终复审与验收并合并 main（详见 [docs/verification/F1.md](docs/verification/F1.md)）；F2 已通过 GPT 第二轮复审与用户验收并合并 main（详见 [docs/verification/F2.md](docs/verification/F2.md)）；F3 固定单 Worker 与 HPA 的 240 秒对照实验已完成正式实验、文档与清理，待 GPT 审查与用户验收（ROADMAP 未勾选，详见 [docs/verification/F3.md](docs/verification/F3.md)）。
 
 ## 目标架构
 
@@ -284,7 +286,7 @@ docker compose down
 
 本地演示凭据仅用于回环地址演示，禁止用于生产或对外共享环境：Gateway 使用合成 API Key `infergate-demo-synthetic-key-do-not-use-in-prod`；Grafana 管理员为 `admin` / `infergate-demo-admin`，并默认开启匿名 Viewer。
 
-### 5. kind 动态 Worker 与监控验收（F1/F2，不在默认 CI）
+### 5. kind 动态 Worker 与监控/弹性验收（F1/F2/F3，不在默认 CI）
 
 仓库提供 [deploy/kind](deploy/kind/README.md) 固定版本与独立集群脚本：kind `v0.33.0`、kubectl `v1.37.0`、`kindest/node:v1.37.0@sha256:a1ed…`、应用镜像 `infergate:kind-f1-v1`；使用独立集群 `infergate-f1`、独立 kubeconfig `~/.kube/infergate-f1.kubeconfig`、context `kind-infergate-f1` 与 namespace `infergate`，不修改用户默认 kubeconfig 或其他集群。清单包含固定 1 副本 Gateway（本地池 16、每实例容量 4）、1 副本 Mock Worker（容量 4）、仅 EndpointSlice list/watch 的最小 RBAC、ServiceAccount、ClusterIP Service、readiness/liveness、Worker preStop 与 requests/limits。F2 使用同一专用集群、kubeconfig/context；监控 values 与清单在 [deploy/monitoring](deploy/monitoring/)：`monitoring-up.sh` 安装轻量 kube-prometheus-stack（仅 Operator + Prometheus）与 prometheus-adapter、应用 Worker ServiceMonitor 且不启用 HPA，`monitoring-down.sh` 卸载监控；所有监控 Service 为 ClusterIP，Gateway SA 不变，Worker 不挂载 token。GitHub Actions 的 `make check` 不执行这项真实集群实验。
 
@@ -308,7 +310,7 @@ kubectl --context "$CTX" delete -f deploy/monitoring/manifests/20-worker-hpa.yam
 ./deploy/kind/down.sh
 ```
 
-F1 实验步骤、Pod UID 时间线、逐 Pod 执行计数、缩容排空、0 副本恢复、Pod 重建、RBAC 检查与原始数据位置见 [docs/verification/F1.md](docs/verification/F1.md)；F2 版本、逐 Pod 指标、HPA 与清理记录见 [docs/verification/F2.md](docs/verification/F2.md)。
+F1 实验步骤、Pod UID 时间线、逐 Pod 执行计数、缩容排空、0 副本恢复、Pod 重建、RBAC 检查与原始数据位置见 [docs/verification/F1.md](docs/verification/F1.md)；F2 版本、逐 Pod 指标、HPA 与清理记录见 [docs/verification/F2.md](docs/verification/F2.md)；F3 固定速率弹性对照步骤、逐 Pod 完成量、HPA 时间线、稳态窗口、缩容恢复与原始数据位置见 [docs/verification/F3.md](docs/verification/F3.md)。
 
 ## Makefile 与测试命令
 
@@ -349,6 +351,7 @@ mise exec -- go test -count=10 ./tests/integration/...
 - [F1 EndpointSlice 动态发现与 kind 验收记录](docs/verification/F1.md)：记录发现与排空实现、固定版本、Pod UID 时间线、逐 Pod 执行证据、4→2→1 排空、0 副本快速 503 与恢复、Pod 重建、RBAC、清理及证据边界。
 - [Kind 实验集群部署说明](deploy/kind/README.md)：F1/F2 部署资产、版本校验和、快速启动、访问、HPA 与清理命令。
 - [F2 自定义指标与 HPA 验收记录](docs/verification/F2.md)：记录 ServiceMonitor/targetPort 取舍、Adapter 规则与 APIService 版本、逐 Pod 指标、HPA 读数、传播/收敛数据、清理修复及限制。
+- [F3 固定副本与 Worker HPA 对照实验记录](docs/verification/F3.md)：记录 14 RPS × 240s 的 A/B 全程/过渡/稳态结果、HPA 1→4→1 时间线、逐 Pod 完成量、排队桶估算、过渡失败、排空/缩容/恢复、证据边界与清理校验。
 - [项目手册](docs/InferGate-Handbook.md)：整体架构、设计取舍与实验说明。
 - [技术规格](docs/SPEC.md)：A1–F2 契约、HTTP/gRPC 协议、调度规格与 Kubernetes 验收要求。
 - [开发路线](docs/ROADMAP.md)：春招版三个 Sprint 与历史验收记录。
