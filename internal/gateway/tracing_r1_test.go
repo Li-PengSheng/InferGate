@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -600,6 +602,283 @@ func TestGatewayTracingStreamTerminalOutcomes(t *testing.T) {
 		assertStreamRootOutcome(t, root, "cancelled")
 		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
 	})
+}
+
+func TestGatewayTracingRemoteUpstreamSpanLifecycle(t *testing.T) {
+	const (
+		rootSpanName   = "gateway.chat_completions"
+		unarySpanName  = "gateway.remote.generate"
+		streamSpanName = "gateway.remote.stream"
+	)
+	content := func(s string) *inferencev1.GenerateChunk {
+		return &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Delta{Delta: &inferencev1.DeltaChunk{Content: &s}}}
+	}
+	finalChunk := &inferencev1.GenerateChunk{Payload: &inferencev1.GenerateChunk_Final{Final: &inferencev1.FinalChunk{FinishReason: "stop"}}}
+
+	t.Run("远程 Unary 上游完成后下游写入阻塞仍结束上游 Span", func(t *testing.T) {
+		recorder := installTracingRecorder(t)
+		remote := &tracingRemoteClient{
+			generateFn: func(_ context.Context, req *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				out := tracingSecretOutput
+				return &inferencev1.GenerateResponse{
+					Model:        req.GetModel(),
+					Message:      &inferencev1.Message{Role: "assistant", Content: &out},
+					FinishReason: "stop",
+				}, nil
+			},
+			streamFn: func(context.Context, *inferencev1.GenerateRequest, bool) (GenerateChunkStream, error) {
+				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable}
+			},
+		}
+		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
+		reqCtx, cancel := context.WithCancel(context.Background())
+		writer := newBlockingWriteResponseWriter(reqCtx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			router.ServeHTTP(writer, tracingChatRequest(reqCtx, "remote-chat"))
+		}()
+		t.Cleanup(func() {
+			cancel()
+			writer.releaseWrite()
+			waitDoneDuringCleanup(t, done)
+		})
+		waitClosed(t, writer.entered, "downstream write did not start")
+
+		// 上游调用已返回且 Handler 正阻塞在下游写入时，上游 Span 必须已经结束。
+		remoteSpan := endedSpanByName(t, recorder, unarySpanName)
+		assertUnaryRootOutcome(t, remoteSpan, "completed", "")
+		for _, sp := range recorder.Ended() {
+			if sp.Name() == rootSpanName {
+				t.Fatal("root span ended before downstream write completed")
+			}
+		}
+
+		writer.releaseWrite()
+		waitClosed(t, done, "request did not finish after releasing downstream write")
+		if got := writer.status(); got != http.StatusOK {
+			t.Fatalf("status = %d, want 200 body=%s", got, writer.bodyString())
+		}
+		root := endedSpanByName(t, recorder, rootSpanName)
+		assertUnaryRootOutcome(t, root, "completed", "")
+		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
+	})
+
+	t.Run("远程 SSE 合法完成后 DONE 写入失败", func(t *testing.T) {
+		recorder := installTracingRecorder(t)
+		remote := &tracingRemoteClient{
+			generateFn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable}
+			},
+			streamFn: func(ctx context.Context, _ *inferencev1.GenerateRequest, _ bool) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{
+					{chunk: content(tracingSecretOutput)},
+					{chunk: finalChunk},
+					{err: io.EOF},
+				}}, nil
+			},
+		}
+		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
+		writer := &flushErrorResponseWriter{
+			failOnFlush: 3,
+			flushErr:    errors.New("simulated done flush failure"),
+		}
+		router.ServeHTTP(writer, tracingStreamRequest(context.Background(), "remote-chat"))
+
+		root := endedSpanByName(t, recorder, rootSpanName)
+		assertStreamRootOutcome(t, root, "failed")
+		remoteSpan := endedSpanByName(t, recorder, streamSpanName)
+		assertUnaryRootOutcome(t, remoteSpan, "completed", "")
+		if remoteSpan.Parent().SpanID() != root.SpanContext().SpanID() {
+			t.Fatal("gateway.remote.stream parent is not root span")
+		}
+		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
+	})
+
+	t.Run("远程 SSE 建流失败记录上游错误", func(t *testing.T) {
+		recorder := installTracingRecorder(t)
+		remote := &tracingRemoteClient{
+			generateFn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable}
+			},
+			streamFn: func(context.Context, *inferencev1.GenerateRequest, bool) (GenerateChunkStream, error) {
+				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable, Message: tracingSecretError}
+			},
+		}
+		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
+		rec := newDeadlineRecorder()
+		router.ServeHTTP(rec, tracingStreamRequest(context.Background(), "remote-chat"))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 body=%s", rec.Code, rec.Body.String())
+		}
+		root := endedSpanByName(t, recorder, rootSpanName)
+		assertStreamRootOutcome(t, root, "failed")
+		remoteSpan := endedSpanByName(t, recorder, streamSpanName)
+		assertUnaryRootOutcome(t, remoteSpan, "failed", "upstream_unavailable")
+		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretError, testRouterAPIKey)
+	})
+
+	t.Run("远程 SSE Recv 错误记录上游错误", func(t *testing.T) {
+		recorder := installTracingRecorder(t)
+		remote := &tracingRemoteClient{
+			generateFn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable}
+			},
+			streamFn: func(ctx context.Context, _ *inferencev1.GenerateRequest, _ bool) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{
+					{chunk: content(tracingSecretOutput)},
+					{err: &backend.UpstreamError{Kind: backend.UpstreamErrProtocol, Message: tracingSecretError}},
+				}}, nil
+			},
+		}
+		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
+		rec := newDeadlineRecorder()
+		router.ServeHTTP(rec, tracingStreamRequest(context.Background(), "remote-chat"))
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "[DONE]") {
+			t.Fatalf("stream response = %d %s", rec.Code, rec.Body.String())
+		}
+		root := endedSpanByName(t, recorder, rootSpanName)
+		assertStreamRootOutcome(t, root, "failed")
+		remoteSpan := endedSpanByName(t, recorder, streamSpanName)
+		assertUnaryRootOutcome(t, remoteSpan, "failed", "upstream_protocol_error")
+		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, tracingSecretError, testRouterAPIKey)
+	})
+
+	t.Run("远程 SSE 上游未完成时下游写失败记为提前终止", func(t *testing.T) {
+		recorder := installTracingRecorder(t)
+		remote := &tracingRemoteClient{
+			generateFn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable}
+			},
+			streamFn: func(ctx context.Context, _ *inferencev1.GenerateRequest, _ bool) (GenerateChunkStream, error) {
+				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{
+					{chunk: content(tracingSecretOutput)},
+					{chunk: finalChunk},
+					{err: io.EOF},
+				}}, nil
+			},
+		}
+		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
+		writer := &flushErrorResponseWriter{
+			failOnFlush: 1,
+			flushErr:    errors.New("simulated first-frame flush failure"),
+		}
+		router.ServeHTTP(writer, tracingStreamRequest(context.Background(), "remote-chat"))
+
+		root := endedSpanByName(t, recorder, rootSpanName)
+		assertStreamRootOutcome(t, root, "failed")
+		remoteSpan := endedSpanByName(t, recorder, streamSpanName)
+		assertUnaryRootOutcome(t, remoteSpan, "cancelled", "")
+		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
+	})
+
+	t.Run("远程 SSE 上游未完成时客户端取消记为提前终止", func(t *testing.T) {
+		recorder := installTracingRecorder(t)
+		entered := make(chan struct{})
+		remote := &tracingRemoteClient{
+			generateFn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable}
+			},
+			streamFn: func(ctx context.Context, _ *inferencev1.GenerateRequest, _ bool) (GenerateChunkStream, error) {
+				return &ctxBlockingStream{ctx: ctx, first: content(tracingSecretOutput), entered: entered}, nil
+			},
+		}
+		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
+		reqCtx, cancel := context.WithCancel(context.Background())
+		rec := newDeadlineRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			router.ServeHTTP(rec, tracingStreamRequest(reqCtx, "remote-chat"))
+		}()
+		t.Cleanup(func() {
+			cancel()
+			waitDoneDuringCleanup(t, done)
+		})
+		waitClosed(t, entered, "remote stream did not block before final")
+		cancel()
+		waitClosed(t, done, "remote stream did not finish after cancel")
+
+		root := endedSpanByName(t, recorder, rootSpanName)
+		assertStreamRootOutcome(t, root, "cancelled")
+		remoteSpan := endedSpanByName(t, recorder, streamSpanName)
+		assertUnaryRootOutcome(t, remoteSpan, "cancelled", "")
+		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
+	})
+}
+
+// blockingWriteResponseWriter 在 Write 阶段阻塞，同时响应测试显式放行与请求 Context 取消；
+// 用于在 Handler 已收到上游结果但尚未完成下游写入时观察 Span 生命周期。
+type blockingWriteResponseWriter struct {
+	ctx         context.Context
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+	releaseOnce sync.Once
+
+	mu     sync.Mutex
+	header http.Header
+	code   int
+	buf    bytes.Buffer
+}
+
+func newBlockingWriteResponseWriter(ctx context.Context) *blockingWriteResponseWriter {
+	return &blockingWriteResponseWriter{
+		ctx:     ctx,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (w *blockingWriteResponseWriter) Header() http.Header {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *blockingWriteResponseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.code == 0 {
+		w.code = code
+	}
+}
+
+func (w *blockingWriteResponseWriter) Write(p []byte) (int, error) {
+	w.enteredOnce.Do(func() { close(w.entered) })
+	select {
+	case <-w.release:
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	return w.buf.Write(p)
+}
+
+func (w *blockingWriteResponseWriter) releaseWrite() {
+	w.releaseOnce.Do(func() { close(w.release) })
+}
+
+func (w *blockingWriteResponseWriter) status() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.code == 0 {
+		return http.StatusOK
+	}
+	return w.code
+}
+
+func (w *blockingWriteResponseWriter) bodyString() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
 
 func waitClosed(t *testing.T, ch <-chan struct{}, failure string) {

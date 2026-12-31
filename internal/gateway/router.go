@@ -556,12 +556,12 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 			}
 
 			remoteCtx, remoteSpan := observability.Tracer().Start(rpcCtx, "gateway.remote.generate")
-			defer remoteSpan.End()
 			pbResp, err := cfg.RemoteClient.Generate(remoteCtx, parsed.Generate)
 			if err != nil {
 				mappedErr, clientCanceled := MapUpstreamError(reqCtx, rpcCtx, err)
 				if clientCanceled {
 					markSpanTerminal(remoteSpan, observability.StreamOutcomeCancelled, "")
+					remoteSpan.End()
 					markSpanTerminal(rootSpan, observability.StreamOutcomeCancelled, "")
 					cfg.Logger.Info("gateway remote request cancelled",
 						"request_id", reqID,
@@ -570,6 +570,7 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 					return
 				}
 				markSpanAPIError(remoteSpan, mappedErr)
+				remoteSpan.End()
 				markSpanAPIError(rootSpan, mappedErr)
 				cfg.Logger.Warn("gateway remote upstream call failed",
 					"request_id", reqID,
@@ -579,7 +580,9 @@ func chatCompletionsHandler(cfg RouterConfig, pools map[string]ModelPoolConfig, 
 				writeAPIError(c, mappedErr)
 				return
 			}
+			// 上游调用结果已明确，先结束上游 Span，再执行响应转换与下游写入。
 			markSpanTerminal(remoteSpan, observability.StreamOutcomeCompleted, "")
+			remoteSpan.End()
 
 			httpResp, apiErr := FromGenerateResponse(reqID, parsed.Pool.ModelAlias, pbResp)
 			if apiErr != nil {

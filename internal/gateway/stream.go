@@ -325,10 +325,7 @@ func serveStreamCompletion(
 	if modelAlias == "" {
 		modelAlias = cfg.Pool.ModelAlias
 	}
-	var (
-		outcomeSettled bool
-		upstreamSpan   trace.Span
-	)
+	var outcomeSettled bool
 	settleOutcome := func(outcome string) {
 		if outcomeSettled {
 			return
@@ -341,9 +338,6 @@ func serveStreamCompletion(
 				sp.SetStatus(otelcodes.Error, outcome)
 			}
 		}
-		if upstreamSpan != nil {
-			markSpanTerminal(upstreamSpan, outcome, "")
-		}
 	}
 	if openStream == nil {
 		settleOutcome(observability.StreamOutcomeFailed)
@@ -355,11 +349,33 @@ func serveStreamCompletion(
 	}
 
 	// 远程 HTTP 调用没有 otelgrpc 自动埋点，由本协程持有独立上游 Span 覆盖建连、头部等待与完整 Recv 生命周期；
-	// 本地 gRPC 的上游 Span 由 otelgrpc StatsHandler 生成，不能在此重复创建。
+	// 上游是否完成与 Gateway 下游交付由两个独立事实决定：上游 Span 只在上游建立/读取/终止边界结算，
+	// Gateway 根 Span 仍由 settleOutcome 唯一结算。本地 gRPC 上游 Span 由 otelgrpc StatsHandler 生成，不重复创建。
+	var (
+		upstreamSpan    trace.Span
+		upstreamSettled bool
+	)
+	finishUpstream := func(outcome, errorCode string) {
+		if upstreamSpan == nil || upstreamSettled {
+			return
+		}
+		upstreamSettled = true
+		markSpanTerminal(upstreamSpan, outcome, errorCode)
+		upstreamSpan.End()
+	}
+	finishUpstreamAPIError := func(apiErr APIError) {
+		if upstreamSpan == nil || upstreamSettled {
+			return
+		}
+		upstreamSettled = true
+		markSpanAPIError(upstreamSpan, apiErr)
+		upstreamSpan.End()
+	}
 	streamCtx := rpcCtx
 	if !isLocalGRPC {
 		streamCtx, upstreamSpan = observability.Tracer().Start(rpcCtx, "gateway.remote.stream")
-		defer upstreamSpan.End()
+		// 兜底：任何异常提前返回都结束上游 Span 并按其被调用方提前终止记录，避免泄漏未结束 Span。
+		defer finishUpstream(observability.StreamOutcomeCancelled, "")
 	}
 
 	// 重要边界：建流返回 err == nil 仅表示客户端建流成功，绝不提前提交 HTTP 200，
@@ -379,6 +395,7 @@ func serveStreamCompletion(
 		}
 		mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, err)
 		if clientCanceled {
+			finishUpstream(observability.StreamOutcomeCancelled, "")
 			settleOutcome(observability.StreamOutcomeCancelled)
 			cfg.Logger.Info("gateway stream cancelled during open",
 				"request_id", reqID,
@@ -386,6 +403,7 @@ func serveStreamCompletion(
 			)
 			return
 		}
+		finishUpstreamAPIError(mappedErr)
 		if mappedErr.Code == "request_timeout" {
 			settleOutcome(observability.StreamOutcomeExpired)
 		} else {
@@ -474,6 +492,12 @@ func serveStreamCompletion(
 		}
 	}
 
+	// failUpstream 用于上游协议/读取错误：先结束上游 Span 并记录对应有限错误码，再结算根 Span。
+	failUpstream := func(apiErr APIError, logReason string, grpcCode string) {
+		finishUpstreamAPIError(apiErr)
+		failStream(apiErr, logReason, grpcCode)
+	}
+
 	// handleWriteError 统一区分五类写路径失败：
 	//  1. 写入前总预算耗尽（errStreamBudgetExhausted）-> 走 failStream 返回 504 JSON 或有界 SSE timeout error；
 	//  2. 底层 Writer 不支持 SetWriteDeadline（errWriteDeadlineUnsupported）-> 未提交首帧返回 500 JSON，已提交则立即中止；
@@ -483,15 +507,19 @@ func serveStreamCompletion(
 	//  5. 真实下游 Write/Flush 失败（此时首帧必然已提交且 writer.writeFailed==true）-> 立即取消 RPC 并记录失败，不再向损坏连接写错误帧。
 	handleWriteError := func(wErr error, stage string) {
 		if errors.Is(wErr, errStreamBudgetExhausted) {
-			failStream(*newRequestTimeoutError("inference request timed out"), stage+"_budget_exhausted", "DeadlineExceeded")
+			timeoutErr := *newRequestTimeoutError("inference request timed out")
+			finishUpstreamAPIError(timeoutErr)
+			failStream(timeoutErr, stage+"_budget_exhausted", "DeadlineExceeded")
 			return
 		}
 		if errors.Is(wErr, errWriteDeadlineUnsupported) {
+			finishUpstream(observability.StreamOutcomeCancelled, "")
 			failStream(*newInternalError("sse_write_deadline_unsupported", "streaming response writer does not support write deadline"), stage+"_write_deadline_unsupported", "Internal")
 			return
 		}
 		cancelRPC()
 		if errors.Is(wErr, context.Canceled) || errors.Is(reqCtx.Err(), context.Canceled) {
+			finishUpstream(observability.StreamOutcomeCancelled, "")
 			settleWithRecv(observability.StreamOutcomeCancelled)
 			cfg.Logger.Info("gateway stream cancelled before/during write",
 				"request_id", reqID,
@@ -501,6 +529,8 @@ func serveStreamCompletion(
 			)
 			return
 		}
+		// 下游写入失败会顺带取消尚未完成的上游流；这属于调用方/下游提前终止，不是上游自身故障。
+		finishUpstream(observability.StreamOutcomeCancelled, "")
 		settleWithRecv(observability.StreamOutcomeFailed)
 		var wdErr *writeDeadlineError
 		if errors.As(wErr, &wdErr) {
@@ -532,7 +562,7 @@ func serveStreamCompletion(
 		if recvErr != nil {
 			if errors.Is(recvErr, io.EOF) {
 				if state != streamStateAwaitEOF || pendingFinal == nil {
-					failStream(
+					failUpstream(
 						*newBadGatewayError("upstream_unexpected_eof", "upstream stream ended before final chunk"),
 						"unexpected_eof",
 						"OK",
@@ -540,6 +570,8 @@ func serveStreamCompletion(
 					return
 				}
 
+				// 收到唯一合法 final 且读取到正常 io.EOF 即确认上游流完成；此后下游写入失败只影响根 Span。
+				finishUpstream(observability.StreamOutcomeCompleted, "")
 				// 仅在收到唯一合法 final 且读取到正常 io.EOF 后，才确认上游流成功并输出终态帧与唯一 [DONE]。
 				finishFrame, usageFrame, encErr := encodeTerminalSSEFrames(
 					completionID,
@@ -580,6 +612,7 @@ func serveStreamCompletion(
 			cancelRPC()
 			mappedErr, clientCanceled := mapErr(reqCtx, rpcCtx, recvErr)
 			if clientCanceled {
+				finishUpstream(observability.StreamOutcomeCancelled, "")
 				settleWithRecv(observability.StreamOutcomeCancelled)
 				cfg.Logger.Info("gateway stream cancelled by client",
 					"request_id", reqID,
@@ -588,6 +621,7 @@ func serveStreamCompletion(
 				)
 				return
 			}
+			finishUpstreamAPIError(mappedErr)
 			if !writer.committed && isLocalGRPC {
 				if reason, ok := workerRejectionReason(mappedErr, recvErr); ok {
 					observeGatewayRejection(c, reason)
@@ -598,7 +632,7 @@ func serveStreamCompletion(
 		}
 
 		if chunk == nil || chunk.Payload == nil {
-			failStream(
+			failUpstream(
 				*newBadGatewayError("upstream_protocol_error", "upstream stream returned empty chunk payload"),
 				"empty_payload",
 				"OK",
@@ -609,7 +643,7 @@ func serveStreamCompletion(
 		switch p := chunk.Payload.(type) {
 		case *inferencev1.GenerateChunk_Delta:
 			if state == streamStateAwaitEOF {
-				failStream(
+				failUpstream(
 					*newBadGatewayError("upstream_protocol_error", "upstream stream emitted delta after final chunk"),
 					"delta_after_final",
 					"OK",
@@ -618,7 +652,7 @@ func serveStreamCompletion(
 			}
 			frame, protoErr := encodeDeltaSSEFrame(completionID, created, modelAlias, p.Delta, cfg.MaxSSEEventBytes)
 			if protoErr != nil {
-				failStream(*protoErr, "invalid_delta", "OK")
+				failUpstream(*protoErr, "invalid_delta", "OK")
 				return
 			}
 			if wErr := writer.writeFrame(frame); wErr != nil {
@@ -642,7 +676,7 @@ func serveStreamCompletion(
 
 		case *inferencev1.GenerateChunk_Final:
 			if state == streamStateAwaitEOF {
-				failStream(
+				failUpstream(
 					*newBadGatewayError("upstream_protocol_error", "upstream stream emitted duplicate final chunk"),
 					"duplicate_final",
 					"OK",
@@ -650,7 +684,7 @@ func serveStreamCompletion(
 				return
 			}
 			if err := validateFinalChunk(p.Final); err != nil {
-				failStream(
+				failUpstream(
 					*newBadGatewayError("upstream_protocol_error", err.Error()),
 					"invalid_final",
 					"OK",
@@ -662,7 +696,7 @@ func serveStreamCompletion(
 			state = streamStateAwaitEOF
 
 		default:
-			failStream(
+			failUpstream(
 				*newBadGatewayError("upstream_protocol_error", "upstream stream returned unsupported chunk payload"),
 				"unsupported_payload",
 				"OK",
