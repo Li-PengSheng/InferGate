@@ -369,15 +369,29 @@ func TestGatewayTracingUnaryTerminalOutcomes(t *testing.T) {
 	t.Run("请求截止时间耗尽", func(t *testing.T) {
 		recorder := installTracingRecorder(t)
 		sched := newTestLocalScheduler(t, 4)
+		entered := make(chan struct{})
 		worker := &fnUnaryWorker{fn: func(ctx context.Context, _ *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
+			close(entered)
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}}
 		router := newTracingLocalRouter(t, sched, fixedWorkerResolver(worker, nil))
-		reqCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancel()
+		// 使用手动 deadline 上下文：先确认请求已进入 Worker，再触发 DeadlineExceeded，
+		// 避免真实短计时在慢调度或 -race 下提前超时、误走入口阶段分支。
+		reqCtx := newManualDeadlineContext()
 		rec := newDeadlineRecorder()
-		router.ServeHTTP(rec, tracingChatRequest(reqCtx, "mock-chat"))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			router.ServeHTTP(rec, tracingChatRequest(reqCtx, "mock-chat"))
+		}()
+		t.Cleanup(func() {
+			reqCtx.triggerDeadline()
+			waitDoneDuringCleanup(t, done)
+		})
+		waitClosed(t, entered, "request did not reach worker")
+		reqCtx.triggerDeadline()
+		waitClosed(t, done, "request did not finish after deadline exceeded")
 		if rec.Code != http.StatusGatewayTimeout {
 			t.Fatalf("status = %d, want 504 body=%s", rec.Code, rec.Body.String())
 		}
@@ -403,17 +417,13 @@ func TestGatewayTracingUnaryTerminalOutcomes(t *testing.T) {
 			defer close(done)
 			router.ServeHTTP(rec, tracingChatRequest(reqCtx, "mock-chat"))
 		}()
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("request did not reach worker")
-		}
+		t.Cleanup(func() {
+			cancel()
+			waitDoneDuringCleanup(t, done)
+		})
+		waitClosed(t, entered, "request did not reach worker")
 		cancel()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("request did not finish after client cancel")
-		}
+		waitClosed(t, done, "request did not finish after client cancel")
 		root := endedSpanByName(t, recorder, rootSpanName)
 		assertUnaryRootOutcome(t, root, "cancelled", "")
 		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, testRouterAPIKey)
@@ -501,6 +511,8 @@ func TestGatewayTracingStreamTerminalOutcomes(t *testing.T) {
 		var streamCtx context.Context
 		entered := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		remote := &tracingRemoteClient{
 			generateFn: func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error) {
 				return nil, &backend.UpstreamError{Kind: backend.UpstreamErrUnavailable}
@@ -511,26 +523,32 @@ func TestGatewayTracingStreamTerminalOutcomes(t *testing.T) {
 				mu.Unlock()
 				return &scriptedChunkStream{ctx: ctx, steps: []streamStep{
 					{chunk: content(tracingSecretOutput)},
-					{chunk: finalChunk, hook: func(context.Context) {
+					{chunk: finalChunk, hook: func(hookCtx context.Context) {
 						close(entered)
-						<-release
+						// 阻塞点同时响应显式放行与请求 Context 取消，测试异常退出时不会永久占用 Handler/Lease。
+						select {
+						case <-release:
+						case <-hookCtx.Done():
+						}
 					}},
 					{err: io.EOF},
 				}}, nil
 			},
 		}
 		router, _, _ := newDualPoolRouterForTest(t, 8, 2, nil, nil, remote)
+		reqCtx, cancel := context.WithCancel(context.Background())
 		rec := newDeadlineRecorder()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			router.ServeHTTP(rec, tracingStreamRequest(context.Background(), "remote-chat"))
+			router.ServeHTTP(rec, tracingStreamRequest(reqCtx, "remote-chat"))
 		}()
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("remote stream did not reach second Recv")
-		}
+		t.Cleanup(func() {
+			cancel()
+			closeRelease()
+			waitDoneDuringCleanup(t, done)
+		})
+		waitClosed(t, entered, "remote stream did not reach second Recv")
 		mu.Lock()
 		ctx := streamCtx
 		mu.Unlock()
@@ -542,12 +560,8 @@ func TestGatewayTracingStreamTerminalOutcomes(t *testing.T) {
 				t.Fatal("remote stream span ended before upstream stream completed")
 			}
 		}
-		close(release)
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("remote stream request did not finish")
-		}
+		closeRelease()
+		waitClosed(t, done, "remote stream request did not finish")
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "[DONE]") {
 			t.Fatalf("stream response = %d %s", rec.Code, rec.Body.String())
 		}
@@ -575,28 +589,75 @@ func TestGatewayTracingStreamTerminalOutcomes(t *testing.T) {
 			defer close(done)
 			r.ServeHTTP(rec, tracingStreamRequest(reqCtx, "mock-chat"))
 		}()
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("stream did not deliver first frame")
-		}
+		t.Cleanup(func() {
+			cancel()
+			waitDoneDuringCleanup(t, done)
+		})
+		waitClosed(t, entered, "stream did not deliver first frame")
 		cancel()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("stream did not finish after client cancel")
-		}
+		waitClosed(t, done, "stream did not finish after client cancel")
 		root := endedSpanByName(t, recorder, rootSpanName)
 		assertStreamRootOutcome(t, root, "cancelled")
 		assertNoSensitiveSpanContent(t, recorder, tracingSecretPrompt, tracingSecretOutput, testRouterAPIKey)
 	})
 }
 
+func waitClosed(t *testing.T, ch <-chan struct{}, failure string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(failure)
+	}
+}
+
+// waitDoneDuringCleanup 在 t.Cleanup 中等待 Handler goroutine 有界退出；
+// 调用方必须在 installTracingRecorder 之后注册 Cleanup，保证先等请求退出再恢复全局 TracerProvider。
+func waitDoneDuringCleanup(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Errorf("request goroutine did not exit during cleanup")
+	}
+}
+
+// manualDeadlineContext 允许测试先同步确认请求已进入 Worker，再确定性触发 DeadlineExceeded，
+// 避免依赖真实短计时在慢调度环境下提前命中入口检查。
+type manualDeadlineContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newManualDeadlineContext() *manualDeadlineContext {
+	return &manualDeadlineContext{
+		Context: context.Background(),
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *manualDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *manualDeadlineContext) Done() <-chan struct{}       { return c.done }
+func (c *manualDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *manualDeadlineContext) triggerDeadline() {
+	c.once.Do(func() { close(c.done) })
+}
+
 type ctxBlockingStream struct {
-	ctx     context.Context
-	first   *inferencev1.GenerateChunk
-	entered chan struct{}
-	idx     int
+	ctx         context.Context
+	first       *inferencev1.GenerateChunk
+	entered     chan struct{}
+	enteredOnce sync.Once
+	idx         int
 }
 
 func (s *ctxBlockingStream) Recv() (*inferencev1.GenerateChunk, error) {
@@ -604,7 +665,7 @@ func (s *ctxBlockingStream) Recv() (*inferencev1.GenerateChunk, error) {
 		s.idx++
 		return s.first, nil
 	}
-	close(s.entered)
+	s.enteredOnce.Do(func() { close(s.entered) })
 	<-s.ctx.Done()
 	return nil, s.ctx.Err()
 }
