@@ -71,7 +71,7 @@ Gateway 监听 HTTP :8080。Worker 监听内部 gRPC :50051 和管理 HTTP :9091
 | INFERGATE_GATEWAY_REQUEST_TIMEOUT | `10s` | 正数 Go duration；从 HTTP 请求入口开始计算的端到端超时预算（同时约束请求体读取阶段与 Worker RPC 阶段），并遵守调用方上下文中更早的 deadline |
 
 - **接入边界**：Gateway 不依赖 Worker 先行在线即可启动；整个进程生命周期复用单个 `grpc.ClientConn`（当前本地开发采用明文 gRPC，关闭 `WaitForReady`、不做每请求拨号或自动重试）。Gin 关闭尾斜杠/路径自动重定向并启用 `HandleMethodNotAllowed`，使未知路径（404）与错误方法（405）均携带 `X-Request-ID` 与统一 JSON 错误信封。
-- **请求处理顺序**：入口生成独立 `X-Request-ID` 并锚定超时截止时间 → 安全异常恢复 → `/healthz`（免鉴权、免入口限流）或业务链（唯一静态 Bearer 鉴权 401 → 非阻塞入口 Handler 限流 429 → `1 MiB` 请求体与 `ResponseController.SetReadDeadline` 读超时约束 413/504 → 原始 UTF-8 与孤立 JSON 代理项校验 400 → 严格单 JSON 解析与模型映射 400/404 → 一次性 `max_tokens` 解析 → Worker `Generate` RPC → HTTP JSON 响应）。`stream=true` 在 A4 明确返回 400（说明 B1 尚未支持），A4 暂不伪造 `/readyz`。
+- **请求处理顺序**：入口生成独立 `X-Request-ID` 并锚定超时截止时间 → 安全异常恢复 → `/healthz`（免鉴权、免入口限流）或业务链（唯一静态 Bearer 鉴权 401 → 非阻塞入口 Handler 限流 429 → `1 MiB` 请求体与 `ResponseController.SetReadDeadline` 读超时约束 413/504 → 原始 UTF-8 与孤立 JSON 代理项校验 400 → 严格单 JSON 解析与模型映射 400/404 → 一次性 `max_tokens` 解析 → Worker `Generate` RPC → HTTP JSON 响应）。`stream=true` 在 A4 阶段明确返回 400（B1 起按下方流式契约支持），A4 阶段暂不伪造 `/readyz`。
 - **停机顺序**：收到 `SIGINT`/`SIGTERM` 后，先停止接收新 HTTP 连接并在停机预算内排空在途请求（超时取消请求上下文并强制关闭），待 HTTP 服务退出后再关闭共享 `ClientConn`。
 
 ### B1 流式推理与 SSE 安全上限约定
@@ -277,6 +277,7 @@ Gateway 与 Worker 使用 otelgrpc 和一致的 TraceContext 传播配置。分�
 
 - Gateway 通过独立内部管理端口 `INFERGATE_GATEWAY_ADMIN_ADDR`（默认 `127.0.0.1:9092`，禁止与 `INFERGATE_GATEWAY_HTTP_ADDR` 相同）提供 `GET /metrics`，公开业务端口严禁暴露 `/metrics`。Worker 复用已有管理端口 `INFERGATE_WORKER_ADMIN_ADDR`（默认 `:9091`）提供 `GET /metrics`、内部 `GET /readyz` 与仅接受回环请求的幂等 `GET /drain`（preStop 通过 `worker drain` 子命令触发，见 F1 约定）。
 - OpenTelemetry 通过 `INFERGATE_OTEL_ENABLED`（默认 `false`）、`INFERGATE_OTEL_EXPORTER_OTLP_ENDPOINT`（启用时默认 `127.0.0.1:4317`，明文 OTLP gRPC）、`INFERGATE_OTEL_SERVICE_NAME`（默认 `infergate-gateway` / `infergate-worker`）与 `INFERGATE_OTEL_SAMPLE_RATIO`（默认 `1.0`，范围 `[0, 1]`）配置；未启用时不连接外部收集器。`otelgrpc` 仅传播 W3C `TraceContext`，过滤 `/grpc.health.v1.Health/` 与 `GetStatus` 探测噪声；流式增量通过首内容/首工具 Span Event 记录，不为每个 token 创建独立 Span。
+- **当前实现差异**：Gateway 的 `gateway.chat_completions` 根 Span 目前仍在请求解析、鉴权与入口限流之后创建，因此这些早期拒绝路径暂无根 Span；目标仍为从 HTTP 入口完整覆盖。详见 [ISSUES.md](ISSUES.md) 的 R1-05，后续在不改变契约目标的前提下补齐。
 
 ### 本地 pprof 诊断（D3.1）
 
@@ -307,7 +308,7 @@ kind + kube-prometheus-stack + ServiceMonitor + prometheus-adapter + autoscaling
 5. 按实际就绪与接流时间分段。1→2→3→4 为参考轨迹，记录实际变化，不要求固定轮数。扩容过渡期单列 429、504，不能从总失败率剔除。四副本均接流且前期积压消退后统计稳态，窗口不足则延长施压并记录原因。与同等时长单副本窗口比较成功吞吐及排队 P95，报告样本量。确定性流量下稳态拒绝率目标为零，非零时排查抖动、排队和容量，不把理论容量当作保证。停压后另计缩容时间，确认两端在途、队列与预留均归零。
 6. 提交可重建集群的脚本、固定版本清单、受限 RBAC、资源 requests/limits、探针、压测与清理命令。结论限定为模拟 Worker 水平扩缩，不外推到物理 GPU。
 
-F1 已通过最终复审与验收，固定版本、清单、最小权限 RBAC 与真实 kind 验收记录见 [docs/verification/F1.md](verification/F1.md)。F2 已通过 GPT 第二轮复审与用户验收并合并 main：轻量 kube-prometheus-stack 与 prometheus-adapter、复用 Worker Service 的 ServiceMonitor（每 5 秒抓取 Pod 9091）、仅 `mock_worker_active_requests` 的即时 Gauge 规则与 `autoscaling/v2` HPA（仅 mock-llm-worker，1–4 副本，AverageValue 3，缩容稳定窗口 120 秒）；Worker 层核对使用原始 `/metrics` 与 gRPC `GetStatus`（现有 Worker 日志没有逐请求活跃计数），记录见 [docs/verification/F2.md](verification/F2.md)。F2 的 HPA 验证仅观察到 1→2→3 扩容，未执行 F3 的 1→4→1 对照实验；F3 已完成固定单 Worker 与 HPA 的 240 秒对照实验、证据与文档，已通过 GPT 第二轮复审（P1-01、P2-01、P2-02 全部关闭，无新增阻塞问题）与用户验收，按收尾流程合并至 main，[ROADMAP](ROADMAP.md) F3 已勾选（详见 [F3.md](verification/F3.md)）。
+F1、F2 与 F3 的固定版本、部署清单与验收记录分别见 [docs/verification/F1.md](verification/F1.md)、[docs/verification/F2.md](verification/F2.md) 与 [docs/verification/F3.md](verification/F3.md)。F2 采用轻量 kube-prometheus-stack 与 prometheus-adapter、复用 Worker Service 的 ServiceMonitor（每 5 秒抓取 Pod 9091）、仅 `mock_worker_active_requests` 的即时 Gauge 规则与 `autoscaling/v2` HPA（仅 mock-llm-worker，1–4 副本，AverageValue 3，缩容稳定窗口 120 秒）；Worker 层核对使用原始 `/metrics` 与 gRPC `GetStatus`（现有 Worker 日志没有逐请求活跃计数）。F2 验收时仅观察到 1→2→3 扩容，完整的 1→4→1 对照实验由 F3 完成，结果与边界见 F3 记录。
 
 ## 7. 明确排除
 
