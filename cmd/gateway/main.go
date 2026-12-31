@@ -173,9 +173,10 @@ func runWithDeps(
 		cfg.DiscoveryMode = config.DiscoveryModeStatic
 	}
 	// 阶段 1：在创建任何 Worker ClientConn 之前初始化 Tracing。
-	// otelgrpc 的 StatsHandler 在构造时捕获当前全局 TracerProvider，若晚于 Registry.Reconcile 初始化，
-	// 静态 Worker 的 gRPC Client Span 会永久绑定到旧 noop Provider；同时早于端口绑定，
-	// 初始化失败时不会遗留 Listener。defer 最后执行，保证 HTTP 排空且连接关闭后再有界关闭 TracerProvider。
+	// otelgrpc 的 StatsHandler 在构造时读取当前全局 TracerProvider 与传播器；先初始化可确保
+	// ClientConn 的 StatsHandler 直接使用本轮启动配置的全局 Provider（启用时为新建 SDK Provider，关闭时保持默认行为），
+	// 不依赖全局 Provider 的延迟委托时机。同时早于端口绑定，初始化失败时不会遗留 Listener。
+	// defer 最后执行，保证 HTTP 排空且连接关闭后再有界关闭 TracerProvider。
 	shutdownTracing, err := initTracing(ctx, observability.TracingConfig{
 		Enabled:      cfg.OTel.Enabled,
 		OTLPEndpoint: cfg.OTel.OTLPEndpoint,
