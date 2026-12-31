@@ -46,7 +46,7 @@ flowchart TD
 - **实例与连接**：每个 Worker 实例复用长期 `grpc.ClientConn`，按健康探测结果开放接流；请求严格按调度器授予的 `Lease.InstanceID()` 派发，可用性故障时先停止该实例新派发再在限时预算内排空，不跨节点重放。`active_requests` 仅用于监控对账，调度只依据 `local_reserved`。
 - **SSE 状态机**：流式响应在首个合法事件前失败时返回统一 JSON 错误；收到唯一合法 `FinalChunk` 后等待正常 `EOF`，再输出终止帧与唯一 `[DONE]`。已提交响应后失败通过有界错误帧结束，不补发成功 `[DONE]`；单帧大小与单次下游写入均受限。
 - **显存保护**：启用保护的 Ollama Worker 依据显存采样进行准入：使用率 `>=90%` 暂停新派发，`<=85%` 恢复，中间保持原状态。采样失败或非法样本不刷新最近有效采样时间，也不覆盖已有暂停状态；无首个有效样本或有效样本超过 5 秒视为 `STALE` 并停止新派发，最近有效样本仍新鲜时继续按其状态判断。在途请求不中断，保护降低 OOM 风险但不保证避免 OOM。
-- **Kubernetes 发现与扩缩**：Gateway 使用 EndpointSlice SharedInformer 发现就绪 Pod，按 Pod UID 聚合与去重并保守处理 terminating、未就绪和地址冲突；Worker 通过 readiness、`worker drain` preStop 与有界 `GracefulStop` 排空。HPA 依据每 Pod 即时 `mock_worker_active_requests` Gauge 扩缩 Mock Worker。
+- **Kubernetes 发现与扩缩**：Gateway 使用 EndpointSlice SharedInformer 发现就绪 Pod，按 Pod UID 聚合与去重并保守处理 terminating、未就绪和地址冲突；Gateway Deployment 以 `/readyz` 作为 readiness、`/healthz` 作为 liveness，Worker 通过 readiness、`worker drain` preStop 与有界 `GracefulStop` 排空。HPA 依据每 Pod 即时 `mock_worker_active_requests` Gauge 扩缩 Mock Worker。
 
 ## 快速开始
 

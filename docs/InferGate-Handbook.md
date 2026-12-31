@@ -88,7 +88,7 @@ flowchart TD
 ## Kubernetes 发现与扩缩
 
 - 固定单 Gateway、单副本起步的 Mock Worker；Gateway 通过 EndpointSlice 发现就绪地址，按 Pod UID 区分实例，每个新增就绪 Pod 增加配置的实例容量。终止中或未就绪节点立即停派，旧请求保留计数直至完成。
-- Worker Deployment 使用 `/readyz`、`/healthz`、preStop 排空与 `terminationGracePeriodSeconds`；HPA 使用每 Pod 即时 `mock_worker_active_requests` Gauge，经 Prometheus Adapter 映射为自定义指标，不使用 rate 或长聚合窗口。
+- Gateway Deployment 使用 `/readyz` readiness 与 `/healthz` liveness；Worker Deployment 使用 `/readyz`、`/healthz`、preStop 排空与 `terminationGracePeriodSeconds`。HPA 使用每 Pod 即时 `mock_worker_active_requests` Gauge，经 Prometheus Adapter 映射为自定义指标，不使用 rate 或长聚合窗口。
 - 实验结论仅适用于单控制面、Mock Worker 与固定参数：F1 覆盖发现、排空与缩容，F2 覆盖逐 Pod 指标与 HPA 链路，F3 覆盖固定单 Worker 与 HPA 的 240 秒对照。三者均不宣称真实 GPU 或生产集群性能；详见 [F1](verification/F1.md)、[F2](verification/F2.md)、[F3](verification/F3.md) 与 [deploy/kind/README.md](../deploy/kind/README.md)。
 
 ## 文档入口

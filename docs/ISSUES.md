@@ -6,6 +6,18 @@
 
 - R1-05（P2）：Gateway 根 Span 仍在请求解析与入口拒绝之后创建，HTTP 入口阶段覆盖不足；本轮确认契约缺口但涉及中间件/根 Trace 结构调整，未扩大实现范围，详见下方 R1 记录。
 
+## R2 · 发布整理
+
+### R2-C1 · P1 · Gateway 缺少 SPEC 约定的 GET /readyz 与 Kubernetes readinessProbe
+
+**状态**　已通过失败测试复现并修复；定向单元、竞态与真实进程测试通过，真实 Kind 探针切换与 Pod 停止接流留待 R3 部署验收。
+
+**触发与复现**　[SPEC](SPEC.md) 第 2 节要求 Gateway 公开 `GET /readyz` 表示配置加载完毕、调度器已启动且未进入排空，且单池忙或暂时无后端不摘除网关。原实现公开 Router 仅注册 `/healthz`，新增 [readiness_test.go](../internal/gateway/readiness_test.go) 在实现前运行 `mise exec -- go test ./internal/gateway -run '^TestRouterReadyz' -count=1`，5 个用例均因 `/readyz` 返回 404 失败；部署清单 `30-gateway.yaml` 的 Gateway readinessProbe 也仍使用 `/healthz`。
+
+**根因与修复**　Gateway 未暴露 Scheduler 的唯一权威关闭状态，公开路由也未注册 `/readyz`。修复提交 `4af9c7a` 在 [scheduler.go](../internal/scheduler/scheduler.go) 增加轻量只读查询 `Scheduler.Ready()`，与 `Submit`/`Close` 共享 `capMu`，仅读取 `closed` 标志；不检查 Worker 健康、实例可用性、池容量或队列，也不执行 I/O。[router.go](../internal/gateway/router.go) 在业务组之外注册 `GET /readyz`：就绪返回 200 `{"status":"ready"}`，调度器关闭/排空时返回 503 `{"status":"not_ready"}`；不要求 Bearer、不占 HandlerLimiter、不入队或取 Lease、不调用 Worker/远程 API、不进入推理指标，并沿用 `X-Request-ID` 与 `SafeRecovery`。Gateway Deployment 的 readinessProbe 改为 `/readyz`，liveness 保持 `/healthz`。
+
+**回归与证据**　[readiness_test.go](../internal/gateway/readiness_test.go) 覆盖正常就绪、无可用 Worker 与池容量耗尽仍就绪、入口鉴权/限流隔离、不产生推理指标、关闭后保持 503、`/healthz` 保持 200 及关闭并发无竞态；[scheduler/readiness_test.go](../internal/scheduler/readiness_test.go) 验证 `Ready()` 随 `Close()` 不可逆变为 false。`mise exec -- go test -race -count=3 ./internal/gateway -run '^TestRouterReadyz'` 与 scheduler 定向竞态测试通过；[startup_test.go](../tests/integration/startup_test.go) 通过真实 Gateway 进程 TCP 验证 `/readyz` 已装配，并验证 Worker 退出后 Gateway 仍保持就绪。Gateway 停机时监听可能先关闭，不人为延长排空或保证外部观察到 503 窗口。Worker `/readyz` 行为保持原样。
+
 ## R1 · 工程正确性收尾
 
 ### R1-01 · P1 · OTel SampleRatio 接受 NaN 违反 [0,1] 配置契约

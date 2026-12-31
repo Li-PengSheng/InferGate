@@ -77,10 +77,10 @@ spec:
             - name: INFERGATE_GATEWAY_UPSTREAM_MODEL
               value: mock
           readinessProbe:
-            # Gateway 当前不提供 /readyz；HTTP 监听开始服务前配置、调度器与 Registry 已启动，
-            # 停机时监听关闭，因此 /healthz 只会在此装配完成且未停止时返回 200。
+            # /readyz 反映 Gateway 配置与调度器生命周期，不依赖 Worker 健康或容量；
+            # Worker 暂时离线、满载或 GPU 保护暂停不摘除 Gateway，调度器关闭/排空时才返回 503。
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
               scheme: HTTP
             periodSeconds: 2
