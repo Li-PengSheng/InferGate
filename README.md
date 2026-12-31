@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/Li-PengSheng/InferGate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Li-PengSheng/InferGate/actions/workflows/ci.yml)
 
-InferGate 是用 Go 实现的推理网关与 gRPC Worker：对外提供 OpenAI 兼容的 `POST /v1/chat/completions` 子集，支持普通 JSON 与 SSE 流式响应，统一接入本地 Mock、Ollama 与远程 OpenAI 兼容上游；在有限的推理执行容量下，把排队、拒绝、超时、取消、故障隔离和 Kubernetes 扩缩行为做成可观测、可测试的工程实现。
+InferGate 是用 Go 实现的推理网关与 gRPC Worker，对外提供 OpenAI 兼容的 `POST /v1/chat/completions` 接口子集，支持普通 JSON 与 SSE 流式响应。
+
+Gateway 统一管理请求排队、容量预留、超时与取消，通过 gRPC 调用本地 Mock/Ollama Worker，或通过 HTTP 访问远程 OpenAI 兼容模型；Worker 负责独立的本地并发限制与可选的 GPU 显存保护。
 
 ## 问题背景
 
@@ -19,8 +21,8 @@ flowchart TD
     W --> ADM[本地即时准入<br/>接受或快速拒绝]
     ADM --> M[Mock 执行器]
     ADM --> O[Ollama 执行器]
-    O -.->|显式启用时检查| GPU[GPU Guard<br/>90% / 85% 迟滞与样本过期]
-    GPU -.-> ADM
+    O -.->|可选启用显存保护| GPU[GPU Guard<br/>90% / 85% 迟滞与样本过期]
+    GPU -->|提供准入状态| ADM
 
     STATIC[静态 Worker 配置] --> REG[Gateway Worker Registry]
     ES[EndpointSlice<br/>仅 kubernetes 模式] --> REG
@@ -33,17 +35,17 @@ flowchart TD
 
 - 只有 Gateway 排队；Worker 立即准入或拒绝，不维护第二层等待队列。
 - 远程池通过 HTTP 直连独立上游，不依赖 Worker 健康；本地池与 Mock 池通过 gRPC 访问 Worker。
-- GPU Guard 只适用于显式启用保护且使用 Ollama 后端的 Worker；Mock 与未启用保护的 CPU 路径不依赖 NVIDIA 驱动。
+- GPU Guard 只适用于显式启用保护且使用 Ollama 后端的 Worker，由 GPU Guard 向 Worker 本地准入提供显存状态；Mock 与未启用保护的 CPU 路径不依赖 NVIDIA 驱动。
 - EndpointSlice 动态发现、Prometheus/Adapter 与 HPA 是可选 Kubernetes 路径；local/Compose 演示不要求这些组件。HPA 实验只扩缩 Mock Worker。
 - Gateway 为单副本容量边界，当前不提供多 Gateway 全局配额或高可用。
 
 ## 核心设计
 
-- **有界 FIFO 与容量预留**：每个模型池维护单层有界 FIFO；入口先用非阻塞 Handler 限流保护内存，读体、鉴权与解析后再向调度器申请容量。池并发与实例 `local_reserved` 在同一临界区完成复核与预留，避免检查与占用分离。
+- **有界 FIFO 与容量预留**：业务请求依次经过静态 Bearer 鉴权、非阻塞 Handler 入口限流、请求体限制与读取、参数解析与模型映射，随后向调度器提交排队与容量预留申请。每个模型池维护单层有界 FIFO；入口 Handler 限制约束活跃 HTTP 处理器数量，调度器中的池并发与实例 `local_reserved` 约束后端执行容量，两者职责独立，检查与预留在同一临界区完成。
 - **超时、取消与释放**：请求从 HTTP 入口锚定端到端截止时间，同时受排队上限约束；排队取消不会触碰后端。HTTP 请求上下文始终传播到 gRPC 与后端执行器，Gateway Lease 与 Worker `Admission` 各自保留唯一释放路径。
 - **实例与连接**：每个 Worker 实例复用长期 `grpc.ClientConn`，按健康探测结果开放接流；请求严格按调度器授予的 `Lease.InstanceID()` 派发，可用性故障时先停止该实例新派发再在限时预算内排空，不跨节点重放。`active_requests` 仅用于监控对账，调度只依据 `local_reserved`。
 - **SSE 状态机**：流式响应在首个合法事件前失败时返回统一 JSON 错误；收到唯一合法 `FinalChunk` 后等待正常 `EOF`，再输出终止帧与唯一 `[DONE]`。已提交响应后失败通过有界错误帧结束，不补发成功 `[DONE]`；单帧大小与单次下游写入均受限。
-- **显存保护**：Worker 显存采样达到高水位暂停新派发、回落到低水位恢复，中间保持迟滞状态；采样失败或超过过期阈值视为不可用，在途请求不中断。保护降低 OOM 风险但不保证避免 OOM。
+- **显存保护**：启用保护的 Ollama Worker 依据显存采样进行准入：使用率 `>=90%` 暂停新派发，`<=85%` 恢复，中间保持原状态。采样失败或非法样本不刷新最近有效采样时间，也不覆盖已有暂停状态；无首个有效样本或有效样本超过 5 秒视为 `STALE` 并停止新派发，最近有效样本仍新鲜时继续按其状态判断。在途请求不中断，保护降低 OOM 风险但不保证避免 OOM。
 - **Kubernetes 发现与扩缩**：Gateway 使用 EndpointSlice SharedInformer 发现就绪 Pod，按 Pod UID 聚合与去重并保守处理 terminating、未就绪和地址冲突；Worker 通过 readiness、`worker drain` preStop 与有界 `GracefulStop` 排空。HPA 依据每 Pod 即时 `mock_worker_active_requests` Gauge 扩缩 Mock Worker。
 
 ## 快速开始
@@ -52,10 +54,12 @@ flowchart TD
 
 需要 Docker Engine 与 Compose 插件；默认 Mock 路径无需 GPU、NVIDIA 驱动或远程 API Key。仓库的 [compose.yaml](compose.yaml) 会启动 Gateway、Mock Worker、Prometheus、Grafana 与 Jaeger，所有宿主机端口仅绑定 `127.0.0.1`。
 
+`GET /healthz` 只表示 Gateway 进程存活；本地推理请求需等待 Gateway 完成对 Worker 的初始健康探测（连续两次成功）后再发送。
+
 ```bash
 docker compose up -d --build
 
-# 健康检查
+# Gateway 存活检查（不代表 Worker 初始健康探测已完成）
 curl -i http://127.0.0.1:8080/healthz
 
 # 非流式 Unary（合成演示密钥仅用于本地回环演示）
@@ -69,12 +73,16 @@ curl -sSN -X POST http://127.0.0.1:8080/v1/chat/completions \
   -H 'Authorization: Bearer infergate-demo-synthetic-key-do-not-use-in-prod' \
   -H 'Content-Type: application/json' \
   -d '{"model":"mock-chat","messages":[{"role":"user","content":"你好，InferGate"}],"max_tokens":64,"stream":true}'
-
-# 停止并清理本项目容器与网络
-docker compose down
 ```
 
 本地观测界面：Prometheus `http://127.0.0.1:9090`、Grafana `http://127.0.0.1:3000`（合成演示管理员 `admin` / `infergate-demo-admin`）、Jaeger `http://127.0.0.1:16686`。这些演示凭据不得复用于其他环境。
+
+### 停止与清理
+
+```bash
+# 停止并清理本项目容器与网络
+docker compose down
+```
 
 ### 本地二进制开发
 
@@ -88,10 +96,10 @@ mise exec -- make build
 INFERGATE_WORKER_MOCK_DELAY=100ms ./bin/worker
 
 # 终端 2：Gateway（默认 HTTP :8080，连接 127.0.0.1:50051）
-INFERGATE_GATEWAY_API_KEY="local-dev-synthetic-key" ./bin/gateway
+INFERGATE_GATEWAY_API_KEY="infergate-demo-synthetic-key-do-not-use-in-prod" ./bin/gateway
 ```
 
-本地服务提供与上面相同的 `/healthz` 与 `/v1/chat/completions` 路径。Kubernetes 动态 Worker、监控与 HPA 的部署及清理入口见 [deploy/kind/README.md](deploy/kind/README.md)；完整环境变量、校验规则与协议细节见 [docs/SPEC.md](docs/SPEC.md)。
+本地服务提供与上面相同的 `/healthz` 与 `/v1/chat/completions` 路径，并复用同一合成演示密钥；启动后同样需要等待 Worker 初始健康探测完成再发送推理请求。Kubernetes 动态 Worker、监控与 HPA 的部署及清理入口见 [deploy/kind/README.md](deploy/kind/README.md)；完整环境变量、校验规则与协议细节见 [docs/SPEC.md](docs/SPEC.md)。
 
 ## 实验结果（历史记录）
 
@@ -99,7 +107,7 @@ INFERGATE_GATEWAY_API_KEY="local-dev-synthetic-key" ./bin/gateway
 
 ### E1 背压对照（隔离 Mock）
 
-固定执行容量与相同到达轨迹，对比直接并发（A）、仅限制等待时间（B=256、独立补充 B′=512）与完整有界队列（C=16）。三轮中位数节选：
+固定执行容量与相同到达轨迹，对比直接并发（A）、大容量有界队列（B，256）、等待时间限制补充对照（B′，512）与小容量有界队列及等待超时（C，16）。A/B/C 为三轮中位数，B′ 为后续独立补充实验的结果：
 
 | 组 | QueueCapacity | 主要拒绝/超时 | 过载成功% | 突发成功% | 突发成功 P95 | 排队 P95（桶上界） |
 |---|---:|---|---:|---:|---:|---:|
@@ -108,7 +116,7 @@ INFERGATE_GATEWAY_API_KEY="local-dev-synthetic-key" ./bin/gateway
 | B′ | 512 | 504 `queue_timeout` 3,594；429 `queue_full` 0 | 65.6 | 31.83 | 521.0 ms | 1 s |
 | C | 16 | 429 `queue_full` 3,672 | 63.84 | 31.83 | 105.2 ms | 0.1 s |
 
-B=256 在突发阶段实际出现 `queue_full`，不能视为纯等待时间策略；B′=512 是不同时间与版本上的独立补充实验，不与原 A/B/C 视为同一批次。本轮结果不预设完整背压在所有指标上最优，也不证明某队列容量最优。排队 P95 为 histogram 桶上界估算，不是精确分位数。完整数据、拒绝与超时区分、恢复分析及局限见 [docs/verification/E1.md](docs/verification/E1.md)。
+B=256 在突发阶段实际出现 `queue_full`，不能视为纯等待时间策略；B′=512 使用不同时间与代码版本，作为独立补充实验只作描述性对比，不与原 A/B/C 视为同一批次。在已有突发实验中，C 与 B′ 的成功比例中位数均为 31.83%，成功请求 P95 分别为 105.2ms 和 521.0ms；C 以小队列等待与 `queue_full` 并存，B′ 未出现 `queue_full` 但队列等待更久。上述结果不预设完整背压在所有指标上最优，也不宣称严格因果关系或最优队列容量。排队 P95 为 histogram 桶上界估算，不是精确分位数。完整数据、拒绝与超时区分、恢复分析及局限见 [docs/verification/E1.md](docs/verification/E1.md)。
 
 ### F3 固定单 Worker 与 Worker HPA（Kind + Mock）
 
