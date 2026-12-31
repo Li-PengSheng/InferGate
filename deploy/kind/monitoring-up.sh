@@ -48,8 +48,21 @@ diagnose() {
 }
 trap diagnose ERR
 
-echo "Applying namespace ${MONITORING_NAMESPACE}"
-"${KCTL[@]}" apply -f "${REPO_ROOT}/deploy/monitoring/manifests/00-namespace.yaml"
+# namespace 是监控资源的所有权边界：不存在时创建并写入 F2 所有权标签，已带标签时复用；
+# 对其它既有 namespace 拒绝安装，避免 apply 给用户已有 namespace 加上标签后被 monitoring-down.sh 删除。
+if ! namespace_state="$("${KCTL[@]}" get namespace "${MONITORING_NAMESPACE}" -o jsonpath='{.metadata.name}{"|"}{.metadata.labels.infergate\.io/monitoring}' --ignore-not-found)"; then
+  echo "failed to query namespace ${MONITORING_NAMESPACE}; refusing to install" >&2
+  exit 1
+fi
+if [[ -z "${namespace_state}" ]]; then
+  echo "Creating namespace ${MONITORING_NAMESPACE} with F2 ownership label"
+  "${KCTL[@]}" create -f "${REPO_ROOT}/deploy/monitoring/manifests/00-namespace.yaml"
+elif [[ "${namespace_state#*|}" == "f2" ]]; then
+  echo "Reusing existing F2-owned namespace ${MONITORING_NAMESPACE}"
+else
+  echo "namespace ${MONITORING_NAMESPACE} exists but is not owned by InferGate F2 (infergate.io/monitoring != f2); refusing to label it or install monitoring" >&2
+  exit 1
+fi
 
 echo "Adding/updating Helm repository ${PROMETHEUS_COMMUNITY_REPO_NAME}"
 "${HELM[@]}" repo add "${PROMETHEUS_COMMUNITY_REPO_NAME}" "${PROMETHEUS_COMMUNITY_REPO_URL}" --force-update
@@ -82,21 +95,22 @@ fi
 echo "Applying Worker ServiceMonitor"
 "${KCTL[@]}" apply -f "${REPO_ROOT}/deploy/monitoring/manifests/10-worker-servicemonitor.yaml"
 
-echo "Waiting for a ready Worker scrape target (timeout 180s)"
-# Prometheus 即时查询 count(up{namespace="infergate"} == 1)，仅检查 API 结果中存在样本。
-encoded_query='count(up%7Bnamespace%3D%22infergate%22%7D%20%3D%3D%201)'
+echo "Waiting for Prometheus to report mock_worker_active_requests for the Worker (timeout 180s)"
+# 只查目标 Worker 指标，并用 ServiceMonitor 生成的 job/service 标签限定，避免 infergate 内其它抓取目标造成误判。
+# 0 是合法读数，因此只判断即时查询是否返回结果，不要求读数非零。
+encoded_query='count%28mock_worker_active_requests%7Bnamespace%3D%22infergate%22%2Cjob%3D%22mock-llm-worker%22%2Cservice%3D%22mock-llm-worker%22%7D%29'
 query_path="/api/v1/namespaces/${MONITORING_NAMESPACE}/services/${PROMETHEUS_SERVICE_NAME}:${PROMETHEUS_SERVICE_PORT}/proxy/api/v1/query?query=${encoded_query}"
-target_ready=0
+worker_metric_ready=0
 for _ in $(seq 1 36); do
   response="$("${KCTL[@]}" get --raw "${query_path}" 2>/dev/null || true)"
   if grep -q '"status":"success"' <<<"${response}" && grep -q '"value":' <<<"${response}"; then
-    target_ready=1
+    worker_metric_ready=1
     break
   fi
   sleep 5
 done
-if [[ "${target_ready}" != "1" ]]; then
-  echo "Prometheus did not report a ready target for namespace ${K8S_NAMESPACE} within 180s" >&2
+if [[ "${worker_metric_ready}" != "1" ]]; then
+  echo "Prometheus did not report mock_worker_active_requests for Worker namespace ${K8S_NAMESPACE} within 180s" >&2
   exit 1
 fi
 
@@ -126,11 +140,57 @@ for apiservice in v1beta1.custom.metrics.k8s.io v1beta2.custom.metrics.k8s.io; d
   fi
 done
 
+echo "Waiting for Custom Metrics API to return mock_worker_active_requests for a ready Worker (timeout 180s)"
+# 用 EndpointSlice 的 ready 条件选当前就绪 Worker（v1 Endpoints 自 Kubernetes 1.33 起已弃用），
+# 逐 Pod 查询避免删除后残留的旧 Pod 序列被当作就绪证据；同时验证两个 APIService 版本，值为 0 同样视为就绪。
+custom_metrics_ready=0
+ready_worker_pods=""
+v1beta1_metric_ready=0
+v1beta2_metric_ready=0
+for _ in $(seq 1 60); do
+  ready_worker_pods="$("${KCTL[@]}" -n "${K8S_NAMESPACE}" get endpointslice \
+    -l "kubernetes.io/service-name=mock-llm-worker" \
+    -o jsonpath='{range .items[*]}{range .endpoints[*]}{.conditions.ready}{"|"}{.targetRef.name}{"\n"}{end}{end}' 2>/dev/null || true)"
+  while IFS='|' read -r ready pod; do
+    [[ "${ready}" == "true" ]] || continue
+    [[ -n "${pod}" ]] || continue
+    for api_version in v1beta1 v1beta2; do
+      if [[ "${api_version}" == "v1beta1" && "${v1beta1_metric_ready}" == "1" ]]; then
+        continue
+      fi
+      if [[ "${api_version}" == "v1beta2" && "${v1beta2_metric_ready}" == "1" ]]; then
+        continue
+      fi
+      response="$("${KCTL[@]}" get --raw "/apis/custom.metrics.k8s.io/${api_version}/namespaces/${K8S_NAMESPACE}/pods/${pod}/mock_worker_active_requests" 2>/dev/null || true)"
+      if grep -Fq 'mock_worker_active_requests' <<<"${response}" &&
+         grep -Fq '"value":' <<<"${response}" &&
+         grep -Fq "\"name\":\"${pod}\"" <<<"${response}"; then
+        if [[ "${api_version}" == "v1beta1" ]]; then
+          v1beta1_metric_ready=1
+        else
+          v1beta2_metric_ready=1
+        fi
+      fi
+    done
+  done <<<"${ready_worker_pods}"
+  if [[ "${v1beta1_metric_ready}" == "1" && "${v1beta2_metric_ready}" == "1" ]]; then
+    custom_metrics_ready=1
+    break
+  fi
+  sleep 3
+done
+if [[ "${custom_metrics_ready}" != "1" ]]; then
+  echo "Custom Metrics API did not return mock_worker_active_requests for a ready Worker within 180s (v1beta1=${v1beta1_metric_ready}, v1beta2=${v1beta2_metric_ready})" >&2
+  echo "ready Worker EndpointSlice entries: ${ready_worker_pods:-<none>}" >&2
+  exit 1
+fi
+
 trap - ERR
 echo
 echo "F2 monitoring ready."
 echo "  Prometheus (ClusterIP only): ${PROMETHEUS_SERVICE_NAME}.${MONITORING_NAMESPACE}.svc:${PROMETHEUS_SERVICE_PORT}"
 echo "  ServiceMonitor: ${MONITORING_NAMESPACE}/mock-llm-worker -> ${K8S_NAMESPACE}/mock-llm-worker Pod 9091, interval 5s"
 echo "  Adapter APIServices: v1beta1/v1beta2.custom.metrics.k8s.io Available"
+echo "  Custom Metrics API: mock_worker_active_requests available for at least one ready Worker"
 echo "HPA is NOT applied by this script. Enable it independently for F2-T06:"
 echo "  KUBECONFIG=${KIND_KUBECONFIG} kubectl --context ${KIND_CONTEXT} apply -f ${REPO_ROOT}/deploy/monitoring/manifests/20-worker-hpa.yaml"
