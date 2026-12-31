@@ -76,7 +76,7 @@ func waitSignalOrErr(t *testing.T, label string, sig <-chan struct{}, errCh <-ch
 }
 
 func TestB3BoundedWaitFailsFastOnEarlyExitAndTimeout(t *testing.T) {
-	// P1-01 负向自证：验证有界等待辅助函数在请求提前失败或信号永不触发时迅速报错退出，
+	// 负向自证：验证有界等待辅助函数在请求提前失败或信号永不触发时迅速报错退出，
 	// 不会退化为等待 go test 全局 10 分钟超时。
 	t.Run("请求提前失败时立即返回且不挂死", func(t *testing.T) {
 		neverSig := make(chan struct{})
@@ -130,7 +130,7 @@ func waitSignalBounded(t *testing.T, label string, sig <-chan struct{}, timeout 
 }
 
 func TestOpenAICompatStreamRecvContextEntryBufferedAndEOFRace(t *testing.T) {
-	// B3-01（含 P1-02 补强）回归测试：
+	// B3-01 回归测试：
 	//   1. 入口取消：上下文在 Recv 入口已过期时直接关闭响应体并返回上下文错误，不触发底层 Reader.Read；
 	//   2. 缓冲取消：上下文在两次 Recv 之间取消时，即便 bufio.Reader 已有预读事件也立即停止并关闭响应体；
 	//   3. 读取期间取消/到期后返回干净 io.EOF：入口时 ctx 有效 -> 实际进入 Reader.Read() -> Read 期间取消/到期 ->
@@ -313,7 +313,7 @@ func TestOpenAICompatStreamRecvContextEntryBufferedAndEOFRace(t *testing.T) {
 }
 
 func TestStreamPostReadCancellationWindowClosesStaleFrames(t *testing.T) {
-	// P2-02 回归测试：
+	// 回归测试：
 	// 验证“读取前 ctx 有效 -> 进入 Reader.Read() -> Read 期间 ctx 取消 -> Read 仍返回完整合法 SSE/NDJSON”时，
 	// 读取完成后与输出前检查 ctx.Err()，立即关闭响应体并返回上下文错误，不向外吐出过期 delta 或伪成功终态。
 	t.Run("OpenAICompatStream Read 期间取消后仍返回完整 delta SSE -> 返回 Canceled 且不吐帧", func(t *testing.T) {

@@ -246,7 +246,7 @@ func waitUntilPoolQueued(t *testing.T, sched *Scheduler, poolName string, want i
 }
 
 func TestSchedulerP1_01RejectsOutOfOrderStaleHealthVersion(t *testing.T) {
-	// P1-01：模拟探测成功（version=2）解锁后延迟到达，而推理故障 ReportFailure（version=3）先到达 Scheduler。
+	// D2-01：模拟探测成功（version=2）解锁后延迟到达，而推理故障 ReportFailure（version=3）先到达 Scheduler。
 	// Scheduler 必须在 capMu 内拒绝旧版本（version=2），绝不重新开放故障实例。
 	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	sched, err := New(Config{
@@ -304,7 +304,7 @@ func TestSchedulerP1_01RejectsOutOfOrderStaleHealthVersion(t *testing.T) {
 }
 
 func TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch(t *testing.T) {
-	// P1-02：可控时钟验证普通状态与 GPU 样本独立过期，均在 Scheduler 派发临界区生效，不依赖下一次探测。
+	// D2-02：可控时钟验证普通状态与 GPU 样本独立过期，均在 Scheduler 派发临界区生效，不依赖下一次探测。
 	//   1. 普通状态剩余有效期 100ms -> 未到期前可取得 Lease -> 推进时钟 101ms -> 直接拒绝 worker_unavailable；
 	//   2. 状态剩余 4s、GPU 样本剩余 100ms -> 推进时钟 101ms -> 直接拒绝 gpu_stale；
 	//   3. 排队中实例快照过期 -> 复用池定时器在到期时立即结束排队任务并返回 gpu_stale，不干等到 queue_timeout。

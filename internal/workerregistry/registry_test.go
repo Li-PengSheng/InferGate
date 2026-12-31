@@ -853,7 +853,7 @@ func TestRegistryCanceledContextBlocksPendingActivation(t *testing.T) {
 }
 
 func TestRegistryClientCreationFailureStillRetiresRemovedInstance(t *testing.T) {
-	// P1-01：已确认删除的 A 必须先停止新派发，不能让 C 的连接创建失败阻止 A 退休；
+	// F1-01：已确认删除的 A 必须先停止新派发，不能让 C 的连接创建失败阻止 A 退休；
 	// 未变化的 B 必须保持健康、连接与预留；A 的旧 Lease 仍可解析并完成，最后释放后连接只关闭一次。
 	sched := newRegistryTestScheduler(t, 4, 0, time.Second)
 	rec := &clientRecorder{}
@@ -948,7 +948,7 @@ func TestRegistryClientCreationFailureStillRetiresRemovedInstance(t *testing.T) 
 }
 
 func TestRegistrySameUIDAddressChangeFailureStillStopsOldInstance(t *testing.T) {
-	// P1-01：同 UID 更换地址时，新连接创建失败也不能让旧地址实例继续接流。
+	// F1-01：同 UID 更换地址时，新连接创建失败也不能让旧地址实例继续接流。
 	sched := newRegistryTestScheduler(t, 4, 0, time.Second)
 	rec := &clientRecorder{}
 	reg := newRegistryTest(t, sched, rec.newClient)

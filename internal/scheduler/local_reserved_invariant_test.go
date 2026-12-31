@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// TestSchedulerNonDirectPoolRunningMatchesLocalReserved 是 F3 第一轮审查 P1-01 的聚合不变量回归：
+// TestSchedulerNonDirectPoolRunningMatchesLocalReserved 是 F3 的聚合不变量回归：
 // 任一时刻，全部非直连池的 running 之和必须等于全部实例账目的 local_reserved 之和。
 // 等式把每条非直连 Lease 在池侧与实例侧各计一次：动态池之间共享实例时只计一次，
 // 直连池 Lease 没有实例账目因而排除；实例退休后仍保留在实例账目中，直到最后一条 Lease 释放。

@@ -512,7 +512,7 @@ func TestGatewayWorkerOllamaAndRemoteBackendsEndToEnd(t *testing.T) {
 }
 
 func TestGatewayWorkerOllamaStreamInvalidFinalUsageBoundaries(t *testing.T) {
-	// P1-01 (B2-07) 真实双进程 TCP 端到端回归（Gateway -> gRPC Worker -> 受控 Ollama HTTP）：
+	// B2-07 真实双进程 TCP 端到端回归（Gateway -> gRPC Worker -> 受控 Ollama HTTP）：
 	//   1. 首帧前：Ollama 单帧 done=true 同时携带合法文本与非法 usage（负数 / MaxInt64+1 溢出），
 	//      Worker 在 emit 前即拒绝，Gateway 必须返回 HTTP 502 JSON（绝不提交空或部分 HTTP 200）；
 	//   2. 首帧后：Ollama 先发合法增量，再在 done=true 携带尾文本与非法 usage，

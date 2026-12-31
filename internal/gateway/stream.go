@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	// DefaultStreamWriteTimeout 是 SSE 单次下游写与 Flush 的默认等待上限（B1 工程初值，非压测结论）。
+	// DefaultStreamWriteTimeout 是 SSE 单次下游写与 Flush 的默认等待上限（工程初值）。
 	// 实际生效写截止时间始终取 min(now+StreamWriteTimeout, effectiveDeadline)，不依赖短全局 WriteTimeout。
 	DefaultStreamWriteTimeout = 5 * time.Second
 
-	// DefaultMaxSSEEventBytes 是单个 SSE 事件（含 "data: " 前缀与 "\n\n" 分隔符）的默认最大字节数（64 KiB，B1 工程初值）。
+	// DefaultMaxSSEEventBytes 是单个 SSE 事件（含 "data: " 前缀与 "\n\n" 分隔符）的默认最大字节数（64 KiB，工程初值）。
 	DefaultMaxSSEEventBytes = 64 << 10
 
 	// sseErrorWriteGrace 是已提交 SSE 流在请求总超时后写回最后一条 error 事件的短有界宽限时长。

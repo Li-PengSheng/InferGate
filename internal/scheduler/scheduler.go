@@ -760,7 +760,7 @@ func (s *Scheduler) PoolSnapshot(poolName string) (PoolSnapshot, bool) {
 //
 // 关键不变量：
 //   - 若 update.Version > 0 且 <= inst.healthVersion，直接拒绝该乱序旧更新，
-//     彻底防止“探测通过 epoch 检查并解锁 -> ReportFailure 隔离 -> 迟到探测通知重新开放节点”的发布竞争；
+//     彻底防止“探测通过 version 校验并解锁 -> ReportFailure 隔离 -> 迟到探测通知重新开放节点”的发布竞争；
 //   - 仅更新可用状态、原因与有效截止时间，绝不销毁在途 Lease 或清零 local_reserved；
 //   - 调度器已 Close 后拒绝将任何实例重新置为可用；
 //   - 锁外发送非阻塞 wakeCh 信号：恢复可用时立即派发队首；全部不可用时立即唤醒调度循环快速拒绝排队任务。

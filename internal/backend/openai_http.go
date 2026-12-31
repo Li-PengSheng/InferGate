@@ -312,7 +312,7 @@ func (c *OpenAICompatClient) GenerateStream(ctx context.Context, req *inferencev
 }
 
 // OpenAICompatStream 将远程 OpenAI 兼容 SSE 流串行解码为内部 inferencev1.GenerateChunk 流，
-// 以便直接复用 Gateway B1 已验收的 SSE 状态机，避免维护重复的流式输出状态机。
+// 以便直接复用 Gateway 的 SSE 状态机，避免维护重复的流式输出状态机。
 //
 // 协议与资源不变量：
 //   - 严禁创建后台 goroutine 或无界缓冲；所有读取在 Recv() 内串行执行；
@@ -523,7 +523,7 @@ func (s *OpenAICompatStream) Recv() (*inferencev1.GenerateChunk, error) {
 				Payload: &inferencev1.GenerateChunk_Delta{Delta: deltaChunk},
 			}, nil
 		}
-		// 兼容策略说明（P2-01）：当上游发送合法 JSON 对象 delta: {}（无 content/role/tool_calls，
+		// 兼容策略说明：当上游发送合法 JSON 对象 delta: {}（无 content/role/tool_calls，
 		// 也无 finish_reason/usage，常见于 Azure 内容过滤预热帧、提供方心跳或 v1 未透传的扩展字段帧）时，
 		// 作为无操作帧跳过且绝不发射虚假 DeltaChunk：
 		//   - 不会提前触发 Gateway 提交 HTTP 200；

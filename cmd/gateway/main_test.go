@@ -651,7 +651,7 @@ func TestRunWithDepsShutdownRejectsQueuedWaiterWhileDrainingInFlight(t *testing.
 }
 
 func TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce(t *testing.T) {
-	// P1-02 Gateway 路径：Handler 忽略请求取消并继续持有 Lease 时，HTTP 强停返回后 Registry.Close
+	// Gateway 路径：Handler 忽略请求取消并继续持有 Lease 时，HTTP 强停返回后 Registry.Close
 	// 仍须在有限预算内强制回收连接，并通过 runWithDeps 返回可识别的 ErrCloseTimeout。
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -761,7 +761,7 @@ func TestRunWithDepsBoundedRegistryCloseWhenLeaseOutlivesHTTPForce(t *testing.T)
 }
 
 func TestRunWithDepsMultiWorkerPartialInitCleanupAndResolverNoFallback(t *testing.T) {
-	// P1-03 / D2-T03：直接在生产装配路径 runWithDeps 与 workerregistry.Registry 上验证：
+	// D2-T03：直接在生产装配路径 runWithDeps 与 workerregistry.Registry 上验证：
 	//   1. 第一条连接创建成功、第二条创建失败时，第一条必须关闭恰好一次；
 	//   2. 未知实例 ID 在 workerregistry.Registry.Resolve 中绝不回退默认 Worker；
 	//   3. 双实例正常启动、按实例复用客户端并在停机后全部关闭恰好一次。

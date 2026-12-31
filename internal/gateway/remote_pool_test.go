@@ -539,7 +539,7 @@ func TestGatewayRemoteUpstreamErrorsAndMidStreamAbort(t *testing.T) {
 }
 
 func TestGatewayMultiPoolDifferentTimeoutsSlowBodyBudgets(t *testing.T) {
-	// P2-03 回归：本地池 RequestTimeout=180ms、远程池 RemoteRequestTimeout=700ms。
+	// 回归：本地池 RequestTimeout=180ms、远程池 RemoteRequestTimeout=700ms。
 	// 验证真实 TCP 慢请求体下：
 	//   1. 慢体耗时 260ms（未超 maxBodyTimeout=700ms，但已超本地池 180ms）请求本地池 -> 选池后立即 504 且不调用 Worker；
 	//   2. 慢体耗时 260ms 请求远程池 -> 200 成功且远程 ctx 剩余 deadline 已扣除读体耗时；
@@ -699,7 +699,7 @@ func (s *stubRemotePoolClient) GenerateStream(ctx context.Context, req *inferenc
 }
 
 func TestGatewayRemoteSSETruncatedDoneEmitsSSEErrorNotDone(t *testing.T) {
-	// P1-03 端到端回归：远程上游在 finish_reason 后输出未以空行结束的 data: [DONE] 即 EOF，
+	// 端到端回归：远程上游在 finish_reason 后输出未以空行结束的 data: [DONE] 即 EOF，
 	// Gateway 首帧已提交后必须发出 SSE error 且绝不补发 [DONE]，同时释放两层名额。
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")

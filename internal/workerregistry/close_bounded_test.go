@@ -8,7 +8,7 @@ import (
 )
 
 func TestRegistryCloseTimesOutWithHeldLeaseAndReclaimsSafely(t *testing.T) {
-	// P1-02：持有 Lease 时 Close 必须在明确预算内强制回收并返回 ErrCloseTimeout，
+	// F1-02：持有 Lease 时 Close 必须在明确预算内强制回收并返回 ErrCloseTimeout，
 	// 同 UID pending 新实例绝不能激活；强停后的延迟 Lease.Release 必须安全、无下溢且不重复关闭连接。
 	sched := newRegistryTestScheduler(t, 4, 0, time.Second)
 	rec := &clientRecorder{}

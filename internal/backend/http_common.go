@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	// DefaultMaxUpstreamResponseBytes 是非流式上游 HTTP 响应体允许读取的最大字节数（4 MiB，B2 工程初值，非压测结论）。
+	// DefaultMaxUpstreamResponseBytes 是非流式上游 HTTP 响应体允许读取的最大字节数（4 MiB，工程初值）。
 	// 防止异常或恶意上游返回超大响应体导致 Worker 或 Gateway 内存无界增长。
 	DefaultMaxUpstreamResponseBytes int64 = 4 << 20
 
 	// DefaultMaxUpstreamEventBytes 是流式上游（Ollama NDJSON / 远程 SSE）单行或单事件允许的最大字节数
-	// （256 KiB，B2 工程初值，非压测结论），防止缺失换行或超大帧引发无界缓冲。
+	// （256 KiB，工程初值），防止缺失换行或超大帧引发无界缓冲。
 	DefaultMaxUpstreamEventBytes = 256 << 10
 )
 

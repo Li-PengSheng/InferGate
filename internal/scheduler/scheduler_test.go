@@ -914,7 +914,7 @@ func TestSchedulerC1_02CancelAfterQueuedLeaseDispatchImmediatelyFreesForNext(t *
 }
 
 func TestSchedulerC1_01CriticalSectionRechecksDeadlineAndCancel(t *testing.T) {
-	// 第二轮 C1-01 白盒回归：固定“启动派发前先持有 capMu，锁等待期间推进时钟或取消，
+	// C1-01 白盒回归：固定“启动派发前先持有 capMu，锁等待期间推进时钟或取消，
 	// 放开 capMu 后在临界区内紧邻容量变更复核时间与取消状态”，覆盖 direct 远程池、
 	// 本地实例池、排队派发与直接准入，确保绝不颁发过期 Lease 且 running / local_reserved 零递增。
 	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)

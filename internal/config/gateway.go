@@ -25,10 +25,10 @@ const (
 	EnvGatewayMaxHandlers = "INFERGATE_GATEWAY_MAX_HANDLERS"
 	// EnvGatewayAPIKey 指定 Gateway 静态 Bearer 鉴权密钥（必填，禁止内置默认密钥）。
 	EnvGatewayAPIKey = "INFERGATE_GATEWAY_API_KEY"
-	// EnvGatewayWorkerAddr 指定 A4 静态单个 Worker 的 gRPC 拨号目标地址（host:port）。
+	// EnvGatewayWorkerAddr 指定静态单个 Worker 的 gRPC 拨号目标地址（host:port）。
 	// 未设置 EnvGatewayWorkers 时生效；与 EnvGatewayWorkers 显式同时配置时拒绝启动。
 	EnvGatewayWorkerAddr = "INFERGATE_GATEWAY_WORKER_ADDR"
-	// EnvGatewayWorkers 指定 D2 静态多 Worker 实例列表的 JSON 数组，
+	// EnvGatewayWorkers 指定静态多 Worker 实例列表的 JSON 数组，
 	// 格式如 [{"id":"worker-a","addr":"127.0.0.1:50051","capacity":2}]。
 	EnvGatewayWorkers = "INFERGATE_GATEWAY_WORKERS"
 	// EnvGatewayModelAlias 指定 Gateway 对外暴露的静态模型别名（如 "mock-chat"）。
@@ -62,7 +62,7 @@ const (
 	// EnvGatewayLocalMaxQueueWait 指定本地模型池单次请求的最长排队时间（Go duration，须 > 0，实际取与总截止时间的较早者）。
 	EnvGatewayLocalMaxQueueWait = "INFERGATE_GATEWAY_LOCAL_MAX_QUEUE_WAIT"
 
-	// 以下为 B2/C1 可选远程 OpenAI 兼容模型池环境变量：未设置任何项时远程池关闭；
+	// 以下为可选远程 OpenAI 兼容模型池环境变量：未设置任何项时远程池关闭；
 	// 若设置了其中任意一项，则必须完整且合法地提供必填项（基础地址、独立上游密钥与上游模型名）。
 	// EnvGatewayRemoteBaseURL 指定远程 OpenAI 兼容 API 基础地址（如 "https://api.example.com/v1"）。
 	EnvGatewayRemoteBaseURL = "INFERGATE_GATEWAY_REMOTE_BASE_URL"
@@ -76,7 +76,7 @@ const (
 	EnvGatewayRemoteMaxConcurrency = "INFERGATE_GATEWAY_REMOTE_MAX_CONCURRENCY"
 	// EnvGatewayRemoteQueueCapacity 指定远程模型池单层有界 FIFO 等待队列上限（单位：等待请求数，范围 [0, 65536]，0 显式禁用排队）。
 	EnvGatewayRemoteQueueCapacity = "INFERGATE_GATEWAY_REMOTE_QUEUE_CAPACITY"
-	// EnvGatewayRemoteMaxQueueWait 指定远程模型池单次请求的最长排队时间（Go duration，须 > 0，SPEC 初值 2s）。
+	// EnvGatewayRemoteMaxQueueWait 指定远程模型池单次请求的最长排队时间（Go duration，须 > 0）。
 	EnvGatewayRemoteMaxQueueWait = "INFERGATE_GATEWAY_REMOTE_MAX_QUEUE_WAIT"
 	// EnvGatewayRemoteDefaultMaxTokens 指定远程池省略 max_tokens 时的默认输出上限。
 	EnvGatewayRemoteDefaultMaxTokens = "INFERGATE_GATEWAY_REMOTE_DEFAULT_MAX_TOKENS"
@@ -96,23 +96,23 @@ const (
 	DefaultGatewayMaxHandlers = 64
 	// DefaultGatewayWorkerAddr 是本地单机开发场景下 Worker gRPC 的默认拨号目标地址。
 	DefaultGatewayWorkerAddr = "127.0.0.1:50051"
-	// DefaultGatewayModelAlias 是 A4 静态 Mock 模型池的默认对外别名。
+	// DefaultGatewayModelAlias 是 Mock 模型池的默认对外别名。
 	DefaultGatewayModelAlias = "mock-chat"
-	// DefaultGatewayUpstreamModel 是 A4 静态 Mock 模型池转发给 Worker 的默认实际模型名。
+	// DefaultGatewayUpstreamModel 是 Mock 模型池转发给 Worker 的默认实际模型名。
 	DefaultGatewayUpstreamModel = "mock"
-	// DefaultGatewayDefaultMaxTokens 是 Mock 池在省略 max_tokens 时的默认生效值（A4 工程初值）。
+	// DefaultGatewayDefaultMaxTokens 是 Mock 池在省略 max_tokens 时的默认生效值（工程初值）。
 	DefaultGatewayDefaultMaxTokens = 512
-	// DefaultGatewayMaxOutputTokens 是 Mock 池允许的最大输出上限（A4 工程初值）。
+	// DefaultGatewayMaxOutputTokens 是 Mock 池允许的最大输出上限（工程初值）。
 	DefaultGatewayMaxOutputTokens = 4096
-	// DefaultGatewayRequestTimeout 是单个推理请求的默认总超时预算（A4 工程初值）。
+	// DefaultGatewayRequestTimeout 是单个推理请求的默认总超时预算（工程初值）。
 	DefaultGatewayRequestTimeout = 10 * time.Second
-	// DefaultGatewayStreamWriteTimeout 是 SSE 单次下游写入与 Flush 的默认等待上限（B1 工程初值，非压测结论）。
+	// DefaultGatewayStreamWriteTimeout 是 SSE 单次下游写入与 Flush 的默认等待上限（工程初值）。
 	DefaultGatewayStreamWriteTimeout = 5 * time.Second
-	// DefaultGatewayMaxSSEEventBytes 是单个 SSE 事件的默认最大字节数（64 KiB，B1 工程初值，非压测结论）。
+	// DefaultGatewayMaxSSEEventBytes 是单个 SSE 事件的默认最大字节数（64 KiB，工程初值）。
 	DefaultGatewayMaxSSEEventBytes = 64 << 10
-	// DefaultGatewayLocalMaxConcurrency 是本地池默认运行并发上限（C1 工程初值，非压测结论）。
+	// DefaultGatewayLocalMaxConcurrency 是本地池默认运行并发上限（工程初值）。
 	DefaultGatewayLocalMaxConcurrency = 4
-	// DefaultGatewayWorkerCapacity 是 Gateway 静态登记的单 Worker 默认实例容量（C1 工程初值，部署时应与 Worker 并发上限匹配）。
+	// DefaultGatewayWorkerCapacity 是 Gateway 静态登记的单 Worker 默认实例容量（工程初值，部署时应与 Worker 并发上限匹配）。
 	DefaultGatewayWorkerCapacity = 4
 	// DiscoveryModeStatic 是默认模式：Worker 实例来自静态配置（WORKER_ADDR/WORKERS）。
 	DiscoveryModeStatic = "static"
@@ -120,24 +120,24 @@ const (
 	DiscoveryModeKubernetes = "kubernetes"
 	// DefaultGatewayK8sPortName 是 kubernetes 模式默认匹配的 Service 端口名。
 	DefaultGatewayK8sPortName = "grpc"
-	// DefaultGatewayLocalQueueCapacity 是本地池默认单层 FIFO 等待队列容量（C1 工程初值，0 表示显式禁用排队）。
+	// DefaultGatewayLocalQueueCapacity 是本地池默认单层 FIFO 等待队列容量（工程初值，0 表示显式禁用排队）。
 	DefaultGatewayLocalQueueCapacity = 16
-	// DefaultGatewayLocalMaxQueueWait 是本地池默认最长排队时间（C1 工程初值，须 <= 请求总预算才单独生效）。
+	// DefaultGatewayLocalMaxQueueWait 是本地池默认最长排队时间（工程初值，须 <= 请求总预算才单独生效）。
 	DefaultGatewayLocalMaxQueueWait = 2 * time.Second
 
-	// DefaultGatewayRemoteModelAlias 是远程池的默认对外模型别名（B2 工程初值）。
+	// DefaultGatewayRemoteModelAlias 是远程池的默认对外模型别名（工程初值）。
 	DefaultGatewayRemoteModelAlias = "remote-chat"
-	// DefaultGatewayRemoteMaxConcurrency 是远程池独立的默认并发上限（B2 工程初值，非压测结论）。
+	// DefaultGatewayRemoteMaxConcurrency 是远程池独立的默认并发上限（工程初值）。
 	DefaultGatewayRemoteMaxConcurrency = 8
-	// DefaultGatewayRemoteQueueCapacity 是远程池默认单层 FIFO 等待队列容量（C1 工程初值，0 表示显式禁用排队）。
+	// DefaultGatewayRemoteQueueCapacity 是远程池默认单层 FIFO 等待队列容量（工程初值，0 表示显式禁用排队）。
 	DefaultGatewayRemoteQueueCapacity = 16
-	// DefaultGatewayRemoteMaxQueueWait 是远程池默认最长排队时间（SPEC 第 3 节初值 2s）。
+	// DefaultGatewayRemoteMaxQueueWait 是远程池默认最长排队时间。
 	DefaultGatewayRemoteMaxQueueWait = 2 * time.Second
-	// DefaultGatewayRemoteDefaultMaxTokens 是远程池省略 max_tokens 时的默认生效值（SPEC 第 3 节初值）。
+	// DefaultGatewayRemoteDefaultMaxTokens 是远程池省略 max_tokens 时的默认生效值。
 	DefaultGatewayRemoteDefaultMaxTokens = 2048
-	// DefaultGatewayRemoteMaxOutputTokens 是远程池允许的最大输出上限（B2 工程初值）。
+	// DefaultGatewayRemoteMaxOutputTokens 是远程池允许的最大输出上限（工程初值）。
 	DefaultGatewayRemoteMaxOutputTokens = 4096
-	// DefaultGatewayRemoteRequestTimeout 是远程池默认的端到端请求总超时预算（SPEC 第 3 节初值 14s）。
+	// DefaultGatewayRemoteRequestTimeout 是远程池默认的端到端请求总超时预算。
 	DefaultGatewayRemoteRequestTimeout = 14 * time.Second
 )
 
@@ -677,7 +677,7 @@ func loadKubernetesDiscovery(discoveryMode string) (*KubernetesDiscoveryConfig, 
 }
 
 // loadStaticWorkers 统一解析静态本地 Worker 列表：
-//   - 未设置 INFERGATE_GATEWAY_WORKERS 时，兼容 A4/C1 旧单节点环境变量
+//   - 未设置 INFERGATE_GATEWAY_WORKERS 时，兼容旧单节点环境变量
 //     INFERGATE_GATEWAY_WORKER_ADDR + INFERGATE_GATEWAY_WORKER_CAPACITY 并转换为单元素列表；
 //   - 显式设置 INFERGATE_GATEWAY_WORKERS 时，禁止与旧单节点变量同时显式设置（使用 os.LookupEnv
 //     严格区分未设置与默认值），并严格校验 JSON 数组、未知字段、尾随数据、唯一 ID、

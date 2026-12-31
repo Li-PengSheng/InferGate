@@ -230,7 +230,7 @@ func TestProberStaleProbeDoesNotOverrideFreshInferenceFailure(t *testing.T) {
 		t.Fatal("probe did not enter statusFn")
 	}
 
-	// 探测在途期间推理 RPC 发生故障，触发 ReportFailure 递增 epoch 并隔离。
+	// 探测在途期间推理 RPC 发生故障，触发 ReportFailure 递增 version 并隔离。
 	prober.ReportFailure("worker-a", ReasonUnavailable)
 	if isAvailable(prober, "worker-a") || lastAvail.Load() {
 		t.Fatal("worker-a must be unavailable immediately after ReportFailure")
@@ -462,7 +462,7 @@ func TestProberSlowNodeDoesNotBlockHealthyNodeAndStopIsBounded(t *testing.T) {
 }
 
 func TestProberP1_01PublishRaceAfterEpochCheckDoesNotReopenFailedInstance(t *testing.T) {
-	// P1-01 运行期复现：探测 2 在锁内通过 epoch 校验并解锁后、实际发布到下游之前被阻塞；
+	// D2-01 运行期复现：探测 2 在锁内通过 version 校验并解锁后、实际发布到下游之前被阻塞；
 	// 期间推理失败调用 ReportFailure 先行发布 available=false，随后放行旧探测 2 的发布，
 	// 下游最终状态绝不得被旧探测重新开放为 available=true。
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)

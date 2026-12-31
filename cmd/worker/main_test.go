@@ -623,7 +623,7 @@ func TestServeDualSharedGracefulBudget(t *testing.T) {
 }
 
 func TestServeDualForcedStopIgnoresCancelBoundedExit(t *testing.T) {
-	// P1-01 回归测试：执行器故意忽略 Context 取消时，强制停机必须在有限的
+	// 回归测试：执行器故意忽略 Context 取消时，强制停机必须在有限的
 	// ShutdownTimeout + forceReclaimTimeout 内返回错误，绝不永久阻塞在 GracefulStop，
 	// 且不得伪造 active_requests 归零。测试结束前主动放行执行器避免测试自身泄漏 goroutine。
 	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -737,7 +737,7 @@ func TestServeDualForcedStopIgnoresCancelBoundedExit(t *testing.T) {
 }
 
 func TestServeDualForcedStopDelayedCancelReclaimsCleanly(t *testing.T) {
-	// P1-01 回归测试：执行器在收到取消后延迟退出（但在强制回收预算内），
+	// 回归测试：执行器在收到取消后延迟退出（但在强制回收预算内），
 	// 协调逻辑应等待其完成退出并归还名额，返回 DeadlineExceeded 且 active == 0。
 	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -835,7 +835,7 @@ func TestServeDualForcedStopDelayedCancelReclaimsCleanly(t *testing.T) {
 }
 
 func TestServeDualUnexpectedAcceptErrorDrainsActiveConnections(t *testing.T) {
-	// P1-02 回归测试：在已有真实 TCP 连接与在途请求活跃时触发 Listener 非临时 Accept 错误，
+	// 回归测试：在已有真实 TCP 连接与在途请求活跃时触发 Listener 非临时 Accept 错误，
 	// 验证：即使出错端的 Serve 已返回，仍正确执行停准入、关闭已有连接与在途任务、停掉另一端服务、
 	// 释放双端口并保留原始错误。
 	boom := errors.New("synthetic mid-run accept failure")

@@ -512,13 +512,13 @@ func TestB3GatewayRemoteCancelAndTimeoutBoundaries(t *testing.T) {
 }
 
 func TestB3GatewayCancelVsNormalCompletionRace(t *testing.T) {
-	// 并发场景 B（B3-T11，Gateway 真实 TCP 侧，含 P2-01 服务端响应字节与结构化日志终态观测）：
+	// 并发场景 B（B3-T11，Gateway 真实 TCP 侧，含服务端响应字节与结构化日志终态观测）：
 	// 通过 observingResponseWriter（保留 Unwrap）+ capturingSlogHandler 直接观测服务端实际写出的 SSE 帧与终态日志，
 	// 对本地流（mock-chat）与远程流（remote-chat）分别覆盖三种顺序：
 	//   1. 确定性正常完成先发生 -> 服务端恰好写出 1 次 data: [DONE]、0 条 error 帧、0 条 cancelled/failed 日志；
 	//   2. 确定性取消先发生 -> 服务端 0 次 data: [DONE]、0 条 error 帧、记录 cancelled 日志（绝不伪造成功）；
 	//   3. 同步屏障竞争（多轮）-> 服务端绝不写出重复 [DONE]、绝不同时写出 [DONE] 与 error、
-	//      绝不同时记录 cancelled 与 failed 两个冲突终态；每轮双 Limiter 严格归零。
+	//      绝不同时记录 cancelled 与 failed 两个冲突终态；每轮入口 HandlerLimiter 与远程池运行名额严格归零。
 	const raceRounds = 10
 
 	var (
@@ -745,7 +745,7 @@ func TestB3GatewayRepeatedCancelAndSharedConnectionIsolation(t *testing.T) {
 	// 并发场景 C（B3-T12 连续取消与容量恢复）与场景 D（共享连接隔离）：
 	//   - 容量设为 MaxHandlers=2、RemoteMaxConcurrency=2（隔离阶段并发跑 A/B），
 	//     先验证共享客户端下取消请求 A 不影响在途兄弟请求 B；
-	//   - 再连续多轮取消本地与远程的 Unary 与 Stream 请求，每轮核对双 Limiter 归零，
+	//   - 再连续多轮取消本地与远程的 Unary 与 Stream 请求，每轮核对入口 HandlerLimiter 与远程池运行名额归零，
 	//     最终正常本地与远程请求全部恢复成功。
 	type blockEntry struct {
 		entered  chan struct{}
