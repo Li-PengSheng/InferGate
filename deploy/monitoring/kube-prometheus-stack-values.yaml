@@ -1,0 +1,109 @@
+# F2 轻量监控 values：只部署 Prometheus Operator 与单副本 Prometheus；显式固定实际验证的镜像标签。
+# 固定 Chart 96.14.0（appVersion v0.96.0）；Operator、config-reloader、Prometheus 镜像标签在本文件显式固定。
+# 关闭 Grafana、Alertmanager、node-exporter、kube-state-metrics、windows exporter、控制面抓取与默认规则。
+fullnameOverride: infergate-monitoring
+
+crds:
+  enabled: true
+
+alertmanager:
+  enabled: false
+grafana:
+  enabled: false
+nodeExporter:
+  enabled: false
+kubeStateMetrics:
+  enabled: false
+windowsMonitoring:
+  enabled: false
+
+defaultRules:
+  create: false
+kubeApiServer:
+  enabled: false
+kubelet:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+coreDns:
+  enabled: false
+kubeDns:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+prometheusOperator:
+  enabled: true
+  image:
+    # 实际验证的 Operator 版本；显式固定以免 Chart 默认值漂移。
+    tag: v0.96.0
+  # 本阶段不启用 admission webhook，因此不需要 webhook TLS Secret 与证书 Job。
+  admissionWebhooks:
+    enabled: false
+  tls:
+    enabled: false
+  # F2 只抓取 Worker；关闭 Operator 自身指标的 ServiceMonitor。
+  serviceMonitor:
+    selfMonitor: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+  prometheusConfigReloader:
+    image:
+      # 与 Operator 同版本的 config-reloader。
+      tag: v0.96.0
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 50m
+        memory: 64Mi
+
+prometheus:
+  enabled: true
+  serviceAccount:
+    create: true
+    # Prometheus 需要 SA token 访问 API 做 ServiceMonitor 发现；不创建长期 token Secret。
+    automountServiceAccountToken: true
+    createTokenSecret: false
+  service:
+    enabled: true
+    type: ClusterIP
+    port: 9090
+    targetPort: 9090
+  serviceMonitor:
+    selfMonitor: false
+  prometheusSpec:
+    image:
+      # 实际验证的 Prometheus 镜像；显式固定以免 Chart 默认值漂移。
+      tag: v3.17.0-distroless
+    replicas: 1
+    retention: 6h
+    retentionSize: 1GiB
+    # 只选择带 infergate.io/monitoring=f2 标签的 ServiceMonitor；默认空 namespace selector 可选择所有 namespace。
+    serviceMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelector:
+      matchLabels:
+        infergate.io/monitoring: f2
+    serviceMonitorNamespaceSelector: {}
+    # 不加载默认/额外 PrometheusRule，也不启用 Alertmanager。
+    ruleSelectorNilUsesHelmValues: false
+    ruleSelector:
+      matchLabels:
+        infergate.io/monitoring: f2
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi

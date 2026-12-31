@@ -1,0 +1,24 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mock-llm-worker
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: infergate
+    app.kubernetes.io/component: mock-llm-worker
+    infergate.io/monitoring: f2
+spec:
+  # 复用现有 Worker Service 发现 Pod；不新增 metrics Service，也不修改推理 Service。
+  namespaceSelector:
+    matchNames:
+      - infergate
+  selector:
+    matchLabels:
+      app: mock-llm-worker
+  endpoints:
+    - targetPort: 9091
+      path: /metrics
+      scheme: http
+      interval: 5s
+      scrapeTimeout: 3s
+      honorLabels: false
