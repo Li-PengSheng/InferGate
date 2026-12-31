@@ -10,7 +10,7 @@
 
 ### F2-01 · P2 · 监控卸载时 Prometheus CR finalizer 残留导致 Helm 卸载超时
 
-**状态**　已在独立 kind 实际复现并修复（`c3def50`）；第一轮审查（`1efe3e2`）移除自动清空 finalizer 分支并补充失败处理，待 GPT 复审。
+**状态**　已实际复现并修复（`c3def50`）；第一轮审查（`1efe3e2`）移除自动清空 finalizer 分支并补充失败处理；已通过 GPT 第二轮复审关闭。
 
 **触发与复现**　首次执行 [deploy/kind/monitoring-down.sh](../deploy/kind/monitoring-down.sh) 时，`helm uninstall infergate-monitoring --wait --timeout 5m` 返回 `uninstallation completed with 1 error(s): context deadline exceeded`；`monitoring` namespace、Prometheus CR、StatefulSet 与 Prometheus Pod 均保留。残留 Prometheus CR 已带 `deletionTimestamp`，finalizer 为 `monitoring.coreos.com/status-cleanup`，而 Operator Deployment 已不存在。记录见证据 `cleanup/monitoring-down.txt`、`cleanup/leftovers-after-timeout.txt`、`cleanup/stuck-prometheus-cr.yaml`。
 
@@ -20,7 +20,7 @@
 
 ### F2-02 · 观察项 · HPA 通过 discovery 选择 `custom.metrics.k8s.io` 版本
 
-**状态**　已在真实 kind 实测确认；仅涉及部署配置（`97e8b5c`），未修改生产代码或依赖，待 GPT 审查。
+**状态**　已在真实 kind 实测确认；仅涉及部署配置（`97e8b5c`），未修改生产代码或依赖；已通过 GPT 第二轮复审确认，保留为观察项。
 
 **触发与验证**　官方 prometheus-adapter Chart `5.5.0` 只创建 `v1beta1.custom.metrics.k8s.io`；F2 values 通过 Chart 支持的 `extraManifests` 额外创建 `v1beta2.custom.metrics.k8s.io`（后端仍为同一官方 adapter Service）。两个 APIService 均 Available，`/apis/custom.metrics.k8s.io` 的首选版本为 v1beta2，逐 Pod raw 查询正常。主验收后临时删除 v1beta2 APIService：API group 只剩 v1beta1，v1beta2 raw 查询返回 NotFound；此时创建临时 HPA 并等待 40 秒，状态仍为 `ScalingActive=True` 且 `currentMetrics` 存在（值 0），说明 Kubernetes 1.37 HPA 客户端按 discovery 选择 v1beta1 仍可工作。随后删除临时 HPA 并重跑 `monitoring-up.sh`，两个 APIService 恢复 Available。
 
@@ -28,7 +28,7 @@
 
 ### F2-03 · 已知限制 · namespace 映射不聚合，已删除 Pod 的自定义指标短时仍可能返回
 
-**状态**　已在真实 kind 观测并记录；不修改产品代码；F3 使用逐 Pod 指标时需遵守该口径。
+**状态**　已在真实 kind 观测并记录；不修改产品代码；已通过 GPT 第二轮复审确认，保留为已知限制；F3 使用逐 Pod 指标时需遵守该口径。
 
 **表现与边界**　Adapter 规则同时把 `namespace`、`pod` 映射到 Kubernetes 资源，但 `metricsQuery` 不做聚合。多 Pod 时 namespace 级自定义指标查询返回单个 namespace 对象值，未做跨 Pod 求和；HPA 只使用 `Pods` 资源，不使用 namespace 级值。删除 Pod 后，Prometheus 的 TSDB series index 仍保留旧序列元数据，逐 Pod 自定义指标路径在 Prometheus 序列失效前仍可能返回旧值（本次删除后约 8.2 秒报错）；Prometheus 即时查询约 7.8 秒内停止返回旧序列，Adapter 的 `pods/*` 列表约 1.6 秒内移除旧 Pod。HPA 的 `currentMetrics` 只包含当前 Pod 集合。
 
@@ -36,7 +36,7 @@
 
 ### F2-04 · P1 · 安装可能接管已有 monitoring namespace，卸载据此误删非项目资源
 
-**状态**　第一轮审查静态确认原脚本行为；修复（`1efe3e2`）后已在独立 kind 验证保护行为，待 GPT 复审。
+**状态**　第一轮审查静态确认原脚本行为；修复（`1efe3e2`）后已在独立 kind 验证保护行为；已通过 GPT 第二轮复审关闭。
 
 **触发与预期**　原 [monitoring-up.sh](../deploy/kind/monitoring-up.sh) 对已存在的 `monitoring` namespace 直接 `kubectl apply`，会把 `infergate.io/monitoring=f2` 加入标签；[monitoring-down.sh](../deploy/kind/monitoring-down.sh) 仅在最后按该标签决定是否删除 namespace。因此一个原本属于用户的同名 namespace 可能被加上项目标签，随后在卸载时被删除。此外卸载在 Operator 已缺失时会自动清空 Prometheus CR 的全部 finalizers，绕过该 CR 的清理保护。
 
@@ -46,7 +46,7 @@
 
 ### F2-05 · P2 · 监控就绪判定可能被其他 infergate 抓取目标与 APIService 状态提前满足
 
-**状态**　第一轮审查静态确认原脚本行为；修复（`1efe3e2`）后已在独立 kind 验证就绪判定，待 GPT 复审。
+**状态**　第一轮审查静态确认原脚本行为；修复（`1efe3e2`）后已在独立 kind 验证就绪判定；已通过 GPT 第二轮复审关闭。
 
 **触发与预期**　原 `monitoring-up.sh` 使用 `count(up{namespace="infergate"} == 1)` 等待抓取就绪，任何其他 infergate namespace 抓取目标（例如后续 Gateway）都能满足；两个 APIService Available 后也没有验证 Adapter 是否真的对当前 ready Worker 返回 `mock_worker_active_requests`，指标尚未可用时脚本可能报告就绪。
 
