@@ -85,3 +85,16 @@ jobs:
         env:
           GORACE: "atexit_sleep_ms=0"
         run: make check
+
+      - name: Verify deployment configs and F3 offline tests
+        run: |
+          set -eu
+          docker compose config --quiet
+          for file in deploy/kind/*.sh \
+                      deploy/kind/versions.env \
+                      deploy/monitoring/versions.env; do
+            bash -n "$file" || exit 1
+          done
+          PYTHONDONTWRITEBYTECODE=1 \
+          python3 -m unittest discover \
+            -s tools/f3load -p 'test_*.py'
