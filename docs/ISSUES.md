@@ -1,10 +1,48 @@
 # InferGate 开发问题记录
 
-按任务编号检索。优先记录会改变请求结果、影响资源回收或造成测试误判的问题。行为以 [SPEC](SPEC.md) 为准，进度见 [ROADMAP](ROADMAP.md)。历史记录中的提交号指向引入防护或修复的版本。
+按任务编号检索。优先记录会改变请求结果、影响资源回收或造成测试误判的问题。行为以 [SPEC](SPEC.md) 为准，进度见 [ROADMAP](ROADMAP.md)。历史记录中的提交号指向引入防护或修复的版本。历史验证记录中的 `$VERIFY_ROOT` 表示仓库外独立证据根目录（例如 `$HOME/verification-data/InferGate`），原始证据未随 Git 仓库提交，实际路径已参数化。
 
 ## 待处理
 
 - R1-05（P2）：Gateway 根 Span 仍在请求解析与入口拒绝之后创建，HTTP 入口阶段覆盖不足；本轮确认契约缺口但涉及中间件/根 Trace 结构调整，未扩大实现范围，详见下方 R1 记录。
+
+## R2 · 发布整理
+
+### R2-C1 · P1 · Gateway 缺少 SPEC 约定的 GET /readyz 与 Kubernetes readinessProbe
+
+**状态**　已通过失败测试复现并修复；定向单元、竞态与真实进程测试通过，真实 Kind 探针切换与 Pod 停止接流留待 R3 部署验收。
+
+**触发与复现**　[SPEC](SPEC.md) 第 2 节要求 Gateway 公开 `GET /readyz` 表示配置加载完毕、调度器已启动且未进入排空，且单池忙或暂时无后端不摘除网关。原实现公开 Router 仅注册 `/healthz`，新增 [readiness_test.go](../internal/gateway/readiness_test.go) 在实现前运行 `mise exec -- go test ./internal/gateway -run '^TestRouterReadyz' -count=1`，5 个用例均因 `/readyz` 返回 404 失败；部署清单 `30-gateway.yaml` 的 Gateway readinessProbe 也仍使用 `/healthz`。
+
+**根因与修复**　Gateway 未暴露 Scheduler 的唯一权威关闭状态，公开路由也未注册 `/readyz`。修复提交 `4af9c7a` 在 [scheduler.go](../internal/scheduler/scheduler.go) 增加轻量只读查询 `Scheduler.Ready()`，与 `Submit`/`Close` 共享 `capMu`，仅读取 `closed` 标志；不检查 Worker 健康、实例可用性、池容量或队列，也不执行 I/O。[router.go](../internal/gateway/router.go) 在业务组之外注册 `GET /readyz`：就绪返回 200 `{"status":"ready"}`，调度器关闭/排空时返回 503 `{"status":"not_ready"}`；不要求 Bearer、不占 HandlerLimiter、不入队或取 Lease、不调用 Worker/远程 API、不进入推理指标，并沿用 `X-Request-ID` 与 `SafeRecovery`。Gateway Deployment 的 readinessProbe 改为 `/readyz`，liveness 保持 `/healthz`。
+
+**回归与证据**　[readiness_test.go](../internal/gateway/readiness_test.go) 覆盖正常就绪、无可用 Worker 与池容量耗尽仍就绪、入口鉴权/限流隔离、不产生推理指标、关闭后保持 503、`/healthz` 保持 200 及关闭并发无竞态；[scheduler/readiness_test.go](../internal/scheduler/readiness_test.go) 验证 `Ready()` 随 `Close()` 不可逆变为 false。`mise exec -- go test -race -count=3 ./internal/gateway -run '^TestRouterReadyz'` 与 scheduler 定向竞态测试通过；[startup_test.go](../tests/integration/startup_test.go) 通过真实 Gateway 进程 TCP 验证 `/readyz` 已装配，并验证 Worker 退出后 Gateway 仍保持就绪。Gateway 停机时监听可能先关闭，不人为延长排空或保证外部观察到 503 窗口。Worker `/readyz` 行为保持原样。
+
+### R2-C3b-01 · P1 · Docker 构建上下文未排除本地秘密与本地构建产物
+
+**状态**　已通过隔离 `FROM scratch` 构建上下文检查与 `docker compose config --quiet` 验证并修复（`7dfb4bf`）。
+
+**触发与影响**　原 `.dockerignore` 只列出少量固定目录/扩展名，未同步 `.gitignore` 中的 `.env.*`、`/kubeconfig`、`*.p12`/`*.pfx`、根目录 `gateway`/`worker`、`*.test`/`*.prof`、覆盖率文件与原始实验数据等忽略规则。以 `context: .` 执行 `docker compose up --build` 时会把这些本地文件送入 Docker daemon/BuildKit 上下文；虽然当前 `Dockerfile` 只显式 `COPY` 源码目录，不会直接复制到最终镜像，但存在秘密泄露面与上下文膨胀风险。
+
+**修复与回归**　`7dfb4bf` 将 `.dockerignore` 改为默认排除全部内容、仅放行 `go.mod`、`go.sum`、`api/`、`gen/`、`cmd/`、`internal/` 的构建输入白名单，并在允许目录内继续排除 `.env*`、`kubeconfig`、证书/密钥容器、测试/性能分析产物、覆盖率文件和 `bin/`；不修改用户 `.gitignore`、不改成 `COPY .`、不使用全局 `*.json/*.yaml/*.csv/*.md` 忽略规则。使用仅含合成哨兵文件的隔离 `git archive HEAD` 上下文执行 `FROM scratch` 的 `COPY . /out` 验证：102 个必要构建文件进入上下文，根目录 `gateway`/`worker`、`.git`、`.env*`、kubeconfig、证书/密钥、`bin/`、`study-export/`、个人压缩包、原始实验数据和各类测试产物均未进入；`docker compose config --quiet` 通过。该检查验证构建上下文，不替代基础镜像拉取后的完整镜像构建。
+
+### R2-C3b-02 · P1 · E1 实验输出可能覆盖既有原始数据与分析结果
+
+**状态**　已实际复现并修复（`2ec80cb`）；`mise exec -- go test ./tools/e1load` 与定向 `-race -count=3` 通过。
+
+**触发与影响**　`tools/e1load` 原先通过 `os.Create`/`os.WriteFile` 写 `requests.jsonl`、`unsent.jsonl`、`samples.jsonl`、`summary.json` 与离线分析 `analysis.json`。重复使用同一 `-out-dir` 会截断已有原始实验数据或分析结果；并发运行同一目录还可能互相覆盖/混合出不完整结果。旧测试复现时，已有文件被覆盖且 `executeRun` 在目标已存在时仍发出实际推理请求。
+
+**修复与回归**　`2ec80cb` 在发出正式负载前一次性检查并认领全部四个负载输出目标：先 `Lstat` 全部目标以便在发现如仅 `summary.json` 冲突时提前拒绝且不创建其它文件，再以 `O_CREATE|O_EXCL` 创建并持有句柄，失败时只关闭/删除本次自己的部分创建；离线分析在写入前检查并以 `O_EXCL` 创建 `analysis.json`。已有文件与无关文件绝不截断或删除；写入/关闭错误返回非零且不会打印成功路径；未增加 `--force`，未改实验统计或文件名。回归见 [e1load_test.go](../tools/e1load/e1load_test.go)（已有各输出文件拒绝且不发请求、无关文件保持、空目录正常输出、并发仅一个运行成功、部分创建清理）与 [analyze_test.go](../tools/e1load/analyze_test.go)（已有 `analysis.json` 拒绝、空目录正常写入）。
+
+### R2-C3b-03 · P1 · Kind 集群查询失败被误判为集群不存在并继续创建/清理
+
+**状态**　已通过隔离模拟 CLI 复现并修复（`9c96850`）；GPT 复审发现目标集群不存在时仍可能继续清理本地资源的边界，已完成最小修复并补充回归；`mise exec -- go test ./deploy/kind -count=1` 与逐文件 `bash -n` 通过。
+
+**触发与影响**　原 `deploy/kind/up.sh` 与 `down.sh` 使用 `kind get clusters 2>/dev/null | grep -Fxq "${KIND_CLUSTER_NAME}"`：`kind get clusters` 自身失败（输出为空且管道退出码由 `grep` 决定）被当成“查询成功但目标集群不存在”。`up.sh` 因此可能继续构建镜像并尝试创建集群；`down.sh` 可能继续删除专用 kubeconfig 与本地项目镜像。另 `down.sh` 未先检查 `kubectl` 存在性，命令缺失会被误报为“context not found”。
+
+**修复与回归**　`9c96850` 改为显式取得 `clusters="$(kind get clusters)"` 并检查命令退出状态；失败时输出准确诊断、非零退出，且在 `up.sh`/`down.sh` 中均不执行构建、创建、删除集群、删除 kubeconfig 或删除镜像。`down.sh` 仅在目标集群存在分支使用 `kubectl`，调用前检查命令存在性；保留专用 kubeconfig/context 校验、命名空间归属保护与既有清理范围；`monitoring-up.sh` 的 HPA 提示同步改为普通部署/F2/F3 中性说明。回归见 [deploy/kind/scripts_test.go](../deploy/kind/scripts_test.go)：使用独立临时 `HOME`、`PATH` 与模拟 `kind`/`kubectl`/`docker` 覆盖查询失败、成功但为空/仅其它集群、项目集群已存在、缺少专用 kubeconfig、context 不匹配、缺少 `kubectl` 以及仅清理项目资源，不连接真实集群或镜像。
+
+**复审补充（目标集群不存在边界）**　`kind get clusters` 成功但结果为空或仅有其它非项目集群时，原 `down.sh` 虽然输出 `nothing to delete`，仍继续执行专用 kubeconfig 与本地项目镜像删除逻辑。修复在不存在分支输出提示后立即 `exit 0`：脚本幂等成功退出，不调用 `kind delete`、`kubectl` 或 `docker image rm`，已有专用 kubeconfig 与本地同名镜像保持不变；`kind delete cluster` 失败时仍由 `set -e` 提前退出，不继续删除 kubeconfig 或镜像。`TestDownCleansOnlyProjectResources` 补充空集群列表、仅其它集群（均设置 `dockerInspect="0"` 与 kubeconfig 哨兵）及 `kind delete` 失败保留行为的断言。
 
 ## R1 · 工程正确性收尾
 
@@ -92,7 +130,7 @@
 
 **修复**　`1efe3e2`：安装前区分 namespace 不存在、F2 所有、非 F2 所有和 API 查询异常：仅对不存在者 `create`，已带 F2 标签时复用，非 F2 或查询异常时输出错误并非零退出；卸载在任何删除前验证 namespace 归属，异常或非 F2 时拒绝，卸载结束时再次验证归属后才删除 namespace，namespace 不存在时安全退出 0；移除自动清空 Prometheus CR finalizers 的逻辑，保留先删 CR 再卸载 Operator 的正常顺序；Operator 缺失、Operator 查询异常、CR 删除超时均输出诊断并非零退出，保留 CR finalizer 与 namespace，恢复 Operator 后可重跑。
 
-**验证**　独立 kind v1.37.0 中：已有非项目 `monitoring` namespace（含 sentinel ConfigMap）时安装与卸载均退出 1，标签、sentinel、namespace 保持原样；namespace 归属查询异常注入时安装/卸载均退出 1 且未删除任何资源；Operator 缺失和 Operator 查询异常时退出 1 且 CR 无 `deletionTimestamp`、finalizer 保留；Operator 缩至 0 副本时 CR 删除 180s 超时（实测 181s）退出 1 并输出 finalizer/时间戳；恢复 Operator 后正常卸载退出 0。正常路径 CR 存在且 Operator 就绪时先删 CR 再卸载 KPS，退出 0。证据：`/home/lmy/verification-data/InferGate/F2-review-fixes/namespace/`、`retry/`、`cleanup/`；详见 [docs/verification/F2.md](verification/F2.md) 4.3、4.5。
+**验证**　独立 kind v1.37.0 中：已有非项目 `monitoring` namespace（含 sentinel ConfigMap）时安装与卸载均退出 1，标签、sentinel、namespace 保持原样；namespace 归属查询异常注入时安装/卸载均退出 1 且未删除任何资源；Operator 缺失和 Operator 查询异常时退出 1 且 CR 无 `deletionTimestamp`、finalizer 保留；Operator 缩至 0 副本时 CR 删除 180s 超时（实测 181s）退出 1 并输出 finalizer/时间戳；恢复 Operator 后正常卸载退出 0。正常路径 CR 存在且 Operator 就绪时先删 CR 再卸载 KPS，退出 0。证据：`$VERIFY_ROOT/F2-review-fixes/namespace/`、`retry/`、`cleanup/`；详见 [docs/verification/F2.md](verification/F2.md) 4.3、4.5。
 
 ### F2-05 · P2 · 监控就绪判定可能被其他 infergate 抓取目标与 APIService 状态提前满足
 
@@ -102,7 +140,7 @@
 
 **修复**　`1efe3e2`：Prometheus 等待查询改为 `count(mock_worker_active_requests{namespace="infergate",job="mock-llm-worker",service="mock-llm-worker"})`；APIService Available 后以 3s 间隔有界轮询 Custom Metrics API（总超时 180s），只从 EndpointSlice `conditions.ready=true` 的当前 Worker 选择 Pod，并按 Pod 查询 v1beta1/v1beta2；两个版本都返回该指标才完成，值为 0 是合法读数；不使用固定长 sleep，不引入新工具依赖。
 
-**验证**　从零安装耗时 197s 退出 0；当前就绪 Worker 的原始 `/metrics` 为 `mock_worker_active_requests 0`，Prometheus 查询 `count(...)` 返回 1，Custom Metrics API v1beta1 与 v1beta2 的 `MetricValueList` 均包含该 Pod 且 `value="0"`；唯一活跃抓取目标为 Worker 9091。证据：`/home/lmy/verification-data/InferGate/F2-review-fixes/readiness/` 与 `cleanup/monitoring-up-clean-cycle.txt`；详见 [docs/verification/F2.md](verification/F2.md) 4.1、4.5。
+**验证**　从零安装耗时 197s 退出 0；当前就绪 Worker 的原始 `/metrics` 为 `mock_worker_active_requests 0`，Prometheus 查询 `count(...)` 返回 1，Custom Metrics API v1beta1 与 v1beta2 的 `MetricValueList` 均包含该 Pod 且 `value="0"`；唯一活跃抓取目标为 Worker 9091。证据：`$VERIFY_ROOT/F2-review-fixes/readiness/` 与 `cleanup/monitoring-up-clean-cycle.txt`；详见 [docs/verification/F2.md](verification/F2.md) 4.1、4.5。
 
 ## F1 · 动态 Worker 实例生命周期
 
@@ -166,7 +204,7 @@
 
 **状态**　已只读核对原始记录并更正文档、完成独立 kind 终态复测，已通过 GPT 最终源码复审关闭（新复测 `F1-review-fixes`；代码提交 `1f62d80`/`c61011b`/`22e2b23`）。
 
-**触发与复现**　只读审计旧 `/home/lmy/verification-data/InferGate/F1/requests/drain421.jsonl`：48 条 Stream 均 HTTP 200 且 `done=true`（旧 harness 采集时观测到 `[DONE]`），但每条 `response_sample` 恰为 1024 字符并截断，无法回读 `finish_reason` 或确认无 SSE error；52 条 Unary 的 `response_sample` 完整（241 字符）且含 `finish_reason=stop`。
+**触发与复现**　只读审计旧 `$VERIFY_ROOT/F1/requests/drain421.jsonl`：48 条 Stream 均 HTTP 200 且 `done=true`（旧 harness 采集时观测到 `[DONE]`），但每条 `response_sample` 恰为 1024 字符并截断，无法回读 `finish_reason` 或确认无 SSE error；52 条 Unary 的 `response_sample` 完整（241 字符）且含 `finish_reason=stop`。
 
 **根因与修复**　旧 harness 将响应样本截断保存，文档仅据此写成 HTTP 200/全部请求成功，未区分流式终态。已在 [F1.md](verification/F1.md) 5.4/7 明确该证据边界；独立新目录 `F1-review-fixes` 的 4→2 缩容复测逐请求保存完整 SSE body，并由独立校验器确认 48/48 Stream 均有唯一末位 `[DONE]`、紧邻的 `finish_reason=stop`、0 SSE error、正常 EOF，旧记录保持未改且校验通过。
 
@@ -179,8 +217,6 @@
 **根因与修复**　`nextAllUnavailableDeadline` 在加锁前读取 `len(p.instances)`，与并发 `RemoveInstance` 在 `capMu` 内改写切片竞争。`1a84d70` 保留 `p.direct` 不可变字段的锁外快速返回，将 `len(p.instances) == 0` 判断移动到 `capMu.Lock()`/`defer Unlock()` 之后；空实例池返回值、健康截止时间、过期唤醒与定时器行为保持不变。只读审计同文件：其余 `p.instances` 读取/遍历/索引均在 `capMu` 内；`s.instances`、`rrCursor`、`localReserved` 均受 `capMu` 保护；`p.direct` 初始化后只读；`inst.pools` 在实例发布后不可变。未发现其他有明确证据的同类问题，未增加新锁或重构。
 
 **验证**　`mise exec -- go test -race -count=50 ./internal/workerregistry -run '^TestRegistryConcurrentReconcileAcquireReleaseAndStop$'` 通过；`mise exec -- go test -race -count=10 ./internal/scheduler/... ./internal/workerregistry/...` 通过；`mise exec -- make check` 通过；`git diff --check` 通过。
-
-## D3 · 可观测性第二轮复审
 
 ## D3 · 可观测性第二轮复审
 

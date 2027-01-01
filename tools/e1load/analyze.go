@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -364,6 +365,12 @@ func runOfflineAnalysis(analyzeDir, outDir string) (string, error) {
 	if outDir == "" {
 		return "", fmt.Errorf("-out-dir is required with -analyze-dir")
 	}
+	path := filepath.Join(outDir, "analysis.json")
+	if _, err := os.Lstat(path); err == nil {
+		return "", fmt.Errorf("refusing to overwrite existing %s", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat %s: %w", path, err)
+	}
 	result, err := analyzeRunDir(analyzeDir)
 	if err != nil {
 		return "", err
@@ -375,9 +382,16 @@ func runOfflineAnalysis(analyzeDir, outDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(outDir, "analysis.json")
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
-		return "", err
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return "", fmt.Errorf("create %s exclusively: %w", path, err)
+	}
+	if err := writeOutputBytes(f, append(data, '\n')); err != nil {
+		_ = f.Close()
+		return "", fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("close %s: %w", path, err)
 	}
 	return path, nil
 }

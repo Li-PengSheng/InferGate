@@ -360,7 +360,7 @@ func (s *panicAfterChunkStream) Recv() (*inferencev1.GenerateChunk, error) {
 }
 
 func TestGatewayMetricsPanicSettlementOrdering(t *testing.T) {
-	// P1-01 回归：
+	// D3-01 回归：
 	//   - 未提交响应时 panic 由 Recovery 写成 500，requests_total 只能结算一次 5xx；
 	//   - 已提交 SSE 后 panic 不得篡改实际 HTTP 200，也不得重复结算请求。
 	t.Run("未提交响应的panic只结算一次5xx", func(t *testing.T) {
@@ -450,7 +450,7 @@ func TestGatewayMetricsPublicRouterDoesNotExposeMetrics(t *testing.T) {
 }
 
 func TestGatewayMetricsRejectedTotalBoundary(t *testing.T) {
-	// P1-02 回归：仅入口校验/鉴权/限流、调度准入与 Worker 准入拒绝计入 rejected_total；
+	// D3-02 回归：仅入口校验/鉴权/限流、调度准入与 Worker 准入拒绝计入 rejected_total；
 	// 排队/请求超时、客户端取消、Worker 执行失败与 panic 内部错误均不得计入。
 	t.Run("鉴权失败计入拒绝", func(t *testing.T) {
 		sched, gm := newMetricsTestScheduler(t, 2, 2, time.Second)
@@ -588,7 +588,7 @@ func TestGatewayMetricsRejectedTotalBoundary(t *testing.T) {
 	})
 
 	t.Run("普通Unavailable执行失败不计拒绝而结构化准入与调度无实例仍计数", func(t *testing.T) {
-		// P1-01 回归：普通 Unavailable（传输失败、ErrUpstreamUnavailable、执行期间强停等）
+		// D3-06 回归：普通 Unavailable（传输失败、ErrUpstreamUnavailable、执行期间强停等）
 		// 不得仅凭错误码计为 Worker 准入拒绝；只有携带明确 ErrorInfo 原因的准入拒绝才计数。
 		const streamBody = `{"model":"mock-chat","messages":[{"role":"user","content":"hi"}],"stream":true}`
 		unavailable := status.Error(codes.Unavailable, "backend execution unavailable")

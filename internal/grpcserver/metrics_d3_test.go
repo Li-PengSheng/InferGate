@@ -48,7 +48,7 @@ func workerRejectedCount(mf *dto.MetricFamily, operation, reason string) float64
 }
 
 func TestGenerateMetricsWorkerRejectionLabelsAndReasons(t *testing.T) {
-	// D3-T12 / P2-01 回归：worker_rejected_total 同时携带 operation 与 reason 标签，
+	// D3-T12 回归：worker_rejected_total 同时携带 operation 与 reason 标签，
 	// 校验失败记 invalid_argument（unary/stream），准入满载记 capacity_full。
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})

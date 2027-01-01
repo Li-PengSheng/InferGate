@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -172,48 +173,7 @@ func TestFindIdleStableAndAnalyzeRunDir(t *testing.T) {
 		t.Fatalf("idle stable should be nil when non-zero: (%v, %v)", ws, cf)
 	}
 
-	dir := t.TempDir()
-	summary := runSummary{
-		Config: map[string]any{
-			"schedule_duration_ms": 2000.0,
-			"phases": []any{
-				map[string]any{"name": "warmup", "duration_ms": 1000.0},
-				map[string]any{"name": "recovery", "duration_ms": 1000.0},
-			},
-		},
-		Drain: drainResult{
-			ScheduleEndOffsetMs: 2000,
-			DrainTimeSeconds:    samplerPointer(0.05),
-			RecoveryTimeSeconds: samplerPointer(1.05),
-		},
-	}
-	summaryBytes, _ := json.Marshal(summary)
-	if err := os.WriteFile(filepath.Join(dir, "summary.json"), summaryBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeJSONLFixture := func(name string, lines []any) {
-		f, err := os.Create(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		enc := json.NewEncoder(f)
-		for _, v := range lines {
-			if err := enc.Encode(v); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	reqLines := make([]any, 0, len(requests))
-	for _, r := range requests {
-		reqLines = append(reqLines, r)
-	}
-	sampleLines := make([]any, 0, len(samples))
-	for _, s := range samples {
-		sampleLines = append(sampleLines, s)
-	}
-	writeJSONLFixture("requests.jsonl", reqLines)
-	writeJSONLFixture("samples.jsonl", sampleLines)
+	dir := writeAnalyzeRunFixture(t)
 	res, err := analyzeRunDir(dir)
 	if err != nil {
 		t.Fatalf("analyzeRunDir error = %v", err)
@@ -229,5 +189,119 @@ func TestFindIdleStableAndAnalyzeRunDir(t *testing.T) {
 	}
 	if len(res.Anomalies) != 0 {
 		t.Fatalf("unexpected anomalies: %v", res.Anomalies)
+	}
+}
+
+func writeAnalyzeRunFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	samples := make([]metricsSample, 0, 71)
+	for i := 0; i <= 70; i++ {
+		samples = append(samples, metricsSample{OffsetMs: float64(i) * 50})
+	}
+	requests := make([]requestRecord, 0, 100)
+	for i := 0; i < 100; i++ {
+		requests = append(requests, requestRecord{
+			ActualStartOffsetMs: 1000 + float64(i)*10,
+			CompletedOffsetMs:   2020,
+			Outcome:             outcomeSuccess,
+			LatencyMs:           20,
+		})
+	}
+	summary := runSummary{
+		Config: map[string]any{
+			"schedule_duration_ms": 2000.0,
+			"phases": []any{
+				map[string]any{"name": "warmup", "duration_ms": 1000.0},
+				map[string]any{"name": "recovery", "duration_ms": 1000.0},
+			},
+		},
+		Drain: drainResult{
+			ScheduleEndOffsetMs: 2000,
+			DrainTimeSeconds:    samplerPointer(0.05),
+			RecoveryTimeSeconds: samplerPointer(1.05),
+		},
+	}
+	summaryBytes, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "summary.json"), summaryBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureJSONL := func(name string, count int, value func(int) any) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc := json.NewEncoder(f)
+		for i := 0; i < count; i++ {
+			if err := enc.Encode(value(i)); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFixtureJSONL("requests.jsonl", len(requests), func(i int) any { return requests[i] })
+	writeFixtureJSONL("samples.jsonl", len(samples), func(i int) any { return samples[i] })
+	return dir
+}
+
+func TestRunOfflineAnalysisRefusesExistingAnalysisFile(t *testing.T) {
+	runDir := writeAnalyzeRunFixture(t)
+	outDir := t.TempDir()
+	const sentinel = "existing analysis content\n"
+	if err := os.WriteFile(filepath.Join(outDir, "analysis.json"), []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const unrelated = "unrelated file content\n"
+	if err := os.WriteFile(filepath.Join(outDir, "keep.txt"), []byte(unrelated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runOfflineAnalysis(runDir, outDir); err == nil {
+		t.Fatal("runOfflineAnalysis() succeeded with pre-existing analysis.json")
+	} else if !strings.Contains(err.Error(), "analysis.json") {
+		t.Fatalf("runOfflineAnalysis() error = %v, want mention of analysis.json", err)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "analysis.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("existing analysis.json was modified: %q", got)
+	}
+	gotUnrelated, err := os.ReadFile(filepath.Join(outDir, "keep.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotUnrelated) != unrelated {
+		t.Fatalf("unrelated file was modified: %q", gotUnrelated)
+	}
+}
+
+func TestRunOfflineAnalysisWritesAnalysisToEmptyDirectory(t *testing.T) {
+	runDir := writeAnalyzeRunFixture(t)
+	outDir := t.TempDir()
+	path, err := runOfflineAnalysis(runDir, outDir)
+	if err != nil {
+		t.Fatalf("runOfflineAnalysis() error = %v", err)
+	}
+	if path != filepath.Join(outDir, "analysis.json") {
+		t.Fatalf("analysis path = %q, want %q", path, filepath.Join(outDir, "analysis.json"))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read analysis: %v", err)
+	}
+	var got analysisResult
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("decode analysis: %v", err)
+	}
+	if got.SourceDir != runDir {
+		t.Fatalf("SourceDir = %q, want %q", got.SourceDir, runDir)
 	}
 }

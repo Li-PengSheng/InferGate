@@ -10,7 +10,6 @@ import (
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
 	"github.com/Li-PengSheng/InferGate/internal/gpuguard"
 	"github.com/Li-PengSheng/InferGate/internal/worker"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -91,16 +90,9 @@ func assertResourceExhaustedReason(t *testing.T, err error, wantReason string) {
 	if status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("gRPC code = %v (err=%v), want ResourceExhausted", status.Code(err), err)
 	}
-	st := status.Convert(err)
-	for _, d := range st.Details() {
-		if info, ok := d.(*errdetails.ErrorInfo); ok {
-			if info.GetReason() != wantReason {
-				t.Fatalf("ErrorInfo.reason = %q, want %q", info.GetReason(), wantReason)
-			}
-			return
-		}
+	if got := extractErrorInfoReason(t, err); got != wantReason {
+		t.Fatalf("ErrorInfo.reason = %q, want %q", got, wantReason)
 	}
-	t.Fatalf("ResourceExhausted missing ErrorInfo (details=%v)", st.Details())
 }
 
 func gpuSampleReq() *inferencev1.GenerateRequest {

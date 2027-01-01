@@ -422,7 +422,7 @@ func TestOllamaExecutorContextCancellationAbortsUpstreamHTTP(t *testing.T) {
 }
 
 func TestOllamaExecutorStrictStreamValidationAndUsageOverflow(t *testing.T) {
-	// P1-02 回归：严禁把 {}、{"done":false}、{"done":true} 或缺失 message/done/role/content 的非法事件
+	// 回归：严禁把 {}、{"done":false}、{"done":true} 或缺失 message/done/role/content 的非法事件
 	// 自动补全为合法的 assistant 角色帧；首帧前非法事件必须 0 帧输出并返回 ErrUpstreamProtocol。
 	invalidPreFirstFrame := []struct {
 		name  string
@@ -574,7 +574,7 @@ func TestOllamaExecutorStrictStreamValidationAndUsageOverflow(t *testing.T) {
 }
 
 func TestOllamaExecutorStreamFinalValidatesUsageBeforeEmittingDelta(t *testing.T) {
-	// P1-01 (B2-07) 回归：Ollama done=true 终帧同时携带合法 assistant 文本与非法 usage（负数或 int64 溢出）时，
+	// B2-07 回归：Ollama done=true 终帧同时携带合法 assistant 文本与非法 usage（负数或 int64 溢出）时，
 	// 必须先完成角色/内容/usage 全部校验再 emit delta：
 	//   - 首帧前失败：emit 次数必须为 0（确保 Gateway 返回 HTTP 502 JSON 而非首帧后 SSE error）；
 	//   - 首帧后失败：不得发射非法终帧中的尾文本或 FinalChunk；

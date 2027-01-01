@@ -1,7 +1,8 @@
-// Package backend 实现 Worker 侧的推理执行器。
+// Package backend 实现 Worker 侧推理执行器与 Gateway 复用的上游 HTTP 客户端，
+// 包括确定性 Mock 执行器、Ollama 本地 HTTP 执行器，以及远程 OpenAI 兼容 HTTP 客户端、
+// 共享响应大小限制与结构化上游错误处理。
 //
-// 当前阶段提供确定性回显的 MockExecutor（同时支持 Unary Generate 与流式 GenerateStream），
-// 用于验证并发控制、流式分片、取消传播与端到端 RPC 链路；不包含 Ollama、远程 HTTP 或真实 GPU 推理逻辑。
+// GPU 显存保护属于 Worker 准入侧的 gpuguard 路径，不在本包内部实现。
 package backend
 
 import (

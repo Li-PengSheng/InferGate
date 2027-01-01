@@ -383,7 +383,7 @@ func (s *spyValidatingExecutor) Generate(ctx context.Context, req *inferencev1.G
 }
 
 func TestGenerateMockSemanticValidationBeforeAdmission(t *testing.T) {
-	// P1-03 回归测试：验证 Mock 专有输入校验发生在容量准入之前。
+	// 回归测试：验证 Mock 专有输入校验发生在容量准入之前。
 	// 场景：
 	//   1. 仅含 system 消息的请求；
 	//   2. 最后一条 user 消息缺失 content 的请求；

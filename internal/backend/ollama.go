@@ -28,15 +28,6 @@ var (
 // OllamaOption 配置 OllamaExecutor 的可选工程参数（主要用于测试自定义边界）。
 type OllamaOption func(*OllamaExecutor)
 
-// WithOllamaMaxResponseBytes 覆盖非流式 Ollama 响应体字节上限（主要用于单元测试）。
-func WithOllamaMaxResponseBytes(limit int64) OllamaOption {
-	return func(e *OllamaExecutor) {
-		if limit > 0 {
-			e.maxResponseBytes = limit
-		}
-	}
-}
-
 // WithOllamaMaxEventBytes 覆盖流式 Ollama NDJSON 单行字节上限（主要用于单元测试）。
 func WithOllamaMaxEventBytes(limit int) OllamaOption {
 	return func(e *OllamaExecutor) {

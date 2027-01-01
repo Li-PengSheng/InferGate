@@ -1,10 +1,9 @@
-// Package gateway 实现 InferGate Gateway 的 HTTP 接入层、请求 DTO 校验、
-// HTTP 与 inference.v1 Protobuf 双向转换、入口并发限制及结构化错误映射。
+// Package gateway 实现 InferGate Gateway 的 HTTP 接入、请求解析与 DTO 转换、
+// 入口鉴权与并发限制、模型池调度接入、本地/远程上游调用、SSE 状态机及结构化错误映射。
 //
 // 边界说明：
 //   - HTTP DTO 与生成的 Protobuf 消息严格解耦，外部 JSON 绝不直接反序列化到 pb 结构体。
-//   - A4 仅实现单个静态 Mock 模型池的非流式 Unary 推理链路，不引入队列、调度器、SSE、
-//     自动重试、多实例发现或上游凭据透传。
+//   - 不自动重试业务请求，也不向 Worker 透传 Gateway 对外 API 密钥。
 package gateway
 
 import (

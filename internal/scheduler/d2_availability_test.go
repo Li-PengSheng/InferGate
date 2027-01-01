@@ -121,7 +121,7 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 		l, e := sched.Submit(context.Background(), "local-chat", base.Add(15*time.Second))
 		w1Ch <- acquireResult{lease: l, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 
 	// 恢复 worker-b -> 立即唤醒 waiter1 并分配给 worker-b。
 	sched.UpdateInstanceHealth("worker-b", InstanceHealthUpdate{Available: true})
@@ -141,7 +141,7 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 		l, e := sched.Submit(context.Background(), "local-chat", base.Add(15*time.Second))
 		w2Ch <- acquireResult{lease: l, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 
 	// 两个节点先后标记不可用（全部不可用）-> waiter2 必须立即结束并返回 ErrNoAvailableBackend，不干等 10s queue_timeout。
 	sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{Available: false, Reason: UnavailableReasonGPUStale})
@@ -231,22 +231,8 @@ func TestSchedulerD2LocalReservedOnlyNotBlockedByStaleRemoteSnapshot(t *testing.
 	next.Release()
 }
 
-func waitUntilPoolQueued(t *testing.T, sched *Scheduler, poolName string, want int) {
-	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		snap, ok := sched.PoolSnapshot(poolName)
-		if ok && snap.Queued == want {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	snap, _ := sched.PoolSnapshot(poolName)
-	t.Fatalf("pool %q queued=%d, want %d", poolName, snap.Queued, want)
-}
-
 func TestSchedulerP1_01RejectsOutOfOrderStaleHealthVersion(t *testing.T) {
-	// P1-01：模拟探测成功（version=2）解锁后延迟到达，而推理故障 ReportFailure（version=3）先到达 Scheduler。
+	// D2-01：模拟探测成功（version=2）解锁后延迟到达，而推理故障 ReportFailure（version=3）先到达 Scheduler。
 	// Scheduler 必须在 capMu 内拒绝旧版本（version=2），绝不重新开放故障实例。
 	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	sched, err := New(Config{
@@ -304,7 +290,7 @@ func TestSchedulerP1_01RejectsOutOfOrderStaleHealthVersion(t *testing.T) {
 }
 
 func TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch(t *testing.T) {
-	// P1-02：可控时钟验证普通状态与 GPU 样本独立过期，均在 Scheduler 派发临界区生效，不依赖下一次探测。
+	// D2-02：可控时钟验证普通状态与 GPU 样本独立过期，均在 Scheduler 派发临界区生效，不依赖下一次探测。
 	//   1. 普通状态剩余有效期 100ms -> 未到期前可取得 Lease -> 推进时钟 101ms -> 直接拒绝 worker_unavailable；
 	//   2. 状态剩余 4s、GPU 样本剩余 100ms -> 推进时钟 101ms -> 直接拒绝 gpu_stale；
 	//   3. 排队中实例快照过期 -> 复用池定时器在到期时立即结束排队任务并返回 gpu_stale，不干等到 queue_timeout。
@@ -418,7 +404,7 @@ func TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch(t *testing.T)
 		l, e := realSched.Submit(context.Background(), "local-chat", time.Now().Add(15*time.Second))
 		queuedCh <- acquireResult{lease: l, err: e}
 	}()
-	waitUntilPoolQueued(t, realSched, "local-chat", 1)
+	waitPoolQueued(t, realSched, "local-chat", 1, time.Second)
 
 	select {
 	case res := <-queuedCh:
@@ -562,7 +548,7 @@ func TestSchedulerSubmitWithStatsDirectVsQueuedOutcomes(t *testing.T) {
 		l, st, e := sched.SubmitWithStats(context.Background(), "local-chat", getNow().Add(5*time.Second))
 		wCh <- resWithStats{lease: l, stats: st, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 
 	advance(120 * time.Millisecond)
 	l1.Release()
@@ -587,7 +573,7 @@ func TestSchedulerSubmitWithStatsDirectVsQueuedOutcomes(t *testing.T) {
 		l, st, e := sched.SubmitWithStats(cancelCtx, "local-chat", getNow().Add(5*time.Second))
 		cCh <- resWithStats{lease: l, stats: st, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 	advance(80 * time.Millisecond)
 	cancel()
 

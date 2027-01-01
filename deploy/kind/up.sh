@@ -27,7 +27,11 @@ if [[ "${kubectl_version}" != "${KUBECTL_VERSION}" ]]; then
   exit 1
 fi
 
-if kind get clusters 2>/dev/null | grep -Fxq "${KIND_CLUSTER_NAME}"; then
+if ! clusters="$(kind get clusters)"; then
+  echo "failed to query kind clusters; refusing to build or create cluster" >&2
+  exit 1
+fi
+if grep -Fxq "${KIND_CLUSTER_NAME}" <<<"${clusters}"; then
   echo "kind cluster ${KIND_CLUSTER_NAME} already exists; refusing to modify it" >&2
   exit 1
 fi

@@ -1,6 +1,6 @@
 # Kind 独立实验集群：F1 EndpointSlice 与 F2 监控
 
-本目录提供可重建的 kind 单节点集群、固定版本清单、受限 RBAC 与实验用清单，用于 F1 与 F2 的人工验收；F2 的 Helm values、ServiceMonitor、Adapter 规则/APIService 与 HPA 清单位于 [deploy/monitoring](../monitoring/)。不接入默认 CI；F3 尚未实现。
+本目录提供可重建的 kind 单节点集群、固定版本清单、受限 RBAC 与实验用清单，用于 F1、F2 与 F3 的人工验证；F2 的 Helm values、ServiceMonitor、Adapter 规则/APIService 与 HPA 清单位于 [deploy/monitoring](../monitoring/)。F3 复用同一集群、监控与 HPA 清单进行固定单 Worker 与 HPA 的 240 秒对照实验，完整复现命令、数据位置与结果见 [docs/verification/F3.md](../../docs/verification/F3.md)。不接入默认 CI。
 
 ## 固定版本
 
@@ -50,7 +50,7 @@ helm version --short
 ## 创建与清理
 
 `up.sh` 只创建本项目独立集群 `infergate-f1`，使用独立 kubeconfig `~/.kube/infergate-f1.kubeconfig` 与固定 context `kind-infergate-f1`，不修改用户的默认 kubeconfig；若同名集群已存在会拒绝操作。脚本始终显式传入 `--context` 与 `--kubeconfig`。
-`down.sh` 仅删除带本项目专用 kubeconfig 与对应 context 的 `infergate-f1`；若发现同名集群但缺少这些标记，会拒绝删除，避免影响用户已有集群。
+`down.sh` 仅删除带本项目专用 kubeconfig 与对应 context 的 `infergate-f1`；若发现同名集群但缺少这些标记，会拒绝删除，避免影响用户已有集群。目标项目集群不存在时，`down.sh` 输出提示后直接成功退出，不继续删除本地残留的专用 kubeconfig 或项目镜像。
 
 ```bash
 ./deploy/kind/up.sh
@@ -76,7 +76,7 @@ kubectl --context "$CTX" delete -f deploy/monitoring/manifests/20-worker-hpa.yam
 ./deploy/kind/monitoring-down.sh
 ```
 
-两个脚本均有显式超时与失败诊断；清理顺序、真实失败修复与第一轮审查的归属/就绪修复见 [docs/verification/F2.md](../../docs/verification/F2.md) 第 4.3、4.5 节。
+两个脚本均有显式超时与失败诊断；清理顺序、Prometheus CR finalizer 残留处理、namespace 归属保护与就绪判定验证见 [docs/verification/F2.md](../../docs/verification/F2.md) 第 4.3、4.5 节与 [docs/ISSUES.md](../../docs/ISSUES.md) 的 F2-01/F2-04/F2-05。
 
 ## 实验访问方式
 
@@ -123,11 +123,11 @@ kubectl --context "$CTX" get --raw '/apis/custom.metrics.k8s.io/v1beta2/namespac
 - `manifests/10-rbac.yaml`：Gateway ServiceAccount 仅具备本 namespace 的 EndpointSlice `list/watch` 权限（无 `get`、无跨 namespace 权限）。
 - `manifests/15-secret.yaml`：仅含本地演示用合成 API Key，不是真实凭据。
 - `manifests/20-worker.yaml`：Worker Deployment/Service、`/readyz` readiness、`/healthz` liveness、`preStop` 以 `exec` 执行 `/usr/local/bin/worker drain`（容器内回环触发幂等 `/drain`）、`terminationGracePeriodSeconds: 30` 与 10s 优雅排空预算；管理端口不进入 Service。`/drain` 仅接受回环 `RemoteAddr`，非本地请求即使伪造 `X-Forwarded-For` 也返回 403。
-- `manifests/30-gateway.yaml`：Gateway Deployment/Service、固定 1 副本、本地池 16、每实例容量 4、ServiceAccount/RoleBinding、独立探针；不配置 HPA。
+- `manifests/30-gateway.yaml`：Gateway Deployment/Service、固定 1 副本、本地池 16、每实例容量 4、ServiceAccount/RoleBinding、`/readyz` readiness 与 `/healthz` liveness 探针；不配置 HPA。
 - [deploy/monitoring](../monitoring/)：`kube-prometheus-stack-values.yaml`（轻量 Operator + Prometheus，显式固定镜像标签）、`prometheus-adapter-values.yaml`（仅 `mock_worker_active_requests` 规则与 v1beta2 APIService 补充）、`manifests/00-namespace.yaml`、`manifests/10-worker-servicemonitor.yaml`（复用 Worker Service 的 `targetPort: 9091`）与 `manifests/20-worker-hpa.yaml`；完整固定版本在 `versions.env`。
 - `monitoring-up.sh` / `monitoring-down.sh`：沿用专用 kubeconfig/context，Chart 固定 `kube-prometheus-stack 96.14.0` 与 `prometheus-adapter 5.5.0`；监控只在 `monitoring` namespace 部署 Operator、Prometheus 与 Adapter，不部署 Grafana、Alertmanager、node-exporter 或 kube-state-metrics；所有监控 Service 为 ClusterIP，无 NodePort/LoadBalancer/Ingress，管理端口不经 Service/宿主机暴露。
-- F2 HPA 只针对 `mock-llm-worker` Deployment（`autoscaling/v2`、min 1、max 4、Pods 指标 `mock_worker_active_requests`、AverageValue 3、scaleDown 稳定窗口 120 秒）；无 Gateway HPA，无 CPU/内存指标。F3 的 Gateway 队列/拒绝指标 ServiceMonitor 尚未预配。
+- F2 HPA 只针对 `mock-llm-worker` Deployment（`autoscaling/v2`、min 1、max 4、Pods 指标 `mock_worker_active_requests`、AverageValue 3、scaleDown 稳定窗口 120 秒）；无 Gateway HPA，无 CPU/内存指标。Gateway 队列/拒绝指标目前未配置 ServiceMonitor，F3 通过 Observer 经 API proxy 读取 Gateway 原始指标，逐 Pod 指标由 ServiceMonitor 抓取。
 - Gateway ServiceAccount 权限保持不变；Worker `automountServiceAccountToken: false`；监控准入不扩大应用侧权限。
-- F2 已通过 GPT 第二轮复审与用户验收，按收尾流程合并至 main，ROADMAP 的 F2 已勾选；首次清理发现的 Prometheus CR finalizer 残留已在 `c3def50` 修复并有真实复测记录；第一轮审查修复 `1efe3e2` 增加 namespace 归属保护与就绪判定收紧（见 `docs/verification/F2.md` 4.5 与 `docs/ISSUES.md` F2-01/F2-04/F2-05）。
+- 首次清理发现的 Prometheus CR finalizer 残留已在 `c3def50` 修复并复测；`1efe3e2` 增加 namespace 归属保护与就绪判定收紧（见 [docs/verification/F2.md](../../docs/verification/F2.md) 4.5 与 [docs/ISSUES.md](../../docs/ISSUES.md) F2-01/F2-04/F2-05）。F2 的扩展只覆盖 1→2→3 扩容与短时读数；完整 1→4→1 对照由 F3 复用同一 HPA 清单完成。
 - Worker 发现限定 IPv4 与命名端口 `grpc`；IPv6、未就绪、terminating、缺少 targetRef/UID 或冲突端点的保守处理见实现与验证文档。
 - 单控制面 kind 集群用于验证生命周期；watch 断线重连仅由 fake client 测试覆盖，不等同于真实集群网络中断实验。

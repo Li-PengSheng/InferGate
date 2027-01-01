@@ -9,7 +9,7 @@ import (
 //
 // 为什么入口容量与 Worker 执行容量必须分开管理：
 //   - Gateway 入口容量（INFERGATE_GATEWAY_MAX_HANDLERS）保护网关自身内存、请求体读取与连接处理能力，
-//     防止在进入后端 RPC（以及未来 C 阶段排队调度）之前被海量 HTTP 并发拖垮；
+//     防止在进入调度器排队与后端 RPC 之前被海量 HTTP 并发拖垮；
 //   - Worker 容量（INFERGATE_WORKER_MAX_CONCURRENCY）保护后端推理执行器的本地算力与显存；
 //   - 两者独立核算：入口满载立即返回 429，不阻塞等待，不新建 goroutine 排队，也不触发 Worker RPC。
 type HandlerLimiter struct {

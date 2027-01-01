@@ -1,9 +1,10 @@
 // Package httpserver 封装 Gateway 与 Worker 共用的标准库 HTTP 服务生命周期管理。
 //
 // 边界说明：
-//   - 仅提取两进程完全一致且稳定的 HTTP 存活路由与信号优雅停机逻辑，避免维护两份相同代码。
-//   - 不引入 gRPC、调度器、/readyz 或通用服务框架；后续 A4 Gateway 接入 Gin（满足 http.Handler）
-//     与 A3 Worker 管理端口均可直接复用 Serve。
+//   - 仅封装两进程共用的标准库 HTTP 服务启动、监听超时、信号优雅停机与诊断服务快速退出逻辑，
+//     不包含业务路由或业务状态判断。
+//   - 不引入 gRPC、调度器、/readyz 或通用服务框架；Gateway 的 Gin Engine（满足 http.Handler）
+//     与 Worker 管理端口均直接复用 Serve。
 package httpserver
 
 import (
@@ -28,12 +29,12 @@ const (
 	DefaultShutdownTimeout = 5 * time.Second
 )
 
-// NewHealthMux 构建 A1 阶段的最小 HTTP 路由，仅暴露进程存活检查 GET /healthz。
+// NewHealthMux 构建最小 HTTP 路由，仅暴露进程存活检查 GET /healthz。
 //
 // 存活（/healthz）与就绪（/readyz）必须严格区分：
 //   - /healthz 只表示进程与 HTTP 监听存活，返回 200 JSON {"status":"ok","service":"<serviceName>"}。
-//   - 按 docs/SPEC.md，/readyz 代表调度器或执行器已就绪且未进入排空；A1 阶段故意不注册 /readyz，
-//     避免把尚未具备推理能力的空壳进程误报为可承接业务流量。
+//   - 按 docs/SPEC.md，/readyz 代表调度器或执行器已就绪且未进入排空；本函数不注册 /readyz，
+//     各进程按自身就绪语义单独注册，避免把尚无调度/执行能力的进程误报为可承接业务流量。
 func NewHealthMux(serviceName string) *http.ServeMux {
 	payload, err := json.Marshal(struct {
 		Status  string `json:"status"`

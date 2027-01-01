@@ -192,5 +192,5 @@ echo "  Prometheus (ClusterIP only): ${PROMETHEUS_SERVICE_NAME}.${MONITORING_NAM
 echo "  ServiceMonitor: ${MONITORING_NAMESPACE}/mock-llm-worker -> ${K8S_NAMESPACE}/mock-llm-worker Pod 9091, interval 5s"
 echo "  Adapter APIServices: v1beta1/v1beta2.custom.metrics.k8s.io Available"
 echo "  Custom Metrics API: mock_worker_active_requests available for at least one ready Worker"
-echo "HPA is NOT applied by this script. Enable it independently for F2-T06:"
+echo "HPA is NOT applied by this script. Enable it independently for normal deployments or F2/F3 experiments:"
 echo "  KUBECONFIG=${KIND_KUBECONFIG} kubectl --context ${KIND_CONTEXT} apply -f ${REPO_ROOT}/deploy/monitoring/manifests/20-worker-hpa.yaml"

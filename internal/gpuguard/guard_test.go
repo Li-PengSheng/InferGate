@@ -466,7 +466,7 @@ func TestSamplerBoundedShutdownWhenReadMemoryOrCloseBlocks(t *testing.T) {
 			t.Fatalf("Wait() = %v, want context.DeadlineExceeded", err)
 		}
 
-		// 关键断言（P1-01）：Wait 超时后调用 Close 必须立即有界返回，绝不能因争抢 r.mu 再次无限阻塞。
+		// 关键断言：Wait 超时后调用 Close 必须立即有界返回，绝不能因争抢 r.mu 再次无限阻塞。
 		closeDone := make(chan error, 1)
 		go func() {
 			closeDone <- sampler.Close()
@@ -575,7 +575,7 @@ func TestSamplerBoundedShutdownWhenReadMemoryOrCloseBlocks(t *testing.T) {
 }
 
 func TestGuardSnapshotReadsFreshClockUnderLockAndPreservesUTC(t *testing.T) {
-	// P2-01：验证持锁后读取最新时间且对外暴露 UTC 时间戳，同时默认 time.Now() 保留内部单调时间差。
+	// 验证持锁后读取最新时间且对外暴露 UTC 时间戳，同时默认 time.Now() 保留内部单调时间差。
 	g := NewGuard()
 	if err := g.RecordSample(Sample{UsedBytes: 500, TotalBytes: 1000}); err != nil {
 		t.Fatalf("RecordSample: %v", err)

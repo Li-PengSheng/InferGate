@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -361,6 +362,72 @@ func runBoundaries(start time.Time, windows []PhaseWindow, cfg runConfig, client
 	done <- out
 }
 
+type outputReservation struct {
+	files map[string]*os.File
+}
+
+var e1LoadOutputFiles = [...]string{"requests.jsonl", "unsent.jsonl", "samples.jsonl", "summary.json"}
+
+// reserveOutputFiles 在发出实际负载前一次性认领本次运行的全部输出文件。
+// 先检查全部目标再进行 O_CREATE|O_EXCL 创建，避免只靠预检查导致并发覆盖，
+// 也避免在发现后续文件冲突前先留下前面创建的空文件；失败时只清理本次创建的文件。
+func reserveOutputFiles(outDir string, names []string) (*outputReservation, error) {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		path := filepath.Join(outDir, name)
+		if _, err := os.Lstat(path); err == nil {
+			return nil, fmt.Errorf("refusing to overwrite existing %s", path)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat %s: %w", path, err)
+		}
+	}
+	reservation := &outputReservation{files: make(map[string]*os.File, len(names))}
+	created := make([]string, 0, len(names))
+	for _, name := range names {
+		path := filepath.Join(outDir, name)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			for _, openFile := range reservation.files {
+				_ = openFile.Close()
+			}
+			for _, createdPath := range created {
+				_ = os.Remove(createdPath)
+			}
+			return nil, fmt.Errorf("create %s exclusively: %w", path, err)
+		}
+		reservation.files[name] = f
+		created = append(created, path)
+	}
+	return reservation, nil
+}
+
+func (r *outputReservation) file(name string) *os.File {
+	return r.files[name]
+}
+
+func (r *outputReservation) close() error {
+	var firstErr error
+	for _, f := range r.files {
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func writeOutputBytes(f *os.File, data []byte) error {
+	n, err := f.Write(data)
+	if err != nil {
+		return err
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 func executeRun(cfg runConfig, eventWriter io.Writer) error {
 	if eventWriter == nil {
 		eventWriter = io.Discard
@@ -389,6 +456,10 @@ func executeRun(cfg runConfig, eventWriter io.Writer) error {
 		return fmt.Errorf("initial gateway metrics scrape: %w", err)
 	}
 	baseline := boundaryFromGateway("baseline", 0, baselineGM)
+	reservation, err := reserveOutputFiles(cfg.OutDir, e1LoadOutputFiles[:])
+	if err != nil {
+		return err
+	}
 
 	start := time.Now()
 	fmt.Fprintf(eventWriter, "EVENT PHASE_START %s %s\n", windows[0].Name, start.UTC().Format(time.RFC3339Nano))
@@ -578,21 +649,21 @@ func executeRun(cfg runConfig, eventWriter io.Writer) error {
 		anomalies = append(anomalies, fmt.Sprintf("gateway rejected_total delta %v != 429+503 responses %d", rejectedDelta, rejectedResponses))
 	}
 
-	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
-		return err
-	}
 	requestsPath := filepath.Join(cfg.OutDir, "requests.jsonl")
 	unsentPath := filepath.Join(cfg.OutDir, "unsent.jsonl")
 	samplesPath := filepath.Join(cfg.OutDir, "samples.jsonl")
 	summaryPath := filepath.Join(cfg.OutDir, "summary.json")
-	if err := writeJSONL(requestsPath, copiedRecords); err != nil {
-		return err
+	if err := writeJSONLFile(reservation.file("requests.jsonl"), copiedRecords); err != nil {
+		_ = reservation.close()
+		return fmt.Errorf("write %s: %w", requestsPath, err)
 	}
-	if err := writeJSONL(unsentPath, unsentItems); err != nil {
-		return err
+	if err := writeJSONLFile(reservation.file("unsent.jsonl"), unsentItems); err != nil {
+		_ = reservation.close()
+		return fmt.Errorf("write %s: %w", unsentPath, err)
 	}
-	if err := writeJSONL(samplesPath, sampler.Samples); err != nil {
-		return err
+	if err := writeJSONLFile(reservation.file("samples.jsonl"), sampler.Samples); err != nil {
+		_ = reservation.close()
+		return fmt.Errorf("write %s: %w", samplesPath, err)
 	}
 	phaseConfigs := make([]map[string]any, 0, len(cfg.Phases))
 	for _, p := range cfg.Phases {
@@ -617,10 +688,15 @@ func executeRun(cfg runConfig, eventWriter io.Writer) error {
 	}
 	data, err := json.MarshalIndent(summary, "", "  ")
 	if err != nil {
+		_ = reservation.close()
 		return err
 	}
-	if err := os.WriteFile(summaryPath, append(data, '\n'), 0o644); err != nil {
-		return err
+	if err := writeOutputBytes(reservation.file("summary.json"), append(data, '\n')); err != nil {
+		_ = reservation.close()
+		return fmt.Errorf("write %s: %w", summaryPath, err)
+	}
+	if err := reservation.close(); err != nil {
+		return fmt.Errorf("close output files: %w", err)
 	}
 	fmt.Fprintf(eventWriter, "EVENT RECOVERY_SATISFIED %t %s\n", sampler.Satisfied, time.Now().UTC().Format(time.RFC3339Nano))
 	fmt.Println(summaryPath)
@@ -636,17 +712,12 @@ func absFloat(v float64) float64 {
 	return v
 }
 
-func writeJSONL[T any](path string, items []T) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
+func writeJSONLFile[T any](f *os.File, items []T) error {
 	enc := json.NewEncoder(f)
 	for _, item := range items {
 		if err := enc.Encode(item); err != nil {
-			_ = f.Close()
 			return err
 		}
 	}
-	return f.Close()
+	return nil
 }

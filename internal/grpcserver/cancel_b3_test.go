@@ -289,7 +289,7 @@ func TestB3WorkerDelayedExecutorCancelHoldsCapacityUntilExit(t *testing.T) {
 }
 
 func TestB3WorkerCancelVsNormalCompletionRace(t *testing.T) {
-	// 并发场景 B（B3-T11，Worker 侧，含 P2-01 服务端终态唯一观测）：
+	// 并发场景 B（B3-T11，Worker 侧，含服务端终态唯一观测）：
 	// 通过标准 gRPC 拦截器直接观测服务端实际终态返回次数与终态错误，分别覆盖三种顺序：
 	//   1. 确定性正常完成先发生 -> 服务端返回 nil（恰好 1 次），客户端获得完整结果 / 唯一 FinalChunk + EOF；
 	//   2. 确定性取消先发生 -> 服务端返回 Canceled（恰好 1 次），客户端返回 Canceled 且 0 个 FinalChunk（绝不伪造成功）；

@@ -300,7 +300,7 @@ func (p *Prober) Stop() {
 // ReportFailure 在推理 RPC 出现真实可用性故障（Unavailable / GPU_GUARD / GPU_STALE）时同步隔离实例。
 //
 // 关键保证：
-//   - 递增 st.epoch，使任何当前在途的旧健康探测在返回时因版本过时而被丢弃；
+//   - 递增 st.version，使任何当前在途的旧健康探测在返回时因版本过时而被丢弃；
 //   - 清零 consecutiveSuccess 并标记 available=false；
 //   - 同步调用 onChange 通知调度器停派，调用方应在归还 Lease 之前调用本方法，避免故障节点被队首立即重选。
 func (p *Prober) ReportFailure(instanceID string, reason HealthReason) {

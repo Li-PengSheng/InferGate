@@ -1,8 +1,8 @@
 // Package workerregistry 管理运行期 Worker 实例的期望集合、连接、健康探测与调度器注册。
 //
 // 职责与边界：
-//   - 只提供一个幂等全量协调入口 Reconcile，输入是稳定实例 ID、gRPC 地址与容量；后续 EndpointSlice
-//     缓存聚合出的期望集合可直接调用它，不在这里引入任何 Kubernetes 依赖。
+//   - 只提供一个幂等全量协调入口 Reconcile，输入是稳定实例 ID、gRPC 地址与容量；Kubernetes
+//     EndpointSlice 缓存聚合出的期望集合直接调用它，本包不引入任何 Kubernetes 依赖。
 //   - 每个实例只创建一个长期复用 ClientConn；调度器仍只维护 local_reserved 与 FIFO，健康探测仍复用
 //     workerclient.Prober，本包不重建容量账目或复制健康判定逻辑。
 //   - 删除实例时先由调度器原子停止新派发；解析映射与连接保留到最后 Lease 释放、旧探测循环退出，

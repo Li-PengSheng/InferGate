@@ -712,6 +712,18 @@ func (s *Scheduler) Close() error {
 	return nil
 }
 
+// Ready 报告调度器是否仍接受新请求：New 成功返回后为 true，Close 开始关闭准入后立即为 false。
+// 与 Submit/Close 共享 capMu，仅读取内存关闭标志；不检查实例健康、池容量或队列状态，也不执行 I/O。
+func (s *Scheduler) Ready() bool {
+	if s == nil {
+		return false
+	}
+	s.capMu.Lock()
+	ready := !s.closed
+	s.capMu.Unlock()
+	return ready
+}
+
 // PoolNames 返回已注册的全部模型池名称（s.pools 初始化后只读，用于 Prometheus Collector 枚举）。
 func (s *Scheduler) PoolNames() []string {
 	if s == nil {
@@ -760,7 +772,7 @@ func (s *Scheduler) PoolSnapshot(poolName string) (PoolSnapshot, bool) {
 //
 // 关键不变量：
 //   - 若 update.Version > 0 且 <= inst.healthVersion，直接拒绝该乱序旧更新，
-//     彻底防止“探测通过 epoch 检查并解锁 -> ReportFailure 隔离 -> 迟到探测通知重新开放节点”的发布竞争；
+//     彻底防止“探测通过 version 校验并解锁 -> ReportFailure 隔离 -> 迟到探测通知重新开放节点”的发布竞争；
 //   - 仅更新可用状态、原因与有效截止时间，绝不销毁在途 Lease 或清零 local_reserved；
 //   - 调度器已 Close 后拒绝将任何实例重新置为可用；
 //   - 锁外发送非阻塞 wakeCh 信号：恢复可用时立即派发队首；全部不可用时立即唤醒调度循环快速拒绝排队任务。

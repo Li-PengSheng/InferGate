@@ -13,7 +13,6 @@ import (
 	"time"
 
 	inferencev1 "github.com/Li-PengSheng/InferGate/gen/inference/v1"
-	"github.com/Li-PengSheng/InferGate/internal/httpserver"
 )
 
 func startRealHTTPGateway(t *testing.T, maxHandlers int, timeout time.Duration, client UnaryWorkerClient) (string, *HandlerLimiter) {
@@ -41,24 +40,7 @@ func startRealHTTPGateway(t *testing.T, maxHandlers int, timeout time.Duration, 
 		t.Fatalf("listen tcp: %v", err)
 	}
 	addr := ln.Addr().String()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- httpserver.Serve(ctx, ln, router, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
-	}()
-
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case err := <-serveErrCh:
-			if err != nil {
-				t.Errorf("httpserver.Serve cleanup error: %v", err)
-			}
-		case <-time.After(3 * time.Second):
-			t.Errorf("httpserver.Serve did not exit during cleanup")
-		}
-	})
+	serveTestGatewayHTTP(t, ln, router)
 
 	return addr, limiter
 }

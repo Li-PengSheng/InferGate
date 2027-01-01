@@ -40,7 +40,6 @@ type ChunkStream interface {
 // 并发安全：多个请求 goroutine 可同时调用 Generate 与 GenerateStream，单请求取消仅取消自身 HTTP/2 流，
 // 不影响共享连接上的其他在途 RPC。
 type Client struct {
-	target string
 	conn   *grpc.ClientConn
 	rpc    inferencev1.InferenceServiceClient
 	health healthpb.HealthClient
@@ -72,7 +71,6 @@ func New(target string) (*Client, error) {
 	}
 
 	return &Client{
-		target: target,
 		conn:   conn,
 		rpc:    inferencev1.NewInferenceServiceClient(conn),
 		health: healthpb.NewHealthClient(conn),
@@ -128,14 +126,6 @@ func (c *Client) GetStatus(ctx context.Context) (*inferencev1.StatusResponse, er
 		return nil, errors.New("workerclient: client is not initialized")
 	}
 	return c.rpc.GetStatus(ctx, &inferencev1.StatusRequest{})
-}
-
-// Target 返回当前客户端绑定的 Worker 目标地址（用于结构化日志记录）。
-func (c *Client) Target() string {
-	if c == nil {
-		return ""
-	}
-	return c.target
 }
 
 // Close 幂等地关闭底层共享 grpc.ClientConn。

@@ -31,19 +31,11 @@ const (
 	ctxKeyRequestID     = "infergate.request_id"
 	ctxKeyEntryTime     = "infergate.entry_time"
 	ctxKeyEntryDeadline = "infergate.entry_deadline"
-	ctxKeyIdentity      = "infergate.client_identity"
 	ctxKeyMetricsPool   = "infergate.metrics_pool"
 	ctxKeyMetricsOp     = "infergate.metrics_op"
 	ctxKeyMetricsRoute  = "infergate.metrics_route"
 	ctxKeyMetricsObj    = "infergate.metrics_obj"
 )
-
-// ClientIdentity 描述静态 Bearer 鉴权后绑定的调用方身份与默认优先级。
-// A4 仅实现单个静态密钥到普通优先级的映射，为后续 C 阶段多密钥优先级调度保留演进边界。
-type ClientIdentity struct {
-	ID       string
-	Priority string
-}
 
 // UnaryWorkerClient 抽象非流式推理 RPC 客户端，便于单元测试注入可控桩与同步信号，
 // 生产环境由 internal/workerclient.Client 实现并复用单个 grpc.ClientConn。
@@ -84,7 +76,7 @@ type RouterConfig struct {
 	// HealthReporter 可选；在本地 Worker RPC 返回真实可用性故障时先于 Lease.Release 同步隔离实例。
 	HealthReporter InstanceHealthReporter
 	// Scheduler 负责所有已注册模型池的单层有界 FIFO 排队、池并发上限与实例 local_reserved 原子预留。
-	// 由调用方（cmd/gateway）持有其完整生命周期并在停机时关闭；取代旧 B2 独立的 RemoteLimiter，杜绝双重容量控制。
+	// 本地与远程池共用这一容量控制来源，不另设独立的远程入口限流器；由调用方（cmd/gateway）持有其完整生命周期并在停机时关闭。
 	Scheduler *scheduler.Scheduler
 	// RemotePool 可选远程 OpenAI 兼容池配置；非 nil 时必须同时提供 RemoteClient，
 	// 且 RemotePool.ModelAlias 必须在 Scheduler 中注册并不得与本地 Pool.ModelAlias 冲突。
@@ -111,7 +103,7 @@ var fallbackReqSeq atomic.Uint64
 //     此处使用自定义 SafeRecovery 与脱敏结构化日志，杜绝凭据与用户提示词泄密。
 //  3. 中间件顺序与 Abort 后 return 的必要性：
 //     - 全局层：RequestID（锚定入口时间并设置 X-Request-ID）-> SafeRecovery（兜底 panic 返回 500 JSON）。
-//     - GET /healthz 注册在业务组之外，完全不受静态 Bearer 鉴权与入口 Handler 名额满载影响。
+//     - GET /healthz 与 GET /readyz 注册在业务组之外，完全不受静态 Bearer 鉴权与入口 Handler 名额满载影响。
 //     - 业务组（POST /v1/chat/completions）：BearerAuth -> EntryLimiter -> ChatHandler（含 1 MiB Body 限制）。
 //     鉴权或限流失败必须同时调用 c.Abort() 并立即 return，否则 Gin 会继续执行同一切片中的后续中间件和 Handler。
 func NewRouter(cfg RouterConfig) (http.Handler, error) {
@@ -231,13 +223,21 @@ func NewRouter(cfg RouterConfig) (http.Handler, error) {
 		})
 	})
 
-	// /healthz 仅表示进程存活（与 A1 契约一致），不校验 Bearer，也不消耗业务入口 Handler 名额。
-	// C1 暂不提供 /readyz（D1 实现动态实例健康就绪检查后再接入）。
+	// /healthz 仅表示进程存活，/readyz 表示配置加载完毕、调度器已启动且未进入关闭/排空。
+	// 两者均不校验 Bearer、不占业务入口 Handler 名额、不入调度队列、不取 Lease，也不调用 Worker/远程 API。
+	// /readyz 直接读取 Scheduler 的权威关闭状态，不把 Worker 健康、池容量或队列占用作为 Gateway 就绪条件。
 	engine.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "ok",
 			"service": cfg.ServiceName,
 		})
+	})
+	engine.GET("/readyz", func(c *gin.Context) {
+		if !cfg.Scheduler.Ready() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
 
 	v1 := engine.Group("/v1")
@@ -319,10 +319,6 @@ func staticBearerAuthMiddleware(expectedKey string, logger *slog.Logger) gin.Han
 			return
 		}
 
-		c.Set(ctxKeyIdentity, ClientIdentity{
-			ID:       "static-default",
-			Priority: "normal",
-		})
 		c.Next()
 	}
 }
