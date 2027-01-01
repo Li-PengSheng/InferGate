@@ -31,19 +31,11 @@ const (
 	ctxKeyRequestID     = "infergate.request_id"
 	ctxKeyEntryTime     = "infergate.entry_time"
 	ctxKeyEntryDeadline = "infergate.entry_deadline"
-	ctxKeyIdentity      = "infergate.client_identity"
 	ctxKeyMetricsPool   = "infergate.metrics_pool"
 	ctxKeyMetricsOp     = "infergate.metrics_op"
 	ctxKeyMetricsRoute  = "infergate.metrics_route"
 	ctxKeyMetricsObj    = "infergate.metrics_obj"
 )
-
-// ClientIdentity 描述静态 Bearer 鉴权后绑定的调用方身份与优先级。
-// 当前唯一静态密钥映射为普通优先级；Priority 字段尚未被调度策略消费，不承诺多密钥优先级调度。
-type ClientIdentity struct {
-	ID       string
-	Priority string
-}
 
 // UnaryWorkerClient 抽象非流式推理 RPC 客户端，便于单元测试注入可控桩与同步信号，
 // 生产环境由 internal/workerclient.Client 实现并复用单个 grpc.ClientConn。
@@ -327,10 +319,6 @@ func staticBearerAuthMiddleware(expectedKey string, logger *slog.Logger) gin.Han
 			return
 		}
 
-		c.Set(ctxKeyIdentity, ClientIdentity{
-			ID:       "static-default",
-			Priority: "normal",
-		})
 		c.Next()
 	}
 }
