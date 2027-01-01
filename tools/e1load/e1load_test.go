@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -271,6 +272,12 @@ func TestExecuteRunRefusesExistingOutputFilesBeforeSendingRequests(t *testing.T)
 	}
 }
 
+func isOutputConflict(err error) bool {
+	return err != nil &&
+		(errors.Is(err, os.ErrExist) ||
+			strings.HasPrefix(err.Error(), "refusing to overwrite existing "))
+}
+
 func TestReserveOutputFilesConcurrentOnlyOneReservationWins(t *testing.T) {
 	outDir := t.TempDir()
 	const workers = 8
@@ -293,7 +300,7 @@ func TestReserveOutputFilesConcurrentOnlyOneReservationWins(t *testing.T) {
 	for i := 0; i < workers; i++ {
 		result := <-results
 		if result.err != nil {
-			if !strings.Contains(result.err.Error(), "refusing to overwrite") && !strings.Contains(result.err.Error(), "exclusively") {
+			if !isOutputConflict(result.err) {
 				t.Fatalf("unexpected reservation error: %v", result.err)
 			}
 			failures++
@@ -383,7 +390,7 @@ func TestExecuteRunConcurrentSameOutDirDoesNotMixOutputs(t *testing.T) {
 		switch {
 		case err == nil:
 			success++
-		case strings.Contains(err.Error(), "refusing to overwrite"):
+		case isOutputConflict(err):
 			refused++
 		default:
 			t.Fatalf("unexpected concurrent executeRun error: %v", err)
