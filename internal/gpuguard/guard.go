@@ -110,28 +110,18 @@ func WithClock(now func() time.Time) GuardOption {
 	}
 }
 
-// WithStaleThreshold 覆盖样本过期阈值（默认 5s，仅接收正时长）。
-func WithStaleThreshold(d time.Duration) GuardOption {
-	return func(g *Guard) {
-		if d > 0 {
-			g.staleThreshold = d
-		}
-	}
-}
-
 // Guard 使用互斥锁维护已启用 GPU 显存保护的内存状态机。
 //
 // 迟滞与过期正交设计：
 //   - paused 单独记录“显存高水位暂停记忆”（>=90% 置 true，<=85% 置 false，中间区间保持不变）；
 //   - 首次有效样本若直接落在 (85%, 90%) 区间，因尚未触发过 >=90% 高水位，paused 保持初始 false（StateOK）；
-//   - STALE 仅在读取 Snapshot 时按 now.Sub(lastSampledAt) > staleThreshold 动态判定，绝不覆盖 paused。
+//   - STALE 仅在读取 Snapshot 时按 now.Sub(lastSampledAt) > DefaultStaleThreshold 动态判定，绝不覆盖 paused。
 //     因此当出现 91%（PAUSED）-> 超过 5 秒（STALE）-> 新样本 88% 时，过期解除后仍保持 PAUSED，
 //     直到显存真正回落至 <=85% 才恢复接流，防止短暂采样中断绕过迟滞保护。
 //   - 采样失败或非法样本绝不刷新 lastSampledAt，也不改写 paused。
 type Guard struct {
-	mu             sync.Mutex
-	now            func() time.Time
-	staleThreshold time.Duration
+	mu   sync.Mutex
+	now  func() time.Time
 
 	hasSample     bool
 	lastUsed      uint64
@@ -144,8 +134,7 @@ type Guard struct {
 // 初始尚未取得首个有效样本，Snapshot() 返回 StateStale 拒绝新请求，直到首个有效样本到达。
 func NewGuard(opts ...GuardOption) *Guard {
 	g := &Guard{
-		now:            time.Now,
-		staleThreshold: DefaultStaleThreshold,
+		now: time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -206,7 +195,7 @@ func (g *Guard) Snapshot() Snapshot {
 		snap.SampledAt = g.lastSampledAt.UTC()
 	}
 
-	if !g.hasSample || now.Sub(g.lastSampledAt) > g.staleThreshold {
+	if !g.hasSample || now.Sub(g.lastSampledAt) > DefaultStaleThreshold {
 		snap.State = StateStale
 		return snap
 	}
