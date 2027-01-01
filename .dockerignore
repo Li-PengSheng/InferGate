@@ -1,13 +1,22 @@
-.git
-.gitignore
-bin/
-study-export/
-InferGate-Spring.zip
-InferGate-Spring/
-docs/
-tests/
-*.env
-*.key
-*.pem
-*.md
-Makefile
+# 默认排除全部上下文，仅显式放行 Dockerfile 实际 COPY 的构建输入。
+*
+!go.mod
+!go.sum
+!api/
+!gen/
+!cmd/
+!internal/
+
+# 放行目录内仍不得进入构建上下文的敏感文件与本地构建产物。
+**/.env
+**/.env.*
+**/kubeconfig
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.test
+**/*.prof
+**/coverage.out
+**/coverage.html
+**/bin/
