@@ -194,6 +194,220 @@ func TestSummariesOriginAndCompletionWindows(t *testing.T) {
 	}
 }
 
+func TestExecuteRunRefusesExistingOutputFilesBeforeSendingRequests(t *testing.T) {
+	for _, existingName := range []string{"requests.jsonl", "unsent.jsonl", "samples.jsonl", "summary.json"} {
+		t.Run(existingName, func(t *testing.T) {
+			var requestHits atomic.Int32
+			requestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestHits.Add(1)
+				http.Error(w, "must not be called", http.StatusInternalServerError)
+			}))
+			defer requestSrv.Close()
+			metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/gateway-metrics":
+					_, _ = io.WriteString(w, "inflight{pool=\"mock-chat\"} 0\nqueue_depth{pool=\"mock-chat\"} 0\nqueue_wait_seconds_count{outcome=\"dispatched\",pool=\"mock-chat\"} 0\nrequests_total{operation=\"unary\",pool=\"mock-chat\",status_class=\"2xx\"} 0\n")
+				case "/worker-metrics":
+					_, _ = io.WriteString(w, "worker_active_requests 0\nmock_worker_active_requests 0\n")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer metricsSrv.Close()
+
+			outDir := t.TempDir()
+			sentinel := "existing-" + existingName + "-content\n"
+			if err := os.WriteFile(filepath.Join(outDir, existingName), []byte(sentinel), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			const unrelated = "unrelated-file-content\n"
+			if err := os.WriteFile(filepath.Join(outDir, "keep.txt"), []byte(unrelated), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg := runConfig{
+				GatewayURL: requestSrv.URL, GatewayMetricsURL: metricsSrv.URL + "/gateway-metrics", WorkerMetricsURL: metricsSrv.URL + "/worker-metrics",
+				APIKey: "test-key", Model: "mock-chat", PromptBytes: 32, MaxTokens: 8, MaxInflight: 1,
+				RequestTimeout: time.Second, SampleInterval: 10 * time.Millisecond, LateTolerance: 100 * time.Millisecond,
+				DurationScale: 1, DrainTimeout: 100 * time.Millisecond, RecoveryWindow: 20 * time.Millisecond,
+				OutDir: outDir, Pool: "mock-chat",
+				Phases: []PhaseSpec{{Name: "warmup", RPS: 100, Duration: 10 * time.Millisecond}},
+			}
+			err := executeRun(cfg, io.Discard)
+			if err == nil {
+				t.Fatalf("executeRun() succeeded with pre-existing %s", existingName)
+			}
+			if !strings.Contains(err.Error(), existingName) {
+				t.Fatalf("executeRun() error = %v, want mention of %s", err, existingName)
+			}
+			if got := requestHits.Load(); got != 0 {
+				t.Fatalf("sent %d inference requests despite existing %s", got, existingName)
+			}
+			gotExisting, readErr := os.ReadFile(filepath.Join(outDir, existingName))
+			if readErr != nil {
+				t.Fatalf("read existing file: %v", readErr)
+			}
+			if string(gotExisting) != sentinel {
+				t.Fatalf("existing %s was modified: %q", existingName, gotExisting)
+			}
+			gotUnrelated, readErr := os.ReadFile(filepath.Join(outDir, "keep.txt"))
+			if readErr != nil {
+				t.Fatalf("read unrelated file: %v", readErr)
+			}
+			if string(gotUnrelated) != unrelated {
+				t.Fatalf("unrelated file was modified: %q", gotUnrelated)
+			}
+			entries, readErr := os.ReadDir(outDir)
+			if readErr != nil {
+				t.Fatalf("read output dir: %v", readErr)
+			}
+			if len(entries) != 2 {
+				names := make([]string, 0, len(entries))
+				for _, entry := range entries {
+					names = append(names, entry.Name())
+				}
+				t.Fatalf("outdir entries = %v, want only %s and keep.txt", names, existingName)
+			}
+		})
+	}
+}
+
+func TestReserveOutputFilesConcurrentOnlyOneReservationWins(t *testing.T) {
+	outDir := t.TempDir()
+	const workers = 8
+	start := make(chan struct{})
+	type reserveResult struct {
+		reservation *outputReservation
+		err         error
+	}
+	results := make(chan reserveResult, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			reservation, err := reserveOutputFiles(outDir, e1LoadOutputFiles[:])
+			results <- reserveResult{reservation: reservation, err: err}
+		}()
+	}
+	close(start)
+	var winner *outputReservation
+	failures := 0
+	for i := 0; i < workers; i++ {
+		result := <-results
+		if result.err != nil {
+			if !strings.Contains(result.err.Error(), "refusing to overwrite") && !strings.Contains(result.err.Error(), "exclusively") {
+				t.Fatalf("unexpected reservation error: %v", result.err)
+			}
+			failures++
+			continue
+		}
+		if winner != nil {
+			t.Fatal("more than one concurrent reservation succeeded")
+		}
+		winner = result.reservation
+	}
+	if winner == nil || failures != workers-1 {
+		t.Fatalf("winners/failures = %v/%d, want one winner and %d failures", winner != nil, failures, workers-1)
+	}
+	if err := winner.close(); err != nil {
+		t.Fatalf("close winning reservation: %v", err)
+	}
+	for _, name := range e1LoadOutputFiles {
+		info, err := os.Stat(filepath.Join(outDir, name))
+		if err != nil {
+			t.Fatalf("stat reserved %s: %v", name, err)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("reserved %s size = %d, want 0", name, info.Size())
+		}
+	}
+}
+
+func TestReserveOutputFilesCleansOwnPartialFilesOnFailure(t *testing.T) {
+	outDir := t.TempDir()
+	const keep = "keep-content\n"
+	if err := os.WriteFile(filepath.Join(outDir, "keep.txt"), []byte(keep), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if reservation, err := reserveOutputFiles(outDir, []string{"first.out", "first.out"}); err == nil {
+		_ = reservation.close()
+		t.Fatal("reserveOutputFiles() succeeded with duplicate name")
+	}
+	if _, err := os.Lstat(filepath.Join(outDir, "first.out")); !os.IsNotExist(err) {
+		t.Fatalf("partially created first.out was not cleaned up: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "keep.txt"))
+	if err != nil || string(got) != keep {
+		t.Fatalf("unrelated file = %q, err=%v; want %q", got, err, keep)
+	}
+}
+
+func TestExecuteRunConcurrentSameOutDirDoesNotMixOutputs(t *testing.T) {
+	var requestHits atomic.Int32
+	requestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","model":"mock-chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer requestSrv.Close()
+	metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gateway-metrics":
+			_, _ = io.WriteString(w, "inflight{pool=\"mock-chat\"} 0\nqueue_depth{pool=\"mock-chat\"} 0\nqueue_wait_seconds_count{outcome=\"dispatched\",pool=\"mock-chat\"} 0\nrequests_total{operation=\"unary\",pool=\"mock-chat\",status_class=\"2xx\"} 0\n")
+		case "/worker-metrics":
+			_, _ = io.WriteString(w, "worker_active_requests 0\nmock_worker_active_requests 0\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer metricsSrv.Close()
+	outDir := t.TempDir()
+	cfg := runConfig{
+		GatewayURL: requestSrv.URL, GatewayMetricsURL: metricsSrv.URL + "/gateway-metrics", WorkerMetricsURL: metricsSrv.URL + "/worker-metrics",
+		APIKey: "test-key", Model: "mock-chat", PromptBytes: 32, MaxTokens: 8, MaxInflight: 1,
+		RequestTimeout: time.Second, SampleInterval: 10 * time.Millisecond, LateTolerance: 100 * time.Millisecond,
+		DurationScale: 1, DrainTimeout: 100 * time.Millisecond, RecoveryWindow: 20 * time.Millisecond,
+		OutDir: outDir, Pool: "mock-chat",
+		Phases: []PhaseSpec{{Name: "warmup", RPS: 100, Duration: 10 * time.Millisecond}},
+	}
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			errs <- executeRun(cfg, io.Discard)
+		}()
+	}
+	close(start)
+	var success, refused int
+	for i := 0; i < 2; i++ {
+		err := <-errs
+		switch {
+		case err == nil:
+			success++
+		case strings.Contains(err.Error(), "refusing to overwrite"):
+			refused++
+		default:
+			t.Fatalf("unexpected concurrent executeRun error: %v", err)
+		}
+	}
+	if success != 1 || refused != 1 {
+		t.Fatalf("success/refused = %d/%d, want 1/1", success, refused)
+	}
+	if got := requestHits.Load(); got != 1 {
+		t.Fatalf("inference requests = %d, want exactly 1 from the winning run", got)
+	}
+	summaryBytes, err := os.ReadFile(filepath.Join(outDir, "summary.json"))
+	if err != nil {
+		t.Fatalf("read summary: %v", err)
+	}
+	var summary runSummary
+	if err := json.Unmarshal(summaryBytes, &summary); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if summary.Overall.Planned != 1 || summary.Overall.Sent != 1 {
+		t.Fatalf("summary overall = %+v, want one planned/sent request", summary.Overall)
+	}
+}
+
 func TestExecuteRequestAndToolRunner(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
