@@ -22,7 +22,6 @@ type fakeRegistryClient struct {
 
 	mu         sync.Mutex
 	healthFn   func(context.Context) (healthpb.HealthCheckResponse_ServingStatus, error)
-	statusFn   func(context.Context) (*inferencev1.StatusResponse, error)
 	generateFn func(context.Context, *inferencev1.GenerateRequest) (*inferencev1.GenerateResponse, error)
 
 	closeOnce  sync.Once
@@ -45,12 +44,6 @@ func (c *fakeRegistryClient) CheckHealth(ctx context.Context) (healthpb.HealthCh
 }
 
 func (c *fakeRegistryClient) GetStatus(context.Context) (*inferencev1.StatusResponse, error) {
-	c.mu.Lock()
-	fn := c.statusFn
-	c.mu.Unlock()
-	if fn != nil {
-		return fn(context.Background())
-	}
 	return &inferencev1.StatusResponse{
 		WorkerId:              "worker:" + c.addr,
 		MaxConcurrency:        4,
@@ -99,12 +92,6 @@ func (c *fakeRegistryClient) setHealthServing(serving bool) {
 func (c *fakeRegistryClient) setHealthFn(fn func(context.Context) (healthpb.HealthCheckResponse_ServingStatus, error)) {
 	c.mu.Lock()
 	c.healthFn = fn
-	c.mu.Unlock()
-}
-
-func (c *fakeRegistryClient) setStatusFn(fn func(context.Context) (*inferencev1.StatusResponse, error)) {
-	c.mu.Lock()
-	c.statusFn = fn
 	c.mu.Unlock()
 }
 
