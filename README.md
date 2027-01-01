@@ -77,6 +77,16 @@ curl -sSN -X POST http://127.0.0.1:8080/v1/chat/completions \
 
 本地观测界面：Prometheus `http://127.0.0.1:9090`、Grafana `http://127.0.0.1:3000`（合成演示管理员 `admin` / `infergate-demo-admin`）、Jaeger `http://127.0.0.1:16686`。这些演示凭据不得复用于其他环境。
 
+在日常演示或截图前，可运行本地演示流量脚本（仅使用 Python 3 标准库，约 5 分钟，仅访问回环 Gateway）：
+
+```bash
+python3 tools/demo.py
+# 约 15 秒的快速功能验证
+python3 tools/demo.py --quick
+```
+
+运行后在 Grafana 查看时建议选择最近 5～15 分钟时间范围；当前 Mock 模式不提供真实 GPU 显存数据。
+
 ### 停止与清理
 
 ```bash
