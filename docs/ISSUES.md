@@ -18,6 +18,30 @@
 
 **回归与证据**　[readiness_test.go](../internal/gateway/readiness_test.go) 覆盖正常就绪、无可用 Worker 与池容量耗尽仍就绪、入口鉴权/限流隔离、不产生推理指标、关闭后保持 503、`/healthz` 保持 200 及关闭并发无竞态；[scheduler/readiness_test.go](../internal/scheduler/readiness_test.go) 验证 `Ready()` 随 `Close()` 不可逆变为 false。`mise exec -- go test -race -count=3 ./internal/gateway -run '^TestRouterReadyz'` 与 scheduler 定向竞态测试通过；[startup_test.go](../tests/integration/startup_test.go) 通过真实 Gateway 进程 TCP 验证 `/readyz` 已装配，并验证 Worker 退出后 Gateway 仍保持就绪。Gateway 停机时监听可能先关闭，不人为延长排空或保证外部观察到 503 窗口。Worker `/readyz` 行为保持原样。
 
+### R2-C3b-01 · P1 · Docker 构建上下文未排除本地秘密与本地构建产物
+
+**状态**　已通过隔离 `FROM scratch` 构建上下文检查与 `docker compose config --quiet` 验证并修复（`7dfb4bf`）。
+
+**触发与影响**　原 `.dockerignore` 只列出少量固定目录/扩展名，未同步 `.gitignore` 中的 `.env.*`、`/kubeconfig`、`*.p12`/`*.pfx`、根目录 `gateway`/`worker`、`*.test`/`*.prof`、覆盖率文件与原始实验数据等忽略规则。以 `context: .` 执行 `docker compose up --build` 时会把这些本地文件送入 Docker daemon/BuildKit 上下文；虽然当前 `Dockerfile` 只显式 `COPY` 源码目录，不会直接复制到最终镜像，但存在秘密泄露面与上下文膨胀风险。
+
+**修复与回归**　`7dfb4bf` 将 `.dockerignore` 改为默认排除全部内容、仅放行 `go.mod`、`go.sum`、`api/`、`gen/`、`cmd/`、`internal/` 的构建输入白名单，并在允许目录内继续排除 `.env*`、`kubeconfig`、证书/密钥容器、测试/性能分析产物、覆盖率文件和 `bin/`；不修改用户 `.gitignore`、不改成 `COPY .`、不使用全局 `*.json/*.yaml/*.csv/*.md` 忽略规则。使用仅含合成哨兵文件的隔离 `git archive HEAD` 上下文执行 `FROM scratch` 的 `COPY . /out` 验证：102 个必要构建文件进入上下文，根目录 `gateway`/`worker`、`.git`、`.env*`、kubeconfig、证书/密钥、`bin/`、`study-export/`、个人压缩包、原始实验数据和各类测试产物均未进入；`docker compose config --quiet` 通过。该检查验证构建上下文，不替代基础镜像拉取后的完整镜像构建。
+
+### R2-C3b-02 · P1 · E1 实验输出可能覆盖既有原始数据与分析结果
+
+**状态**　已实际复现并修复（`2ec80cb`）；`mise exec -- go test ./tools/e1load` 与定向 `-race -count=3` 通过。
+
+**触发与影响**　`tools/e1load` 原先通过 `os.Create`/`os.WriteFile` 写 `requests.jsonl`、`unsent.jsonl`、`samples.jsonl`、`summary.json` 与离线分析 `analysis.json`。重复使用同一 `-out-dir` 会截断已有原始实验数据或分析结果；并发运行同一目录还可能互相覆盖/混合出不完整结果。旧测试复现时，已有文件被覆盖且 `executeRun` 在目标已存在时仍发出实际推理请求。
+
+**修复与回归**　`2ec80cb` 在发出正式负载前一次性检查并认领全部四个负载输出目标：先 `Lstat` 全部目标以便在发现如仅 `summary.json` 冲突时提前拒绝且不创建其它文件，再以 `O_CREATE|O_EXCL` 创建并持有句柄，失败时只关闭/删除本次自己的部分创建；离线分析在写入前检查并以 `O_EXCL` 创建 `analysis.json`。已有文件与无关文件绝不截断或删除；写入/关闭错误返回非零且不会打印成功路径；未增加 `--force`，未改实验统计或文件名。回归见 [e1load_test.go](../tools/e1load/e1load_test.go)（已有各输出文件拒绝且不发请求、无关文件保持、空目录正常输出、并发仅一个运行成功、部分创建清理）与 [analyze_test.go](../tools/e1load/analyze_test.go)（已有 `analysis.json` 拒绝、空目录正常写入）。
+
+### R2-C3b-03 · P1 · Kind 集群查询失败被误判为集群不存在并继续创建/清理
+
+**状态**　已通过隔离模拟 CLI 复现并修复（`9c96850`）；`mise exec -- go test ./deploy/kind -count=1` 与逐文件 `bash -n` 通过。
+
+**触发与影响**　原 `deploy/kind/up.sh` 与 `down.sh` 使用 `kind get clusters 2>/dev/null | grep -Fxq "${KIND_CLUSTER_NAME}"`：`kind get clusters` 自身失败（输出为空且管道退出码由 `grep` 决定）被当成“查询成功但目标集群不存在”。`up.sh` 因此可能继续构建镜像并尝试创建集群；`down.sh` 可能继续删除专用 kubeconfig 与本地项目镜像。另 `down.sh` 未先检查 `kubectl` 存在性，命令缺失会被误报为“context not found”。
+
+**修复与回归**　`9c96850` 改为显式取得 `clusters="$(kind get clusters)"` 并检查命令退出状态；失败时输出准确诊断、非零退出，且在 `up.sh`/`down.sh` 中均不执行构建、创建、删除集群、删除 kubeconfig 或删除镜像。`down.sh` 仅在目标集群存在分支使用 `kubectl`，调用前检查命令存在性；保留专用 kubeconfig/context 校验、命名空间归属保护与既有清理范围；`monitoring-up.sh` 的 HPA 提示同步改为普通部署/F2/F3 中性说明。回归见 [deploy/kind/scripts_test.go](../deploy/kind/scripts_test.go)：使用独立临时 `HOME`、`PATH` 与模拟 `kind`/`kubectl`/`docker` 覆盖查询失败、成功但为空/仅其它集群、项目集群已存在、缺少专用 kubeconfig、context 不匹配、缺少 `kubectl` 以及仅清理项目资源，不连接真实集群或镜像。
+
 ## R1 · 工程正确性收尾
 
 ### R1-01 · P1 · OTel SampleRatio 接受 NaN 违反 [0,1] 配置契约
