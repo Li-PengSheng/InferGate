@@ -72,13 +72,19 @@ func healthyStatus(workerID string, now time.Time) *inferencev1.StatusResponse {
 }
 
 func TestClientSingleConnReusedAcrossRPCAndHealth(t *testing.T) {
-	// D2-T03：验证单个 workerclient.Client 对 Generate / GenerateStream / CheckHealth / GetStatus 复用同一 ClientConn 且 Close 幂等。
+	// D2-T03：验证 New 使用指定目标地址初始化共享 conn/rpc/health 字段且 Close 幂等；
+	// 实际 Generate / GenerateStream 共享 ClientConn 的复用证据由 client_test.go 的
+	// TestClientReusesSingleConnWithoutPerRequestProbing 与
+	// TestClientGenerateStreamReusesSingleConnWithUnary 覆盖。
 	c, err := New("127.0.0.1:50051")
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	if c.Target() != "127.0.0.1:50051" || c.conn == nil || c.rpc == nil || c.health == nil {
+	if c.conn == nil || c.rpc == nil || c.health == nil {
 		t.Fatalf("client not properly initialized with shared conn/rpc/health: %+v", c)
+	}
+	if got := c.conn.Target(); got != "127.0.0.1:50051" {
+		t.Fatalf("ClientConn.Target() = %q, want %q", got, "127.0.0.1:50051")
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("first Close() error = %v", err)
