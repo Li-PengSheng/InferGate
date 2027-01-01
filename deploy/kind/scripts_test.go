@@ -80,6 +80,10 @@ case "${1:-}" in
     fi
     ;;
 esac
+if [[ "${1:-}" == "delete" && "${FAKE_KIND_DELETE_FAIL:-0}" == "1" ]]; then
+  printf 'synthetic kind delete failure\n' >&2
+  exit 1
+fi
 exit 0
 `, env.bashPath))
 	env.writeExecutable("kubectl", fmt.Sprintf(`#!%s
@@ -374,23 +378,65 @@ func TestDownCleansOnlyProjectResources(t *testing.T) {
 		}
 	})
 
-	t.Run("only other cluster present", func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		clusters string
+	}{
+		{name: "empty cluster list", clusters: ""},
+		{name: "only other cluster present", clusters: "other-cluster\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newFakeKindEnv(t)
+			env.setClusters(tc.clusters)
+			const kubeconfig = "dedicated-kubeconfig-sentinel\n"
+			env.writeKubeconfig(kubeconfig)
+			env.dockerInspect = "0"
+			output, code := env.run("down.sh")
+			if code != 0 {
+				t.Fatalf("down.sh exit code = %d; output:\n%s", code, output)
+			}
+			if !strings.Contains(output, "kind cluster infergate-f1 not found; nothing to delete") {
+				t.Fatalf("down.sh unexpected output:\n%s", output)
+			}
+			log := env.commandLog()
+			for _, forbidden := range []string{"kind delete", "kubectl ", "docker image rm"} {
+				if strings.Contains(log, forbidden) {
+					t.Fatalf("down.sh ran %q when target cluster did not exist; log:\n%s", forbidden, log)
+				}
+			}
+			got, err := os.ReadFile(env.kubeconfigPath())
+			if err != nil {
+				t.Fatalf("down.sh removed dedicated kubeconfig when target cluster did not exist: %v", err)
+			}
+			if string(got) != kubeconfig {
+				t.Fatalf("dedicated kubeconfig modified: %q", got)
+			}
+		})
+	}
+
+	t.Run("kind delete failure preserves local resources", func(t *testing.T) {
 		env := newFakeKindEnv(t)
-		env.setClusters("other-cluster\n")
-		env.writeKubeconfig("dedicated-kubeconfig-sentinel\n")
-		env.dockerInspect = "1"
-		output, code := env.run("down.sh")
-		if code != 0 {
-			t.Fatalf("down.sh exit code = %d; output:\n%s", code, output)
-		}
-		if !strings.Contains(output, "kind cluster infergate-f1 not found; nothing to delete") {
-			t.Fatalf("down.sh unexpected output:\n%s", output)
+		env.setClusters("infergate-f1\n")
+		const kubeconfig = "dedicated-kubeconfig-sentinel\n"
+		env.writeKubeconfig(kubeconfig)
+		env.dockerInspect = "0"
+		output, code := env.run("down.sh", "FAKE_KIND_DELETE_FAIL=1")
+		if code == 0 {
+			t.Fatalf("down.sh exit code = 0 when kind delete failed; output:\n%s", output)
 		}
 		log := env.commandLog()
-		for _, forbidden := range []string{"kind delete", "kubectl ", "docker image rm"} {
-			if strings.Contains(log, forbidden) {
-				t.Fatalf("down.sh ran %q when only non-project cluster existed; log:\n%s", forbidden, log)
-			}
+		if !strings.Contains(log, "kind delete cluster --name infergate-f1") {
+			t.Fatalf("down.sh did not attempt project cluster deletion; log:\n%s", log)
+		}
+		if strings.Contains(log, "docker image rm") {
+			t.Fatalf("down.sh removed image after kind delete failure; log:\n%s", log)
+		}
+		got, err := os.ReadFile(env.kubeconfigPath())
+		if err != nil {
+			t.Fatalf("down.sh removed kubeconfig after kind delete failure: %v", err)
+		}
+		if string(got) != kubeconfig {
+			t.Fatalf("dedicated kubeconfig modified: %q", got)
 		}
 	})
 }

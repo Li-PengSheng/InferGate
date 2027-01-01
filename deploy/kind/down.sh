@@ -34,6 +34,7 @@ if grep -Fxq "${KIND_CLUSTER_NAME}" <<<"${clusters}"; then
   kind delete cluster --name "${KIND_CLUSTER_NAME}"
 else
   echo "kind cluster ${KIND_CLUSTER_NAME} not found; nothing to delete"
+  exit 0
 fi
 
 if [[ "${KIND_KUBECONFIG}" == "${HOME}/.kube/infergate-f1.kubeconfig" && -f "${KIND_KUBECONFIG}" ]]; then

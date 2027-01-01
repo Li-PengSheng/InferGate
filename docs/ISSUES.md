@@ -36,11 +36,13 @@
 
 ### R2-C3b-03 · P1 · Kind 集群查询失败被误判为集群不存在并继续创建/清理
 
-**状态**　已通过隔离模拟 CLI 复现并修复（`9c96850`）；`mise exec -- go test ./deploy/kind -count=1` 与逐文件 `bash -n` 通过。
+**状态**　已通过隔离模拟 CLI 复现并修复（`9c96850`）；GPT 复审发现目标集群不存在时仍可能继续清理本地资源的边界，已完成最小修复并补充回归；`mise exec -- go test ./deploy/kind -count=1` 与逐文件 `bash -n` 通过。
 
 **触发与影响**　原 `deploy/kind/up.sh` 与 `down.sh` 使用 `kind get clusters 2>/dev/null | grep -Fxq "${KIND_CLUSTER_NAME}"`：`kind get clusters` 自身失败（输出为空且管道退出码由 `grep` 决定）被当成“查询成功但目标集群不存在”。`up.sh` 因此可能继续构建镜像并尝试创建集群；`down.sh` 可能继续删除专用 kubeconfig 与本地项目镜像。另 `down.sh` 未先检查 `kubectl` 存在性，命令缺失会被误报为“context not found”。
 
 **修复与回归**　`9c96850` 改为显式取得 `clusters="$(kind get clusters)"` 并检查命令退出状态；失败时输出准确诊断、非零退出，且在 `up.sh`/`down.sh` 中均不执行构建、创建、删除集群、删除 kubeconfig 或删除镜像。`down.sh` 仅在目标集群存在分支使用 `kubectl`，调用前检查命令存在性；保留专用 kubeconfig/context 校验、命名空间归属保护与既有清理范围；`monitoring-up.sh` 的 HPA 提示同步改为普通部署/F2/F3 中性说明。回归见 [deploy/kind/scripts_test.go](../deploy/kind/scripts_test.go)：使用独立临时 `HOME`、`PATH` 与模拟 `kind`/`kubectl`/`docker` 覆盖查询失败、成功但为空/仅其它集群、项目集群已存在、缺少专用 kubeconfig、context 不匹配、缺少 `kubectl` 以及仅清理项目资源，不连接真实集群或镜像。
+
+**复审补充（目标集群不存在边界）**　`kind get clusters` 成功但结果为空或仅有其它非项目集群时，原 `down.sh` 虽然输出 `nothing to delete`，仍继续执行专用 kubeconfig 与本地项目镜像删除逻辑。修复在不存在分支输出提示后立即 `exit 0`：脚本幂等成功退出，不调用 `kind delete`、`kubectl` 或 `docker image rm`，已有专用 kubeconfig 与本地同名镜像保持不变；`kind delete cluster` 失败时仍由 `set -e` 提前退出，不继续删除 kubeconfig 或镜像。`TestDownCleansOnlyProjectResources` 补充空集群列表、仅其它集群（均设置 `dockerInspect="0"` 与 kubeconfig 哨兵）及 `kind delete` 失败保留行为的断言。
 
 ## R1 · 工程正确性收尾
 
