@@ -121,7 +121,7 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 		l, e := sched.Submit(context.Background(), "local-chat", base.Add(15*time.Second))
 		w1Ch <- acquireResult{lease: l, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 
 	// 恢复 worker-b -> 立即唤醒 waiter1 并分配给 worker-b。
 	sched.UpdateInstanceHealth("worker-b", InstanceHealthUpdate{Available: true})
@@ -141,7 +141,7 @@ func TestSchedulerD2AvailabilityTransitionsWakeAndDrainQueue(t *testing.T) {
 		l, e := sched.Submit(context.Background(), "local-chat", base.Add(15*time.Second))
 		w2Ch <- acquireResult{lease: l, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 
 	// 两个节点先后标记不可用（全部不可用）-> waiter2 必须立即结束并返回 ErrNoAvailableBackend，不干等 10s queue_timeout。
 	sched.UpdateInstanceHealth("worker-a", InstanceHealthUpdate{Available: false, Reason: UnavailableReasonGPUStale})
@@ -229,20 +229,6 @@ func TestSchedulerD2LocalReservedOnlyNotBlockedByStaleRemoteSnapshot(t *testing.
 		t.Fatalf("next lease instance = %q, want worker-a", next.InstanceID())
 	}
 	next.Release()
-}
-
-func waitUntilPoolQueued(t *testing.T, sched *Scheduler, poolName string, want int) {
-	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		snap, ok := sched.PoolSnapshot(poolName)
-		if ok && snap.Queued == want {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	snap, _ := sched.PoolSnapshot(poolName)
-	t.Fatalf("pool %q queued=%d, want %d", poolName, snap.Queued, want)
 }
 
 func TestSchedulerP1_01RejectsOutOfOrderStaleHealthVersion(t *testing.T) {
@@ -418,7 +404,7 @@ func TestSchedulerP1_02SnapshotExpiryBlocksDirectAndQueuedDispatch(t *testing.T)
 		l, e := realSched.Submit(context.Background(), "local-chat", time.Now().Add(15*time.Second))
 		queuedCh <- acquireResult{lease: l, err: e}
 	}()
-	waitUntilPoolQueued(t, realSched, "local-chat", 1)
+	waitPoolQueued(t, realSched, "local-chat", 1, time.Second)
 
 	select {
 	case res := <-queuedCh:
@@ -562,7 +548,7 @@ func TestSchedulerSubmitWithStatsDirectVsQueuedOutcomes(t *testing.T) {
 		l, st, e := sched.SubmitWithStats(context.Background(), "local-chat", getNow().Add(5*time.Second))
 		wCh <- resWithStats{lease: l, stats: st, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 
 	advance(120 * time.Millisecond)
 	l1.Release()
@@ -587,7 +573,7 @@ func TestSchedulerSubmitWithStatsDirectVsQueuedOutcomes(t *testing.T) {
 		l, st, e := sched.SubmitWithStats(cancelCtx, "local-chat", getNow().Add(5*time.Second))
 		cCh <- resWithStats{lease: l, stats: st, err: e}
 	}()
-	waitUntilPoolQueued(t, sched, "local-chat", 1)
+	waitPoolQueued(t, sched, "local-chat", 1, time.Second)
 	advance(80 * time.Millisecond)
 	cancel()
 
