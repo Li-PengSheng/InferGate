@@ -12,9 +12,17 @@ if ! command -v kind >/dev/null 2>&1; then
 fi
 
 export KUBECONFIG="${KIND_KUBECONFIG}"
-if kind get clusters 2>/dev/null | grep -Fxq "${KIND_CLUSTER_NAME}"; then
+if ! clusters="$(kind get clusters)"; then
+  echo "failed to query kind clusters; refusing to delete cluster, kubeconfig, or image" >&2
+  exit 1
+fi
+if grep -Fxq "${KIND_CLUSTER_NAME}" <<<"${clusters}"; then
   # 只删除由 up.sh 创建的集群：必须存在专用 kubeconfig，且其中包含本项目 context。
   # 若用户已有同名集群但没有这两个标记，拒绝删除，避免误删用户集群。
+  if ! command -v kubectl >/dev/null 2>&1; then
+    echo "missing required command: kubectl" >&2
+    exit 1
+  fi
   if [[ ! -f "${KIND_KUBECONFIG}" ]]; then
     echo "dedicated kubeconfig ${KIND_KUBECONFIG} not found; refusing to delete cluster ${KIND_CLUSTER_NAME}" >&2
     exit 1
