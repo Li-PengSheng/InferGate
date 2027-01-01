@@ -190,31 +190,37 @@ def main(argv=None) -> int:
         f"约 {total_seconds:.0f}s，Ctrl+C 停止）",
         flush=True,
     )
-    overall = new_stats()
     lock = threading.Lock()
     sem = threading.BoundedSemaphore(MAX_INFLIGHT)
     executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="infergate-demo")
     seq = 0
     interrupted = False
-    current_stats = None
+    partial_phase = False
+    phase_stats = []
     try:
         for name, duration, rps in phases:
-            current_stats = new_stats()
-            stats, seq = run_phase(executor, sem, lock, duration, rps, seq, current_stats)
-            for key, value in stats.items():
-                overall[key] += value
+            stats = new_stats()
+            phase_stats.append(stats)
+            partial_phase = True
+            stats, seq = run_phase(executor, sem, lock, duration, rps, seq, stats)
+            partial_phase = False
             report_phase(name, duration, rps, stats)
-            current_stats = None
     except KeyboardInterrupt:
         interrupted = True
         print("\n收到 Ctrl+C：停止新请求并等待在途请求结束...", flush=True)
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
-    if current_stats is not None:
-        for key, value in current_stats.items():
+    overall = new_stats()
+    for stats in phase_stats:
+        for key, value in stats.items():
             overall[key] += value
     if interrupted:
-        print("已停止（以下为已完成阶段的统计）：")
+        if not phase_stats:
+            print("已停止（尚未执行任何流量阶段）：")
+        elif partial_phase:
+            print("已停止（以下包含已完成阶段及中断阶段已实际发送的统计）：")
+        else:
+            print("已停止（以下包含已完成阶段的统计）：")
     print(
         f"[总计] 已发送={overall['sent']} 200={overall['200']} 429={overall['429']} "
         f"503={overall['503']} 504={overall['504']} 其他={overall['other']} "
