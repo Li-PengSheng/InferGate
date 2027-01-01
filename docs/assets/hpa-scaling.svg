@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 451" width="1040" height="451" role="img">
+<title>HPA 扩容与稳态吞吐</title>
+<desc>14 RPS 持续 240 s   ·   HPA 目标副本数按扩缩容事件绘制，时间从开始发压算起</desc>
+<g font-family="Arial, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<rect x="0" y="0" width="1040" height="451" rx="14" fill="#f7fafc"/>
+<rect x="32" y="27" width="6" height="54" rx="4" fill="#117867"/>
+<text x="54" y="49" font-size="26" fill="#152e42" font-weight="700" text-anchor="start">HPA 扩容与稳态吞吐</text>
+<text x="54" y="80" font-size="17" fill="#486075" font-weight="500" text-anchor="start">14 RPS 持续 240 s   ·   HPA 目标副本数按扩缩容事件绘制，时间从开始发压算起</text>
+<text x="1008" y="49" font-size="18" fill="#117867" font-weight="700" text-anchor="end">F3   /   KIND + MOCK</text>
+<path d="M32 100 L1008 100" fill="none" stroke="#dee6ed" stroke-width="1" />
+<path d="M100 236 L990 236" fill="none" stroke="#dee6ed" stroke-width="1" />
+<text x="70" y="242" font-size="18" fill="#152e42" font-weight="500" text-anchor="start">1</text>
+<path d="M100 201 L990 201" fill="none" stroke="#dee6ed" stroke-width="1" />
+<text x="70" y="207" font-size="18" fill="#152e42" font-weight="500" text-anchor="start">2</text>
+<path d="M100 166 L990 166" fill="none" stroke="#dee6ed" stroke-width="1" />
+<text x="70" y="172" font-size="18" fill="#152e42" font-weight="500" text-anchor="start">3</text>
+<path d="M100 131 L990 131" fill="none" stroke="#dee6ed" stroke-width="1" />
+<text x="70" y="137" font-size="18" fill="#152e42" font-weight="500" text-anchor="start">4</text>
+<path d="M100 236 L119.663 236" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M119.663 236 L119.663 201" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M119.663 201 L156.563 201" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M156.563 201 L156.563 166" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M156.563 166 L193.463 166" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M193.463 166 L193.463 131" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M193.463 131 L968.363 131" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M968.363 131 L968.363 236" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M968.363 236 L990.52 236" fill="none" stroke="#117867" stroke-width="4" />
+<path d="M100 110 L100 250" fill="none" stroke="#486075" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="100" y="274" font-size="16" fill="#486075" font-weight="500" text-anchor="middle">0 s</text>
+<path d="M232.242 110 L232.242 250" fill="none" stroke="#3562a7" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="232.242" y="274" font-size="16" fill="#3562a7" font-weight="500" text-anchor="middle">稳态起点 53.757 s</text>
+<path d="M690.4 110 L690.4 250" fill="none" stroke="#486075" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="690.4" y="274" font-size="16" fill="#486075" font-weight="500" text-anchor="middle">停压 240 s</text>
+<path d="M968.363 110 L968.363 250" fill="none" stroke="#117867" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="968.363" y="274" font-size="16" fill="#117867" font-weight="500" text-anchor="end">缩回 1 副本</text>
+<path d="M32 293 L1008 293" fill="none" stroke="#dee6ed" stroke-width="1" />
+<text x="32" y="324" font-size="18" fill="#486075" font-weight="500" text-anchor="start">稳态成功吞吐（按完成时间）</text>
+<text x="32" y="364" font-size="18" fill="#152e42" font-weight="500" text-anchor="start">固定 1 副本</text>
+<rect x="190" y="344" width="187.765" height="28" rx="4" fill="#3562a7"/>
+<text x="388.765" y="365" font-size="18" fill="#3562a7" font-weight="700" text-anchor="start">3.995 req/s</text>
+<text x="32" y="407" font-size="18" fill="#152e42" font-weight="500" text-anchor="start">HPA</text>
+<rect x="190" y="387" width="658.423" height="28" rx="4" fill="#117867"/>
+<text x="859.423" y="408" font-size="18" fill="#117867" font-weight="700" text-anchor="start">14.009 req/s</text>
+</g>
+</svg>

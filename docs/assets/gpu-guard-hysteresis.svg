@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 416" width="1040" height="416" role="img">
+<title>显存回落到 88.09% 时，Worker 仍暂停接流</title>
+<desc>NVML 显存占比   ·   四次状态快照，按实验顺序排列   ·   PyTorch 外部占位</desc>
+<g font-family="Arial, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<rect x="0" y="0" width="1040" height="416" rx="14" fill="#f7fafc"/>
+<rect x="32" y="27" width="6" height="54" rx="4" fill="#117867"/>
+<text x="54" y="49" font-size="26" fill="#152e42" font-weight="700" text-anchor="start">显存回落到 88.09% 时，Worker 仍暂停接流</text>
+<text x="54" y="80" font-size="17" fill="#486075" font-weight="500" text-anchor="start">NVML 显存占比   ·   四次状态快照，按实验顺序排列   ·   PyTorch 外部占位</text>
+<text x="1008" y="49" font-size="18" fill="#117867" font-weight="700" text-anchor="end">D1   /   TESLA T4</text>
+<path d="M32 100 L1008 100" fill="none" stroke="#dee6ed" stroke-width="1" />
+<rect x="166" y="188" width="842" height="8" rx="4" fill="#fbeadb"/>
+<text x="32" y="187" font-size="18" fill="#b44924" font-weight="700" text-anchor="start">暂停 ≥ 90%</text>
+<path d="M166 188 L1008 188" fill="none" stroke="#b44924" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="32" y="214" font-size="18" fill="#117867" font-weight="700" text-anchor="start">恢复 ≤ 85%</text>
+<path d="M166 196 L1008 196" fill="none" stroke="#117867" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="234" y="145" font-size="26" fill="#117867" font-weight="700" text-anchor="middle">10.95%</text>
+<rect x="190" y="314.48" width="88" height="17.52" rx="4" fill="#117867"/>
+<text x="234" y="362" font-size="18" fill="#486075" font-weight="500" text-anchor="middle">初始</text>
+<text x="234" y="392" font-size="18" fill="#117867" font-weight="700" text-anchor="middle">OK · 200</text>
+<text x="458" y="145" font-size="26" fill="#b44924" font-weight="700" text-anchor="middle">91.60%</text>
+<rect x="414" y="185.44" width="88" height="146.56" rx="4" fill="#b44924"/>
+<text x="458" y="362" font-size="18" fill="#486075" font-weight="500" text-anchor="middle">高水位</text>
+<text x="458" y="392" font-size="18" fill="#b44924" font-weight="700" text-anchor="middle">PAUSED · 503</text>
+<text x="682" y="145" font-size="26" fill="#b44924" font-weight="700" text-anchor="middle">88.09%</text>
+<rect x="638" y="191.056" width="88" height="140.944" rx="4" fill="#b44924"/>
+<text x="682" y="362" font-size="18" fill="#486075" font-weight="500" text-anchor="middle">迟滞区间</text>
+<text x="682" y="392" font-size="18" fill="#b44924" font-weight="700" text-anchor="middle">PAUSED · 503</text>
+<text x="906" y="145" font-size="26" fill="#117867" font-weight="700" text-anchor="middle">80.27%</text>
+<rect x="862" y="203.568" width="88" height="128.432" rx="4" fill="#117867"/>
+<text x="906" y="362" font-size="18" fill="#486075" font-weight="500" text-anchor="middle">恢复后</text>
+<text x="906" y="392" font-size="18" fill="#117867" font-weight="700" text-anchor="middle">OK · 200</text>
+</g>
+</svg>
