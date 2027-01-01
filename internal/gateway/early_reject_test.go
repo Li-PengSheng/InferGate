@@ -92,6 +92,27 @@ func (l *trackedListener) connAt(t *testing.T, idx int, timeout time.Duration) *
 	return nil
 }
 
+func serveTestGatewayHTTP(t *testing.T, ln net.Listener, router http.Handler) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- httpserver.Serve(ctx, ln, router, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-serveErrCh:
+			if err != nil {
+				t.Errorf("httpserver.Serve cleanup error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Errorf("httpserver.Serve did not exit during cleanup")
+		}
+	})
+}
+
 func startTrackedHTTPGateway(t *testing.T, maxHandlers int, timeout time.Duration, client UnaryWorkerClient) (string, *HandlerLimiter, *trackedListener) {
 	t.Helper()
 	limiter, err := NewHandlerLimiter(maxHandlers)
@@ -118,24 +139,7 @@ func startTrackedHTTPGateway(t *testing.T, maxHandlers int, timeout time.Duratio
 	}
 	ln := &trackedListener{Listener: rawLn}
 	addr := ln.Addr().String()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- httpserver.Serve(ctx, ln, router, slog.New(slog.NewTextHandler(io.Discard, nil)), 2*time.Second)
-	}()
-
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case err := <-serveErrCh:
-			if err != nil {
-				t.Errorf("httpserver.Serve cleanup error: %v", err)
-			}
-		case <-time.After(3 * time.Second):
-			t.Errorf("httpserver.Serve did not exit during cleanup")
-		}
-	})
+	serveTestGatewayHTTP(t, ln, router)
 
 	return addr, limiter, ln
 }
