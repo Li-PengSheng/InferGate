@@ -77,6 +77,16 @@ curl -sSN -X POST http://127.0.0.1:8080/v1/chat/completions \
 
 本地观测界面：Prometheus `http://127.0.0.1:9090`、Grafana `http://127.0.0.1:3000`（合成演示管理员 `admin` / `infergate-demo-admin`）、Jaeger `http://127.0.0.1:16686`。这些演示凭据不得复用于其他环境。
 
+在日常演示或截图前，可运行本地演示流量脚本（仅使用 Python 3 标准库，约 5 分钟，仅访问回环 Gateway）：
+
+```bash
+python3 tools/demo.py
+# 约 15 秒的快速功能验证
+python3 tools/demo.py --quick
+```
+
+运行后在 Grafana 查看时建议选择最近 5～15 分钟时间范围；当前 Mock 模式不提供真实 GPU 显存数据。
+
 ### 停止与清理
 
 ```bash
@@ -101,9 +111,17 @@ INFERGATE_GATEWAY_API_KEY="infergate-demo-synthetic-key-do-not-use-in-prod" ./bi
 
 本地服务提供与上面相同的 `/healthz`、`/readyz` 与 `/v1/chat/completions` 路径，并复用同一合成演示密钥；`/readyz` 就绪不等同于 Worker 已可接流，启动后同样需要等待 Worker 初始健康探测完成再发送推理请求。Kubernetes 动态 Worker、监控与 HPA 的部署及清理入口见 [deploy/kind/README.md](deploy/kind/README.md)；完整环境变量、校验规则与协议细节见 [docs/SPEC.md](docs/SPEC.md)。
 
-## 实验结果（历史记录）
+## 实验结果
 
-以下数据均来自仓库内已有实验记录，仅在隔离 Mock 环境中得到；它们是特定软硬件、参数与单轮或有限轮次下的历史观测，不是真实 GPU 推理或生产吞吐承诺。代码冻结后的复测将在后续阶段单独记录。
+### 本地演示：过载与恢复（Mock）
+
+**Grafana · 过载与恢复**　运行 `python3 tools/demo.py` 时，Mock Worker 并发上限为 2，执行延迟为 300 ms。流量升至 12 RPS 后，Gateway 队列达到 4 个请求的上限，开始返回 `429 queue_full`。本次演示的终端统计显示，过载阶段 720 次请求中 402 次成功、318 次被拒绝。降至 3 RPS 后，队列清空，恢复阶段 180 次请求全部成功。
+
+[![Grafana 展示成功与拒绝速率、队列深度、在途请求及 Worker 活跃请求数](docs/assets/grafana-backpressure.png)](docs/assets/grafana-backpressure.png)
+
+**Jaeger · 单次请求耗时**　另一次六并发演示中，Trace `dd9afde…` 总耗时 906.74 ms，其中调度等待占 604.50 ms，约为总耗时的三分之二。随后 302.11 ms 的 gRPC 调用已包含 Worker 的 300.94 ms 执行时间。
+
+[![Jaeger 跨服务追踪，Gateway 等待调度后通过 gRPC 调用 Mock Worker](docs/assets/jaeger-trace.png)](docs/assets/jaeger-trace.png)
 
 ### E1 背压对照（隔离 Mock）
 
@@ -129,39 +147,24 @@ B=256 在突发阶段实际出现 `queue_full`，不能视为纯等待时间策�
 | 稳态 [53.757s, 240s) | A | 744 / 2,607 | 1,863 | 3.995 req/s |
 | 稳态 [53.757s, 240s) | B | 2,607 / 2,607 | 0 | 14.009 req/s |
 
+![HPA 目标副本数随时间变化及相同稳态窗口的成功吞吐对比](docs/assets/hpa-scaling.svg)
+
 B 实际观测到 `1→2→3→4→1`：过渡期 753 个请求中 189 个 504（25.10%），全程总失败率 5.625%，过渡失败未从全程数据剔除；稳态窗口内无失败，稳态成功吞吐相对 A 的描述性比值约 3.51 倍。该结果只说明单轮确定性 Mock 下反应式 HPA 的效果与过渡代价，不代表真实 GPU 推理提升、生产容量规划或统计显著结论。完整时间线、逐 Pod 完成量、排队口径与证据边界见 [docs/verification/F3.md](docs/verification/F3.md)。
 
 ### D1 GPU 显存保护
 
-GPU Guard 软件实现与 Fake Reader 离线验证已完成，覆盖 90%/85% 迟滞、样本过期、`GPU_GUARD`/`GPU_STALE` 错误映射、在途请求保持与有界停机。真实 NVIDIA GPU 上的 NVML 与 `nvidia-smi` 读数/耗时对照、Ollama GPU 推理及高低水位实验仍待硬件环境验证，见 [docs/verification/D1.md](docs/verification/D1.md)。
+在 Colab Tesla T4 上运行 Ollama 与 Qwen2.5:1.5B（Q4_K_M）。用 PyTorch 分块占用和释放显存，观察 Worker 按 NVML 读数暂停与恢复准入。显存回落到 88.09% 时，新请求仍返回 `503 gpu_guard`。
+
+![真实 GPU 准入实验，显存占比从 10.95% 升至 91.60%，回落到 88.09% 时保持暂停，80.27% 时恢复](docs/assets/gpu-guard-hysteresis.svg)
+
+同一设备上，NVML 与 `nvidia-smi` 的采样耗时分别为 0.650 和 21.715 ms/op（各 5 次）。两者报告的已用显存存在差异，详见 [D1 真机记录](docs/verification/D1.md)。
 
 ## 项目结构
 
-```text
-cmd/gateway/             Gateway 装配：Gin 路由、调度器、远程 HTTP、Worker Registry 与停机
-cmd/worker/              Worker 装配：管理 HTTP、gRPC 服务、准入、执行器与 GPU Guard
-api/proto/               inference.v1 协议源（Protobuf）
-gen/                     Buf 生成的 Go Protobuf/gRPC 代码（禁止手改）
-internal/
-  backend/               Mock、Ollama 与远程 OpenAI 兼容 HTTP 执行器
-  config/                Gateway/Worker 环境变量解析与启动校验
-  gateway/               请求解析、鉴权、入口限流、调度接入、SSE 状态机与错误映射
-  gpuguard/              显存高/低水位保护、采样器、NVML 与 nvidia-smi Reader
-  grpcserver/            Generate / GenerateStream / GetStatus 与结构化 gRPC 错误
-  httpserver/            HTTP 健康检查与有界优雅停机
-  k8sdiscovery/          EndpointSlice SharedInformer 与 Pod UID 聚合协调
-  observability/         Prometheus 指标、OpenTelemetry 与按需 pprof
-  scheduler/             每池单层有界 FIFO、容量预留与 Lease 管理
-  worker/                本地硬并发准入与执行器接口
-  workerclient/          单 Worker 复用 ClientConn 与健康探测
-  workerregistry/        多实例连接、健康、排空与解析生命周期
-deploy/                  Kind 集群、监控/HPA 清单、Prometheus 与 Grafana 配置
-tests/                   离线契约与真实双进程 TCP 集成测试
-tools/                   E1 与 F3 压测/分析工具（非常驻服务）
-docs/                    规格、架构手册、路线、问题记录与历史验收报告
-```
-
-其他入口：`compose.yaml`（本地五服务观测栈）、`Dockerfile`（多阶段构建）、`Makefile`、`.github/workflows/ci.yml`、`mise.toml`。
+- **进程与协议**：[Gateway](cmd/gateway)、[Worker](cmd/worker)、[Protobuf](api/proto)、[生成代码](gen)。
+- **请求路径**：[HTTP 接入](internal/gateway) → [调度](internal/scheduler) → [实例注册](internal/workerregistry) → [gRPC 客户端](internal/workerclient) → [gRPC 服务](internal/grpcserver) → [准入](internal/worker)与[显存保护](internal/gpuguard) → [执行器](internal/backend)。
+- **运行环境**：[配置](internal/config)、[HTTP 生命周期](internal/httpserver)、[服务发现](internal/k8sdiscovery)、[可观测性](internal/observability)、[Compose](compose.yaml)、[镜像构建](Dockerfile)、[部署清单](deploy)。
+- **验证**：[测试](tests)、[演示与负载工具](tools)、[实验记录](docs/verification)、[CI](.github/workflows/ci.yml)。
 
 ## 测试与开发
 
@@ -183,14 +186,14 @@ mise exec -- make race-fast
 - 单 Gateway 是当前容量边界，不提供多网关全局配额、跨节点高可用或自动重试/跨提供方切换。
 - 仅实现 `POST /v1/chat/completions` 的部分 OpenAI 兼容子集，不支持完整 OpenAI API、多候选或内置工具执行。
 - Kubernetes HPA 与扩缩验收使用 Mock Worker；不能外推到 GPU、Ollama 或真实远程 API。
-- GPU Guard 真机实验仍待验证；离线替身验证不等于真实驱动与设备上的采样结果。
+- GPU 实验仅覆盖单卡、小模型与外部显存占位。采样过期和在途请求保护由离线测试覆盖。
 - OpenTelemetry 根 Span 目前尚未覆盖 HTTP 入口鉴权、入口限流与请求解析阶段的早期拒绝路径，详见 [docs/ISSUES.md](docs/ISSUES.md) 的 R1-05。
 
 ## 文档
 
 - [技术规格](docs/SPEC.md)：配置、协议、调度、可观测性与 Kubernetes 行为契约。
 - [架构与设计手册](docs/InferGate-Handbook.md)：请求路径、资源归属、实例生命周期与设计取舍。
-- [开发路线](docs/ROADMAP.md)：任务编号、历史验收记录与 D1 待验状态。
+- [开发路线](docs/ROADMAP.md)：任务编号、历史验收记录与验收依据。
 - [开发问题记录](docs/ISSUES.md)：缺陷、测试陷阱、根因与回归说明。
 - [验收记录目录](docs/verification/)：B2、B3、C1、C2/C4、D1、D2、D3、D3.1、E1、F1、F2 与 F3 的历史实验与证据边界。
 - [Kind 部署说明](deploy/kind/README.md)：固定版本、独立集群/namespace/context、F1/F2/F3 实验入口与清理。

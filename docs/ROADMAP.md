@@ -1,22 +1,22 @@
 # InferGate 开发路线与验收记录
 
-行为契约见 [SPEC](SPEC.md)，架构导读见 [InferGate-Handbook](InferGate-Handbook.md)，问题记录见 [ISSUES](ISSUES.md)。本文件维护任务编号、勾选状态、关键提交与验收依据；D1 的真实 NVIDIA GPU 实验仍待验证，因此保持未勾选。
+行为契约见 [SPEC](SPEC.md)，架构导读见 [InferGate-Handbook](InferGate-Handbook.md)，问题记录见 [ISSUES](ISSUES.md)。本文件维护任务编号、勾选状态、关键提交与验收依据；D1 真机结果已记录并完成验收。
 
 ## Sprint 1 · 显存保护与多节点路由
 
-- [ ] D1 显存保护。先用 Fake Reader 验证 84% → 91% → 88% → 85%、无首样本、过期和恢复，再接入 Worker 的 Unary、Stream 与 GetStatus。验证满载、资源暂停和排空的区别，采样器可退出，Mock 和未启用保护的 CPU 路径无需 GPU。记录真实设备上同一 UUID 的 NVML、nvidia-smi 采样耗时与 Ollama 请求。真机不可用时记录待验，允许独立的 D2 开发。
-  - **软件实现与离线验收状态**：实现提交 `fd19509`（采用官方 `github.com/NVIDIA/go-nvml v0.13.5-1` 与单所有者有界停机模型）；离线验收已通过 `mise exec -- make check`、`CGO_ENABLED=0` 构建/测试及 `internal/gpuguard`、`cmd/worker`、`internal/worker`、`internal/grpcserver`、`tests/integration` 的定向 `-race`/重复验证；证据见 [docs/verification/D1.md](verification/D1.md) 与 [docs/ISSUES.md](ISSUES.md)（`D1-01`–`D1-03`）。**待验项**：当前主机无物理 NVIDIA GPU，真实设备下同一 UUID 的 NVML 与 `nvidia-smi` 读数/耗时对照、真实 Ollama GPU 推理及高水位暂停/低水位恢复待在 NVIDIA 硬件环境补测。
+- [x] D1 显存保护。先用 Fake Reader 验证 84% → 91% → 88% → 85%、无首样本、过期和恢复，再接入 Worker 的 Unary、Stream 与 GetStatus。验证满载、资源暂停和排空的区别，采样器可退出，Mock 和未启用保护的 CPU 路径无需 GPU。记录真实设备上同一 UUID 的 NVML、nvidia-smi 采样耗时与 Ollama 请求。真机不可用时记录待验，允许独立的 D2 开发。
+  - **软件实现与离线验收状态**：实现提交 `fd19509`（采用官方 `github.com/NVIDIA/go-nvml v0.13.5-1` 与单所有者有界停机模型）；离线验收已通过 `mise exec -- make check`、`CGO_ENABLED=0` 构建/测试及 `internal/gpuguard`、`cmd/worker`、`internal/worker`、`internal/grpcserver`、`tests/integration` 的定向 `-race`/重复验证；证据见 [docs/verification/D1.md](verification/D1.md) 与 [docs/ISSUES.md](ISSUES.md)（`D1-01`–`D1-03`）。**真机记录**：在 `635e249` 上完成 Tesla T4 双 Reader 对照、Ollama 推理及显存迟滞实验，详见 [D1 第 2 节](verification/D1.md)；真机未单独覆盖在途请求保护与采样过期故障注入，由离线测试覆盖。
 - [x] D2 静态多 Worker。复用 Scheduler 选出的 Lease.InstanceID，按实例复用 ClientConn，普通与流式请求都发给实际预留节点。双 Mock 验证最少在途、平局轮转、单节点故障隔离、连续两次探测成功恢复、全部不可用快速 503、全忙排队、请求不重放。远程池独立。
   - **验收记录**：最终实现提交 `59ba402`；通过 `mise exec -- make check`、`go test -race -count=5 ./internal/workerclient/... -run 'TestProber'`、`go test -race -count=5 ./internal/scheduler/... -run 'D2|Availability|Stale|Expiry|P1_'`、`go test -count=1 ./tests/integration/... -run 'D2|MultiWorker'` 验收；证据见 [docs/verification/D2.md](verification/D2.md) 与 [docs/ISSUES.md](ISSUES.md)（`D2-01`–`D2-04` 已关闭，`D2-05` 后来在 C2/C4 清理）。
 - [x] C2 / C4 合并回归。复用 B3、C1 及停机测试，执行 make check 和 go test -race ./...，重复验证取消与派发竞争、排队超时、排空和强停。核对终态唯一、两端各释放一次、等待和在途归零。仅修复有证据的缺口。
-  - **验收记录**：最终提交 `d7e4c0d`；完成 `C2-01`–`C2-10` 与 `C4-01`–`C4-10` 合并可靠性回归、清理 `D2-05` 与仅测试使用的生产导出方法、补全有限合并取消双进程用例，并新增可选 `make race-fast`（默认 `make check` 与 CI 不变）；证据见 [docs/verification/C2-C4.md](verification/C2-C4.md) 与 [docs/ISSUES.md](ISSUES.md)。D1 真实硬件实验仍待验。
+  - **验收记录**：最终提交 `d7e4c0d`；完成 `C2-01`–`C2-10` 与 `C4-01`–`C4-10` 合并可靠性回归、清理 `D2-05` 与仅测试使用的生产导出方法、补全有限合并取消双进程用例，并新增可选 `make race-fast`（默认 `make check` 与 CI 不变）；证据见 [docs/verification/C2-C4.md](verification/C2-C4.md) 与 [docs/ISSUES.md](ISSUES.md)。
 
 ## Sprint 2 · 观测与诊断
 
 - [x] D3 Compose 启动 Gateway、Mock Worker、Prometheus、Grafana 和 Jaeger。按 SPEC 第 5 节核对八项核心指标、显存状态和跨进程 Trace。注入一次首帧后断流，确认 HTTP 状态与流终态可区分。
   - **验收记录**：最终源码提交 `12021ab`；通过 `mise exec -- make check` 与 `docker compose config --quiet`；证据见 [docs/verification/D3.md](verification/D3.md) 与 [docs/ISSUES.md](ISSUES.md)（D3-01–D3-06 已关闭）。D3.1 后续单独完成。
 - [x] D3.1 为两个 Go 进程加入按需开启的本地 pprof。验证默认关闭、隔离监听、采集和停机。用相同 Mock 负载记录一次 CPU 热点、堆和 goroutine 的基线与恢复情况，E1 复用该流程。
-  - **验收记录**：最终实现提交 `6f799e3`、停机测试修正 `a30b5b8`；通过 `mise exec -- make check` 与 `git diff --check`；证据见 [docs/verification/D3.1.md](verification/D3.1.md)。D1 真机待验状态保留。
+  - **验收记录**：最终实现提交 `6f799e3`、停机测试修正 `a30b5b8`；通过 `mise exec -- make check` 与 `git diff --check`；证据见 [docs/verification/D3.1.md](verification/D3.1.md)。
 
 ## Sprint 3 · 背压实验与 Kubernetes 弹性
 
