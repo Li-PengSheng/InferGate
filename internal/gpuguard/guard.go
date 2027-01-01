@@ -120,8 +120,8 @@ func WithClock(now func() time.Time) GuardOption {
 //     直到显存真正回落至 <=85% 才恢复接流，防止短暂采样中断绕过迟滞保护。
 //   - 采样失败或非法样本绝不刷新 lastSampledAt，也不改写 paused。
 type Guard struct {
-	mu   sync.Mutex
-	now  func() time.Time
+	mu  sync.Mutex
+	now func() time.Time
 
 	hasSample     bool
 	lastUsed      uint64
