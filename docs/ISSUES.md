@@ -1,6 +1,6 @@
 # InferGate 开发问题记录
 
-按任务编号检索。优先记录会改变请求结果、影响资源回收或造成测试误判的问题。行为以 [SPEC](SPEC.md) 为准，进度见 [ROADMAP](ROADMAP.md)。历史记录中的提交号指向引入防护或修复的版本。
+按任务编号检索。优先记录会改变请求结果、影响资源回收或造成测试误判的问题。行为以 [SPEC](SPEC.md) 为准，进度见 [ROADMAP](ROADMAP.md)。历史记录中的提交号指向引入防护或修复的版本。历史验证记录中的 `$VERIFY_ROOT` 表示仓库外独立证据根目录（例如 `$HOME/verification-data/InferGate`），原始证据未随 Git 仓库提交，实际路径已参数化。
 
 ## 待处理
 
@@ -104,7 +104,7 @@
 
 **修复**　`1efe3e2`：安装前区分 namespace 不存在、F2 所有、非 F2 所有和 API 查询异常：仅对不存在者 `create`，已带 F2 标签时复用，非 F2 或查询异常时输出错误并非零退出；卸载在任何删除前验证 namespace 归属，异常或非 F2 时拒绝，卸载结束时再次验证归属后才删除 namespace，namespace 不存在时安全退出 0；移除自动清空 Prometheus CR finalizers 的逻辑，保留先删 CR 再卸载 Operator 的正常顺序；Operator 缺失、Operator 查询异常、CR 删除超时均输出诊断并非零退出，保留 CR finalizer 与 namespace，恢复 Operator 后可重跑。
 
-**验证**　独立 kind v1.37.0 中：已有非项目 `monitoring` namespace（含 sentinel ConfigMap）时安装与卸载均退出 1，标签、sentinel、namespace 保持原样；namespace 归属查询异常注入时安装/卸载均退出 1 且未删除任何资源；Operator 缺失和 Operator 查询异常时退出 1 且 CR 无 `deletionTimestamp`、finalizer 保留；Operator 缩至 0 副本时 CR 删除 180s 超时（实测 181s）退出 1 并输出 finalizer/时间戳；恢复 Operator 后正常卸载退出 0。正常路径 CR 存在且 Operator 就绪时先删 CR 再卸载 KPS，退出 0。证据：`/home/lmy/verification-data/InferGate/F2-review-fixes/namespace/`、`retry/`、`cleanup/`；详见 [docs/verification/F2.md](verification/F2.md) 4.3、4.5。
+**验证**　独立 kind v1.37.0 中：已有非项目 `monitoring` namespace（含 sentinel ConfigMap）时安装与卸载均退出 1，标签、sentinel、namespace 保持原样；namespace 归属查询异常注入时安装/卸载均退出 1 且未删除任何资源；Operator 缺失和 Operator 查询异常时退出 1 且 CR 无 `deletionTimestamp`、finalizer 保留；Operator 缩至 0 副本时 CR 删除 180s 超时（实测 181s）退出 1 并输出 finalizer/时间戳；恢复 Operator 后正常卸载退出 0。正常路径 CR 存在且 Operator 就绪时先删 CR 再卸载 KPS，退出 0。证据：`$VERIFY_ROOT/F2-review-fixes/namespace/`、`retry/`、`cleanup/`；详见 [docs/verification/F2.md](verification/F2.md) 4.3、4.5。
 
 ### F2-05 · P2 · 监控就绪判定可能被其他 infergate 抓取目标与 APIService 状态提前满足
 
@@ -114,7 +114,7 @@
 
 **修复**　`1efe3e2`：Prometheus 等待查询改为 `count(mock_worker_active_requests{namespace="infergate",job="mock-llm-worker",service="mock-llm-worker"})`；APIService Available 后以 3s 间隔有界轮询 Custom Metrics API（总超时 180s），只从 EndpointSlice `conditions.ready=true` 的当前 Worker 选择 Pod，并按 Pod 查询 v1beta1/v1beta2；两个版本都返回该指标才完成，值为 0 是合法读数；不使用固定长 sleep，不引入新工具依赖。
 
-**验证**　从零安装耗时 197s 退出 0；当前就绪 Worker 的原始 `/metrics` 为 `mock_worker_active_requests 0`，Prometheus 查询 `count(...)` 返回 1，Custom Metrics API v1beta1 与 v1beta2 的 `MetricValueList` 均包含该 Pod 且 `value="0"`；唯一活跃抓取目标为 Worker 9091。证据：`/home/lmy/verification-data/InferGate/F2-review-fixes/readiness/` 与 `cleanup/monitoring-up-clean-cycle.txt`；详见 [docs/verification/F2.md](verification/F2.md) 4.1、4.5。
+**验证**　从零安装耗时 197s 退出 0；当前就绪 Worker 的原始 `/metrics` 为 `mock_worker_active_requests 0`，Prometheus 查询 `count(...)` 返回 1，Custom Metrics API v1beta1 与 v1beta2 的 `MetricValueList` 均包含该 Pod 且 `value="0"`；唯一活跃抓取目标为 Worker 9091。证据：`$VERIFY_ROOT/F2-review-fixes/readiness/` 与 `cleanup/monitoring-up-clean-cycle.txt`；详见 [docs/verification/F2.md](verification/F2.md) 4.1、4.5。
 
 ## F1 · 动态 Worker 实例生命周期
 
@@ -178,7 +178,7 @@
 
 **状态**　已只读核对原始记录并更正文档、完成独立 kind 终态复测，已通过 GPT 最终源码复审关闭（新复测 `F1-review-fixes`；代码提交 `1f62d80`/`c61011b`/`22e2b23`）。
 
-**触发与复现**　只读审计旧 `/home/lmy/verification-data/InferGate/F1/requests/drain421.jsonl`：48 条 Stream 均 HTTP 200 且 `done=true`（旧 harness 采集时观测到 `[DONE]`），但每条 `response_sample` 恰为 1024 字符并截断，无法回读 `finish_reason` 或确认无 SSE error；52 条 Unary 的 `response_sample` 完整（241 字符）且含 `finish_reason=stop`。
+**触发与复现**　只读审计旧 `$VERIFY_ROOT/F1/requests/drain421.jsonl`：48 条 Stream 均 HTTP 200 且 `done=true`（旧 harness 采集时观测到 `[DONE]`），但每条 `response_sample` 恰为 1024 字符并截断，无法回读 `finish_reason` 或确认无 SSE error；52 条 Unary 的 `response_sample` 完整（241 字符）且含 `finish_reason=stop`。
 
 **根因与修复**　旧 harness 将响应样本截断保存，文档仅据此写成 HTTP 200/全部请求成功，未区分流式终态。已在 [F1.md](verification/F1.md) 5.4/7 明确该证据边界；独立新目录 `F1-review-fixes` 的 4→2 缩容复测逐请求保存完整 SSE body，并由独立校验器确认 48/48 Stream 均有唯一末位 `[DONE]`、紧邻的 `finish_reason=stop`、0 SSE error、正常 EOF，旧记录保持未改且校验通过。
 
@@ -191,8 +191,6 @@
 **根因与修复**　`nextAllUnavailableDeadline` 在加锁前读取 `len(p.instances)`，与并发 `RemoveInstance` 在 `capMu` 内改写切片竞争。`1a84d70` 保留 `p.direct` 不可变字段的锁外快速返回，将 `len(p.instances) == 0` 判断移动到 `capMu.Lock()`/`defer Unlock()` 之后；空实例池返回值、健康截止时间、过期唤醒与定时器行为保持不变。只读审计同文件：其余 `p.instances` 读取/遍历/索引均在 `capMu` 内；`s.instances`、`rrCursor`、`localReserved` 均受 `capMu` 保护；`p.direct` 初始化后只读；`inst.pools` 在实例发布后不可变。未发现其他有明确证据的同类问题，未增加新锁或重构。
 
 **验证**　`mise exec -- go test -race -count=50 ./internal/workerregistry -run '^TestRegistryConcurrentReconcileAcquireReleaseAndStop$'` 通过；`mise exec -- go test -race -count=10 ./internal/scheduler/... ./internal/workerregistry/...` 通过；`mise exec -- make check` 通过；`git diff --check` 通过。
-
-## D3 · 可观测性第二轮复审
 
 ## D3 · 可观测性第二轮复审
 
